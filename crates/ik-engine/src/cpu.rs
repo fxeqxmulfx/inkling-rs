@@ -119,7 +119,8 @@ pub(crate) mod tests {
     #[test]
     fn copy_nt_bytes() {
         let src: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-        let mut buf = vec![0u8; 5000 + 64];
+        // room for the 31 bytes that aligning may skip, the largest offset and the longest copy
+        let mut buf = vec![0u8; 31 + 64 + 5000];
         let base = buf.as_ptr().align_offset(32);
         for (off, len) in [(0, 0), (0, 31), (0, 128), (0, 129), (0, 4095), (32, 4096), (64, 4999), (3, 300)] {
             buf.fill(0xA5);
