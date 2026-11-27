@@ -6,6 +6,7 @@ use std::arch::x86_64::*;
 
 use crate::cpu::{dot_row_scalar, simd};
 use crate::experts::{Fmt, Mat};
+use crate::x86::kernels;
 
 /// Vectors of k in a block of dot_rows: the block of 3 decoded rows (6 KB) stays in L1 while each group of 4 tokens
 /// passes it.
@@ -19,7 +20,9 @@ pub fn dot_rows(m: &Mat, r0: usize, nr: usize, xs: &[&[f32]], out: &mut [f32]) {
     assert!(r0 + nr <= m.rows && out.len() >= nr * nt && xs.iter().all(|x| x.len() >= m.k), "rows {r0}+{nr} of {}, {} outputs for {nt} tokens", m.rows, out.len());
     #[cfg(target_arch = "x86_64")]
     if simd() && m.k <= 4096 && m.k % 64 == 0 {
-        // SAFETY: the features are present; each x holds k values, and each decoded row is k / 8 vectors of the 512
+        // SAFETY: the features are present; each x holds k values; a row's codes are k / 2 or k bytes, a multiple of
+        // 32, and each decoded row is k / 8 vectors of the 512, at a multiple of 32; an NVFP4 row has a scale for each
+        // 8 bytes of its codes (checked), an MXFP8 row the codes of its scales
         unsafe {
             let mut buf = std::mem::MaybeUninit::<[[__m256; 512]; 3]>::uninit();
             let wp = buf.as_mut_ptr() as *mut __m256;
@@ -27,10 +30,13 @@ pub fn dot_rows(m: &Mat, r0: usize, nr: usize, xs: &[&[f32]], out: &mut [f32]) {
             for j in (0..nr).step_by(3) {
                 let g = (nr - j).min(3);
                 for i in 0..g {
-                    let (q, s, w) = (m.qs(r0 + j + i), m.sc(r0 + j + i), wp.add(512 * i));
+                    let (q, s, w) = (m.qs(r0 + j + i), m.sc(r0 + j + i), wp.add(512 * i) as *mut f32);
                     match m.fmt {
-                        Fmt::NvFp4 => row_nvfp4(q, s, w),
-                        Fmt::MxFp8 => row_mxfp8(q, s, w),
+                        Fmt::NvFp4 => {
+                            assert!(s.len() * 8 >= q.len(), "{} scales for {} bytes of codes", s.len(), q.len());
+                            kernels::row_nvfp4(q.as_ptr(), q.len(), s.as_ptr(), w)
+                        }
+                        Fmt::MxFp8 => kernels::row_mxfp8(q.as_ptr(), s.as_ptr(), s.len(), w),
                     }
                 }
                 rows_dot(wp, g, m.k / 8, xs, &mut acc, &mut out[j * nt..(j + g) * nt]);
@@ -112,39 +118,6 @@ unsafe fn tile<const R: usize, const T: usize>(w: *const __m256, x: &[&[f32]], v
     }
 }
 
-/// An NVFP4 row as f32 at w (k / 8 vectors): each value times its block's scale, which is exact (2 significant bits
-/// times 4).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_nvfp4(q: &[u8], s: &[u8], w: *mut __m256) {
-    use crate::cpu::{E4M3_X2_14, e2m1_lut, e2m1x64};
-    unsafe {
-        let lut = e2m1_lut();
-        for c in 0..q.len() / 32 {
-            let v = e2m1x64(q.as_ptr().add(32 * c), lut);
-            for (j, v) in v.iter().enumerate() {
-                w.add(8 * c + j).write(_mm256_mul_ps(*v, _mm256_set1_ps(E4M3_X2_14[(s[4 * c + j / 2] & 0x7F) as usize])));
-            }
-        }
-    }
-}
-
-/// An MXFP8 row as f32 at w (k / 8 vectors): each value times its block's scale, exactly.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_mxfp8(q: &[u8], s: &[u8], w: *mut __m256) {
-    use crate::cpu::{e4m3x32, ue8m0_x256};
-    unsafe {
-        for (b, &sc) in s.iter().enumerate() {
-            let v = e4m3x32(q.as_ptr().add(32 * b));
-            let f = _mm256_set1_ps(ue8m0_x256(sc));
-            for (j, v) in v.iter().enumerate() {
-                w.add(4 * b + j).write(_mm256_mul_ps(*v, f));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +125,41 @@ mod tests {
 
     /// dot_rows on 1 to 8 rows (groups of 3 and what is left) and 1 to 9 tokens (groups of 4 and what is left), rows
     /// from an offset, against f64.
+    /// The rows that dot_rows decodes, against dequant_row: each of the 256 code bytes, with scales normal and
+    /// subnormal, the same floats (an NVFP4 code of -0 is -0 here and 0 there)
+    #[test]
+    fn rows_decode_as_dequant() {
+        if !simd() {
+            return;
+        }
+        let mut seed = 0x0dec_0de5_u64;
+        let k = 4096;
+        for fmt in [Fmt::NvFp4, Fmt::MxFp8] {
+            let (_, s) = random_mat(fmt, 2, k, true, &mut seed);
+            let q: Vec<u8> = (0..fmt.parts(2, k).0).map(|i| i as u8).collect();
+            let m = Mat { fmt, q: &q, s: &s, factor: 1.0, rows: 2, k };
+            let mut buf = std::mem::MaybeUninit::<[__m256; 512]>::uninit();
+            let w = buf.as_mut_ptr() as *mut f32;
+            let mut want = vec![0f32; k];
+            for r in 0..2 {
+                let (qr, sr) = (m.qs(r), m.sc(r));
+                // SAFETY: the features are present; the row's codes are k / 2 or k bytes and its scales one per 16 or
+                // 32 values, and buf holds k floats at a multiple of 32, which the kernel writes before they are read
+                let got = unsafe {
+                    match fmt {
+                        Fmt::NvFp4 => kernels::row_nvfp4(qr.as_ptr(), qr.len(), sr.as_ptr(), w),
+                        Fmt::MxFp8 => kernels::row_mxfp8(qr.as_ptr(), sr.as_ptr(), sr.len(), w),
+                    }
+                    std::slice::from_raw_parts(w, k)
+                };
+                m.dequant_row(r, &mut want);
+                for (i, (g, v)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(g, v, "{fmt:?} row {r} value {i}: code byte {:#x}", qr[if fmt == Fmt::NvFp4 { i / 2 } else { i }]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn row_tiles_match_dequant() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;

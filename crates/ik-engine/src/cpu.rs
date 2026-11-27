@@ -91,90 +91,6 @@ pub fn dot_mxfp8_ref(q: &[u8], s: &[u8], x: &[f32]) -> f32 {
     acc
 }
 
-/// For pshufb, in both 128-bit lanes: the high byte of the f16 of each E2M1 code times 2^-14, which is exact. The code
-/// s e1 e0 m goes to s 0 0 0 e1 e0 m 0: the exponent e1 e0 over f16's bias of 15 against E2M1's 1, and with e1 e0 = 0
-/// the subnormals of both (m/2 against m/2 2^-14).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(crate) fn e2m1_lut() -> __m256i {
-    let t = |c: u8| (((c & 8) << 4) | ((c & 7) << 1)) as i8;
-    _mm256_setr_epi8(
-        t(0), t(1), t(2), t(3), t(4), t(5), t(6), t(7), t(8), t(9), t(10), t(11), t(12), t(13), t(14), t(15),
-        t(0), t(1), t(2), t(3), t(4), t(5), t(6), t(7), t(8), t(9), t(10), t(11), t(12), t(13), t(14), t(15),
-    )
-}
-
-/// An NVFP4 scale byte's magnitude (sign ignored, as e4m3_abs) times the 2^14 that e2m1x64 takes off the values, so a
-/// block's sum times it is the block's dot: normal ones the f32 of exponent e - 7 + 14 over their 3 mantissa bits,
-/// subnormal ones m 2^-9 2^14.
-pub(crate) const E4M3_X2_14: [f32; 128] = {
-    let mut t = [0f32; 128];
-    let mut v = 0;
-    while v < 128 {
-        t[v] = if v < 8 { (32 * v) as f32 } else { f32::from_bits(((v as u32) << 20) + (134 << 23)) };
-        v += 1;
-    }
-    t
-};
-
-/// The 64 E2M1 values of 32 code bytes at q, each times 2^-14 (exactly, see e2m1_lut), as 8 vectors of 8 f32 in the
-/// order of elements 0..8, 8..16, .., 56..64.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c")]
-#[inline]
-pub(crate) unsafe fn e2m1x64(q: *const u8, lut: __m256i) -> [__m256; 8] {
-    unsafe {
-        let (z, m4) = (_mm256_setzero_si256(), _mm256_set1_epi8(0xF));
-        let r = _mm256_loadu_si256(q as *const __m256i);
-        // the high bytes of the even elements and of the odd ones
-        let ev = _mm256_shuffle_epi8(lut, _mm256_and_si256(r, m4));
-        let od = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(r, 4), m4));
-        // in order: elements [0..16 | 32..48] and [16..32 | 48..64]
-        let (a, b) = (_mm256_unpacklo_epi8(ev, od), _mm256_unpackhi_epi8(ev, od));
-        // f16 of [0..8 | 32..40], [8..16 | 40..48], [16..24 | 48..56], [24..32 | 56..64]
-        let (h0, h1) = (_mm256_unpacklo_epi8(z, a), _mm256_unpackhi_epi8(z, a));
-        let (h2, h3) = (_mm256_unpacklo_epi8(z, b), _mm256_unpackhi_epi8(z, b));
-        [
-            _mm256_cvtph_ps(_mm256_castsi256_si128(h0)),
-            _mm256_cvtph_ps(_mm256_castsi256_si128(h1)),
-            _mm256_cvtph_ps(_mm256_castsi256_si128(h2)),
-            _mm256_cvtph_ps(_mm256_castsi256_si128(h3)),
-            _mm256_cvtph_ps(_mm256_extracti128_si256(h0, 1)),
-            _mm256_cvtph_ps(_mm256_extracti128_si256(h1, 1)),
-            _mm256_cvtph_ps(_mm256_extracti128_si256(h2, 1)),
-            _mm256_cvtph_ps(_mm256_extracti128_si256(h3, 1)),
-        ]
-    }
-}
-
-/// The 32 E4M3 values at q as 4 vectors of 8 f32, each the value times 2^-8 (exactly: an E4M3 byte in the high byte of
-/// an f16, shifted right by one with its sign, is that f16), in the order of elements 0..8, 8..16, 16..24, 24..32.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c")]
-#[inline]
-pub(crate) unsafe fn e4m3x32(q: *const u8) -> [__m256; 4] {
-    unsafe {
-        let (z, mask) = (_mm256_setzero_si256(), _mm256_set1_epi16(0xBF80u16 as i16));
-        let raw = _mm256_loadu_si256(q as *const __m256i);
-        // [0..8 | 16..24] and [8..16 | 24..32] as f16
-        let lo = _mm256_and_si256(_mm256_srai_epi16(_mm256_unpacklo_epi8(z, raw), 1), mask);
-        let hi = _mm256_and_si256(_mm256_srai_epi16(_mm256_unpackhi_epi8(z, raw), 1), mask);
-        [
-            _mm256_cvtph_ps(_mm256_castsi256_si128(lo)),
-            _mm256_cvtph_ps(_mm256_castsi256_si128(hi)),
-            _mm256_cvtph_ps(_mm256_extracti128_si256(lo, 1)),
-            _mm256_cvtph_ps(_mm256_extracti128_si256(hi, 1)),
-        ]
-    }
-}
-
-/// A UE8M0 scale times the 2^8 of e4m3x32: the f32 of exponent s + 8 (s is at most 246).
-#[inline]
-pub(crate) fn ue8m0_x256(s: u8) -> f32 {
-    f32::from_bits((s as u32 + 8) << 23)
-}
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn hsum(v: __m256) -> f32 {
@@ -307,7 +223,7 @@ pub(crate) mod tests {
     #[test]
     fn scale_table() {
         for v in 0..128u8 {
-            assert_eq!(E4M3_X2_14[v as usize].to_bits(), (e4m3_abs(v) * 16384.0).to_bits(), "{v:#x}");
+            assert_eq!(kernels::E4M3_X2_14[v as usize].to_bits(), (e4m3_abs(v) * 16384.0).to_bits(), "{v:#x}");
             assert_eq!(E4M3_ABS[v as usize].to_bits(), e4m3_abs(v).to_bits(), "{v:#x}");
         }
     }
@@ -328,45 +244,6 @@ pub(crate) mod tests {
                 let p = x_pos(fmt, i);
                 assert!(p / 16 == i / 16 && !seen[p], "{fmt:?} {i} -> {p}");
                 seen[p] = true;
-            }
-        }
-    }
-
-    #[test]
-    fn decode_simd() {
-        if !simd() {
-            return;
-        }
-        let q: Vec<u8> = (0..=255u8).collect();
-        // E2M1: all 256 code bytes, low nibble first (code 8 as -0)
-        for c in 0..8 {
-            let mut got = [0f32; 64];
-            // SAFETY: the features are present; 32 bytes
-            unsafe {
-                let v = e2m1x64(q.as_ptr().add(32 * c), e2m1_lut());
-                for (j, w) in v.iter().enumerate() {
-                    _mm256_storeu_ps(got.as_mut_ptr().add(8 * j), *w);
-                }
-            }
-            for (i, g) in got.iter().enumerate() {
-                let b = q[32 * c + i / 2];
-                let code = (b >> (4 * (i % 2))) & 15;
-                assert_eq!(*g * 16384.0, FP4X2[code as usize] as f32 * 0.5, "byte {b:#x} nibble {}", i % 2);
-            }
-        }
-        // MXFP8 values: all 256 bytes, the NaNs too (as 480, as e4m3 has them)
-        for c in 0..8 {
-            let mut got = [0f32; 32];
-            // SAFETY: as above, 32 bytes
-            unsafe {
-                let v = e4m3x32(q.as_ptr().add(32 * c));
-                for (j, w) in v.iter().enumerate() {
-                    _mm256_storeu_ps(got.as_mut_ptr().add(8 * j), *w);
-                }
-            }
-            for (i, g) in got.iter().enumerate() {
-                let b = (32 * c + i) as u8;
-                assert_eq!(g.to_bits(), (e4m3(b) / 256.0).to_bits(), "{b:#x}");
             }
         }
     }

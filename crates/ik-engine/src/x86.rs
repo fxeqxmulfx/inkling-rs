@@ -292,4 +292,184 @@ pub mod kernels {
         label(done);
         ret();
     }
+
+    /// For `vpshufb`, in both lanes: the high byte of the f16 of each E2M1 code times 2^-14, which is exact. The code
+    /// s e1 e0 m goes to s 0 0 0 e1 e0 m 0: the exponent e1 e0 over f16's bias of 15 against E2M1's 1, and with
+    /// e1 e0 = 0 the subnormals of both, m/2 against m/2 2^-14.
+    pub const E2M1_F16: [u8; 32] = [
+        0x00, 0x02, 0x04, 0x06, 0x08, 0x0a, 0x0c, 0x0e, 0x80, 0x82, 0x84, 0x86, 0x88, 0x8a, 0x8c, 0x8e, 0x00, 0x02,
+        0x04, 0x06, 0x08, 0x0a, 0x0c, 0x0e, 0x80, 0x82, 0x84, 0x86, 0x88, 0x8a, 0x8c, 0x8e,
+    ];
+
+    /// An NVFP4 scale byte's magnitude, the sign ignored, times the 2^14 that `E2M1_F16` takes off the values: normal
+    /// ones the f32 of exponent e - 7 + 14 over their 3 mantissa bits, subnormal ones m 2^-9 2^14.
+    pub const E4M3_X2_14: [f32; 128] = [
+        f32::from_bits(0x00000000), f32::from_bits(0x42000000), f32::from_bits(0x42800000), f32::from_bits(0x42c00000),
+        f32::from_bits(0x43000000), f32::from_bits(0x43200000), f32::from_bits(0x43400000), f32::from_bits(0x43600000),
+        f32::from_bits(0x43800000), f32::from_bits(0x43900000), f32::from_bits(0x43a00000), f32::from_bits(0x43b00000),
+        f32::from_bits(0x43c00000), f32::from_bits(0x43d00000), f32::from_bits(0x43e00000), f32::from_bits(0x43f00000),
+        f32::from_bits(0x44000000), f32::from_bits(0x44100000), f32::from_bits(0x44200000), f32::from_bits(0x44300000),
+        f32::from_bits(0x44400000), f32::from_bits(0x44500000), f32::from_bits(0x44600000), f32::from_bits(0x44700000),
+        f32::from_bits(0x44800000), f32::from_bits(0x44900000), f32::from_bits(0x44a00000), f32::from_bits(0x44b00000),
+        f32::from_bits(0x44c00000), f32::from_bits(0x44d00000), f32::from_bits(0x44e00000), f32::from_bits(0x44f00000),
+        f32::from_bits(0x45000000), f32::from_bits(0x45100000), f32::from_bits(0x45200000), f32::from_bits(0x45300000),
+        f32::from_bits(0x45400000), f32::from_bits(0x45500000), f32::from_bits(0x45600000), f32::from_bits(0x45700000),
+        f32::from_bits(0x45800000), f32::from_bits(0x45900000), f32::from_bits(0x45a00000), f32::from_bits(0x45b00000),
+        f32::from_bits(0x45c00000), f32::from_bits(0x45d00000), f32::from_bits(0x45e00000), f32::from_bits(0x45f00000),
+        f32::from_bits(0x46000000), f32::from_bits(0x46100000), f32::from_bits(0x46200000), f32::from_bits(0x46300000),
+        f32::from_bits(0x46400000), f32::from_bits(0x46500000), f32::from_bits(0x46600000), f32::from_bits(0x46700000),
+        f32::from_bits(0x46800000), f32::from_bits(0x46900000), f32::from_bits(0x46a00000), f32::from_bits(0x46b00000),
+        f32::from_bits(0x46c00000), f32::from_bits(0x46d00000), f32::from_bits(0x46e00000), f32::from_bits(0x46f00000),
+        f32::from_bits(0x47000000), f32::from_bits(0x47100000), f32::from_bits(0x47200000), f32::from_bits(0x47300000),
+        f32::from_bits(0x47400000), f32::from_bits(0x47500000), f32::from_bits(0x47600000), f32::from_bits(0x47700000),
+        f32::from_bits(0x47800000), f32::from_bits(0x47900000), f32::from_bits(0x47a00000), f32::from_bits(0x47b00000),
+        f32::from_bits(0x47c00000), f32::from_bits(0x47d00000), f32::from_bits(0x47e00000), f32::from_bits(0x47f00000),
+        f32::from_bits(0x48000000), f32::from_bits(0x48100000), f32::from_bits(0x48200000), f32::from_bits(0x48300000),
+        f32::from_bits(0x48400000), f32::from_bits(0x48500000), f32::from_bits(0x48600000), f32::from_bits(0x48700000),
+        f32::from_bits(0x48800000), f32::from_bits(0x48900000), f32::from_bits(0x48a00000), f32::from_bits(0x48b00000),
+        f32::from_bits(0x48c00000), f32::from_bits(0x48d00000), f32::from_bits(0x48e00000), f32::from_bits(0x48f00000),
+        f32::from_bits(0x49000000), f32::from_bits(0x49100000), f32::from_bits(0x49200000), f32::from_bits(0x49300000),
+        f32::from_bits(0x49400000), f32::from_bits(0x49500000), f32::from_bits(0x49600000), f32::from_bits(0x49700000),
+        f32::from_bits(0x49800000), f32::from_bits(0x49900000), f32::from_bits(0x49a00000), f32::from_bits(0x49b00000),
+        f32::from_bits(0x49c00000), f32::from_bits(0x49d00000), f32::from_bits(0x49e00000), f32::from_bits(0x49f00000),
+        f32::from_bits(0x4a000000), f32::from_bits(0x4a100000), f32::from_bits(0x4a200000), f32::from_bits(0x4a300000),
+        f32::from_bits(0x4a400000), f32::from_bits(0x4a500000), f32::from_bits(0x4a600000), f32::from_bits(0x4a700000),
+        f32::from_bits(0x4a800000), f32::from_bits(0x4a900000), f32::from_bits(0x4aa00000), f32::from_bits(0x4ab00000),
+        f32::from_bits(0x4ac00000), f32::from_bits(0x4ad00000), f32::from_bits(0x4ae00000), f32::from_bits(0x4af00000),
+    ];
+
+    /// An NVFP4 row as f32 at `w`, in the order of its elements: `n` bytes of E2M1 codes at `q`, two a byte, the low
+    /// nibble first, each value times its block's E4M3 scale at `s`, one per 16 values, which is exact (2 significant
+    /// bits times 4). 64 values a step, from 32 bytes: the high bytes of the f16s of the even elements and of the odd
+    /// ones by two table lookups, put in order by unpacking. `n` is a multiple of 32, and `w` is at a multiple of 32.
+    pub unsafe extern "sysv64" fn row_nvfp4(q: *const u8, n: usize, s: *const u8, w: *mut f32) {
+        let (i, tab, sc): (gpr, gpr, gpr);
+        let (m4, lut, z): (ymm, ymm, ymm);
+        shr(n, 5);
+        je(done);
+        note("each step's stores at w - 224 to w");
+        add(w, 224);
+        note("the scales of the row");
+        shl(n, 2);
+        zero(i);
+        vpbroadcastb(m4, [15u8]);
+        vmovdqa(lut, [E2M1_F16]);
+        vpxor(z.xmm, z.xmm, z.xmm);
+        lea(tab, [E4M3_X2_14]);
+        label(step);
+        note("the high bytes of the f16s of the even elements, ev, and of the odd ones, od");
+        let (r, low, ev, od): (ymm, ymm, ymm, ymm);
+        vmovdqu(r, [q + i * 8]);
+        vpand(low, r, m4);
+        vpshufb(ev, lut, low);
+        vpsrlw(r, r, 4);
+        vpand(r, r, m4);
+        vpshufb(od, lut, r);
+        note("elements [0..16 | 32..48] in a, [16..32 | 48..64] in b; the f16s of [0..8 | 32..40] in h0, and so on");
+        let (a, b, h0, h1, h2, h3): (ymm, ymm, ymm, ymm, ymm, ymm);
+        let (v0, v1, v2, v3, v4, v5, v6, v7): (ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm);
+        let (f0, f1, f2, f3, p0, p1, p2, p3): (ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm);
+        let (p4, p5, p6, p7): (ymm, ymm, ymm, ymm);
+        vpunpcklbw(a, ev, od);
+        vpunpckhbw(h1, z, a);
+        vcvtph2ps(v1, h1.xmm);
+        vpunpcklbw(h0, z, a);
+        vcvtph2ps(v0, h0.xmm);
+        movzx(sc.r32, byte[s + i]);
+        and(sc.r32, 0x7f);
+        vbroadcastss(f0, [tab + sc * 4]);
+        vmulps(p0, f0, v0);
+        vmovaps([w - 224], p0);
+        vmulps(p1, f0, v1);
+        vmovaps([w - 192], p1);
+        vpunpckhbw(b, ev, od);
+        vpunpcklbw(h2, z, b);
+        vcvtph2ps(v2, h2.xmm);
+        vpunpckhbw(h3, z, b);
+        vcvtph2ps(v3, h3.xmm);
+        movzx(sc.r32, byte[s + i + 1]);
+        and(sc.r32, 0x7f);
+        vbroadcastss(f1, [tab + sc * 4]);
+        vmulps(p2, f1, v2);
+        vmovaps([w - 160], p2);
+        vmulps(p3, f1, v3);
+        vmovaps([w - 128], p3);
+        vextracti128(h0.xmm, h0, 1);
+        vcvtph2ps(v4, h0.xmm);
+        vextracti128(h1.xmm, h1, 1);
+        vcvtph2ps(v5, h1.xmm);
+        movzx(sc.r32, byte[s + i + 2]);
+        and(sc.r32, 0x7f);
+        vbroadcastss(f2, [tab + sc * 4]);
+        vmulps(p4, f2, v4);
+        vmovaps([w - 96], p4);
+        vmulps(p5, f2, v5);
+        vmovaps([w - 64], p5);
+        vextracti128(h2.xmm, h2, 1);
+        vcvtph2ps(v6, h2.xmm);
+        vextracti128(h3.xmm, h3, 1);
+        vcvtph2ps(v7, h3.xmm);
+        movzx(sc.r32, byte[s + i + 3]);
+        and(sc.r32, 0x7f);
+        vbroadcastss(f3, [tab + sc * 4]);
+        vmulps(p6, f3, v6);
+        vmovaps([w - 32], p6);
+        vmulps(p7, f3, v7);
+        vmovaps([w], p7);
+        add(i, 4);
+        add(w, 256);
+        cmp(n, i);
+        jne(step);
+        label(done);
+        ret();
+    }
+
+    /// An MXFP8 row as f32 at `w`: `n` blocks of 32 E4M3 values at `q`, each value times its block's UE8M0 scale at
+    /// `s`, exactly, as `dot_mxfp8` takes them: an E4M3 byte in the high byte of an f16, shifted right by one with its
+    /// sign, times the f32 of exponent s + 8. `w` is at a multiple of 32.
+    pub unsafe extern "sysv64" fn row_mxfp8(q: *const u8, s: *const u8, n: usize, w: *mut f32) {
+        let (i, b, sc): (gpr, gpr, gpr);
+        let (z, mask): (ymm, ymm);
+        test(n, n);
+        je(done);
+        zero(i);
+        vpxor(z.xmm, z.xmm, z.xmm);
+        vpbroadcastw(mask, [0xbf80u16]);
+        zero(b);
+        label(step);
+        let (raw, lo, hi, w0, w1, w2, w3, f): (ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm);
+        let (p0, p1, p2, p3): (ymm, ymm, ymm, ymm);
+        vmovdqu(raw, [q + i]);
+        vpunpcklbw(lo, z, raw);
+        vpsraw(lo, lo, 1);
+        vpand(lo, lo, mask);
+        vpunpckhbw(hi, z, raw);
+        vpsraw(hi, hi, 1);
+        vpand(hi, hi, mask);
+        vcvtph2ps(w0, lo.xmm);
+        vcvtph2ps(w1, hi.xmm);
+        vextracti128(lo.xmm, lo, 1);
+        vcvtph2ps(w2, lo.xmm);
+        vextracti128(hi.xmm, hi, 1);
+        vcvtph2ps(w3, hi.xmm);
+        movzx(sc.r32, byte[s + b]);
+        shl(sc.r32, 23);
+        add(sc.r32, 0x4000000);
+        vmovd(f.xmm, sc.r32);
+        vpbroadcastd(f, f.xmm);
+        vmulps(p0, f, w0);
+        vmovaps([w + i * 4], p0);
+        vmulps(p1, f, w1);
+        vmovaps([w + i * 4 + 32], p1);
+        vmulps(p2, f, w2);
+        vmovaps([w + i * 4 + 64], p2);
+        vmulps(p3, f, w3);
+        vmovaps([w + i * 4 + 96], p3);
+        inc(b);
+        add(i, 32);
+        cmp(n, b);
+        jne(step);
+        label(done);
+        ret();
+    }
 }
