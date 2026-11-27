@@ -472,4 +472,79 @@ pub mod kernels {
         label(done);
         ret();
     }
+
+    /// a[j][i] += row j . token i over `n` vectors from byte `off` of each, for the rows j < R at `w`, 512 vectors
+    /// apart, and the tokens i < T at the addresses at `x`, the R T sums in registers: a step loads each row's vector
+    /// and each token's once, and makes the R T FMAs. Where R or T is 1, each vector of the other side is used by one
+    /// FMA alone, which reads it from memory. `a` is a tile of [3][4] vectors, and it and the rows are at multiples of
+    /// 32. A tile of fewer than 8 sums waits on the latency of its FMAs, which unrolling would not shorten.
+    #[instances((1, 1), (1, 2), (1, 3), (1, 4), (2, 1), (2, 2), (2, 3), (2, 4), (3, 1), (3, 2), (3, 3), (3, 4))]
+    pub unsafe extern "sysv64" fn tile<const R: usize, const T: usize>(
+        w: *const f32,
+        x: *const *const f32,
+        off: usize,
+        n: usize,
+        a: *mut f32,
+    ) {
+        let s: [ymm; R * T];
+        for j in 0..R {
+            for i in 0..T {
+                vmovaps(s[j * T + i], [a + 128 * j + 32 * i]);
+            }
+        }
+        test(n, n);
+        je(done);
+        let xp: [gpr; T];
+        for i in 0..T {
+            mov(xp[i], [x + 8 * i]);
+            add(xp[i], off);
+        }
+        add(w, off);
+        let k: gpr;
+        zero(k);
+        label(step);
+        if R == 1 {
+            let wv: ymm;
+            vmovaps(wv, [w + k]);
+            for i in 0..T {
+                vfmadd231ps(s[i], wv, [xp[i] + k]);
+            }
+        } else if T == 1 {
+            let xv: ymm;
+            vmovups(xv, [xp[0] + k]);
+            for j in 0..R {
+                vfmadd231ps(s[j], xv, [w + k + 0x4000 * j]);
+            }
+        } else {
+            let wv: [ymm; R];
+            for j in 0..R {
+                vmovaps(wv[j], [w + k + 0x4000 * j]);
+            }
+            for i in 0..T {
+                let xv: ymm;
+                vmovups(xv, [xp[i] + k]);
+                for j in 0..R {
+                    vfmadd231ps(s[j * T + i], wv[j], xv);
+                }
+            }
+        }
+        add(k, 32);
+        dec(n);
+        jne(step);
+        label(done);
+        for j in 0..R {
+            for i in 0..T {
+                vmovaps([a + 128 * j + 32 * i], s[j * T + i]);
+            }
+        }
+        ret();
+    }
+
+    /// The sum of the 8 floats at `v`, which is at a multiple of 32, as the dots sum theirs.
+    pub unsafe extern "sysv64" fn sum8(v: *const f32) -> f32 {
+        let (sum, high): (ymm, ymm);
+        vmovaps(sum, [v]);
+        hsum(sum, high);
+        ret(sum.xmm);
+    }
 }

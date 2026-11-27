@@ -1,9 +1,6 @@
 //! CPU expert rows against many tokens (prefill): each row is decoded once to f32, then multiplied with each token's
 //! activations.
 
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
-
 use crate::cpu::{dot_row_scalar, simd};
 use crate::experts::{Fmt, Mat};
 use crate::x86::kernels;
@@ -11,6 +8,15 @@ use crate::x86::kernels;
 /// Vectors of k in a block of dot_rows: the block of 3 decoded rows (6 KB) stays in L1 while each group of 4 tokens
 /// passes it.
 const KB: usize = 64;
+
+/// Three decoded rows of up to 4096 values, 512 vectors apart, at a multiple of 32 as the kernels read them.
+#[repr(C, align(32))]
+struct Rows([f32; 3 * 4096]);
+
+/// The sums of a tile of 3 rows and 4 tokens, [3][4] vectors of 8, at a multiple of 32.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct Tile([f32; 96]);
 
 /// out[j * xs.len() + i] = row r0 + j of `m` . xs[i], for the rows j in 0..nr and each token i (k values each), the
 /// expert's factor left out. The rows are decoded 3 at a time, and taken against 4 tokens at a time with the 12 sums
@@ -24,13 +30,14 @@ pub fn dot_rows(m: &Mat, r0: usize, nr: usize, xs: &[&[f32]], out: &mut [f32]) {
         // 32, and each decoded row is k / 8 vectors of the 512, at a multiple of 32; an NVFP4 row has a scale for each
         // 8 bytes of its codes (checked), an MXFP8 row the codes of its scales
         unsafe {
-            let mut buf = std::mem::MaybeUninit::<[[__m256; 512]; 3]>::uninit();
-            let wp = buf.as_mut_ptr() as *mut __m256;
-            let mut acc = vec![[[_mm256_setzero_ps(); 4]; 3]; nt.div_ceil(4)];
+            let mut buf = std::mem::MaybeUninit::<Rows>::uninit();
+            let wp = buf.as_mut_ptr() as *mut f32;
+            let xp: Vec<*const f32> = xs.iter().map(|x| x.as_ptr()).collect();
+            let mut acc = vec![Tile([0.0; 96]); nt.div_ceil(4)];
             for j in (0..nr).step_by(3) {
                 let g = (nr - j).min(3);
                 for i in 0..g {
-                    let (q, s, w) = (m.qs(r0 + j + i), m.sc(r0 + j + i), wp.add(512 * i) as *mut f32);
+                    let (q, s, w) = (m.qs(r0 + j + i), m.sc(r0 + j + i), wp.add(4096 * i));
                     match m.fmt {
                         Fmt::NvFp4 => {
                             assert!(s.len() * 8 >= q.len(), "{} scales for {} bytes of codes", s.len(), q.len());
@@ -39,7 +46,7 @@ pub fn dot_rows(m: &Mat, r0: usize, nr: usize, xs: &[&[f32]], out: &mut [f32]) {
                         Fmt::MxFp8 => kernels::row_mxfp8(q.as_ptr(), s.as_ptr(), s.len(), w),
                     }
                 }
-                rows_dot(wp, g, m.k / 8, xs, &mut acc, &mut out[j * nt..(j + g) * nt]);
+                rows_dot(wp, g, m.k / 8, &xp, &mut acc, &mut out[j * nt..(j + g) * nt]);
             }
             return;
         }
@@ -51,69 +58,44 @@ pub fn dot_rows(m: &Mat, r0: usize, nr: usize, xs: &[&[f32]], out: &mut [f32]) {
     }
 }
 
-/// The g (1 to 3) rows of nv vectors at w (512 vectors apart) against every token of xs, into out [g][xs.len()]: by
-/// blocks of KB vectors, and in each block by tiles of the g rows and 4 tokens, whose sums wait in acc between blocks.
+/// The g (1 to 3) rows of nv vectors at w (512 vectors apart) against the tokens at xp, into out [g][xp.len()]: by
+/// blocks of KB vectors, and in each block by tiles of the g rows and 4 tokens, kernels::tile, whose sums wait in acc
+/// between blocks.
+///
+/// # Safety
+/// The CPU has AVX2 and FMA; the rows, at a multiple of 32, and the tokens hold nv vectors each.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn rows_dot(w: *const __m256, g: usize, nv: usize, xs: &[&[f32]], acc: &mut [[[__m256; 4]; 3]], out: &mut [f32]) {
-    use crate::cpu::hsum;
-    let nt = xs.len();
-    unsafe {
-        acc.fill([[_mm256_setzero_ps(); 4]; 3]);
-        for v0 in (0..nv).step_by(KB) {
-            let v1 = (v0 + KB).min(nv);
-            for (c, a) in acc.iter_mut().enumerate() {
-                let x = &xs[4 * c..(4 * c + 4).min(nt)];
-                match g {
-                    1 => tile_t::<1>(w, x, v0, v1, a),
-                    2 => tile_t::<2>(w, x, v0, v1, a),
-                    _ => tile_t::<3>(w, x, v0, v1, a),
+unsafe fn rows_dot(w: *const f32, g: usize, nv: usize, xp: &[*const f32], acc: &mut [Tile], out: &mut [f32]) {
+    let nt = xp.len();
+    acc.fill(Tile([0.0; 96]));
+    for v0 in (0..nv).step_by(KB) {
+        let n = (v0 + KB).min(nv) - v0;
+        for (c, a) in acc.iter_mut().enumerate() {
+            let x = &xp[4 * c..(4 * c + 4).min(nt)];
+            let (p, off, a) = (x.as_ptr(), 32 * v0, a.0.as_mut_ptr());
+            // SAFETY: as the caller says, for the g rows and the x.len() tokens of the tile
+            unsafe {
+                match (g, x.len()) {
+                    (1, 1) => kernels::tile::<1, 1>(w, p, off, n, a),
+                    (1, 2) => kernels::tile::<1, 2>(w, p, off, n, a),
+                    (1, 3) => kernels::tile::<1, 3>(w, p, off, n, a),
+                    (1, _) => kernels::tile::<1, 4>(w, p, off, n, a),
+                    (2, 1) => kernels::tile::<2, 1>(w, p, off, n, a),
+                    (2, 2) => kernels::tile::<2, 2>(w, p, off, n, a),
+                    (2, 3) => kernels::tile::<2, 3>(w, p, off, n, a),
+                    (2, _) => kernels::tile::<2, 4>(w, p, off, n, a),
+                    (_, 1) => kernels::tile::<3, 1>(w, p, off, n, a),
+                    (_, 2) => kernels::tile::<3, 2>(w, p, off, n, a),
+                    (_, 3) => kernels::tile::<3, 3>(w, p, off, n, a),
+                    _ => kernels::tile::<3, 4>(w, p, off, n, a),
                 }
             }
         }
-        for (j, oj) in out.chunks_mut(nt).take(g).enumerate() {
-            for (i, o) in oj.iter_mut().enumerate() {
-                *o = hsum(acc[i / 4][j][i % 4]);
-            }
-        }
     }
-}
-
-/// tile::<R, T> for the T = x.len() (1 to 4) tokens.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn tile_t<const R: usize>(w: *const __m256, x: &[&[f32]], v0: usize, v1: usize, a: &mut [[__m256; 4]; 3]) {
-    unsafe {
-        match x.len() {
-            1 => tile::<R, 1>(w, x, v0, v1, a),
-            2 => tile::<R, 2>(w, x, v0, v1, a),
-            3 => tile::<R, 3>(w, x, v0, v1, a),
-            _ => tile::<R, 4>(w, x, v0, v1, a),
-        }
-    }
-}
-
-/// a[j][i] += row j . token i over the vectors v0..v1, for the rows j < R at w (512 vectors apart) and the tokens
-/// i < T of x, the R T sums in registers.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn tile<const R: usize, const T: usize>(w: *const __m256, x: &[&[f32]], v0: usize, v1: usize, a: &mut [[__m256; 4]; 3]) {
-    unsafe {
-        let xp: [*const f32; T] = std::array::from_fn(|i| x[i].as_ptr());
-        let mut s: [[__m256; T]; R] = std::array::from_fn(|j| std::array::from_fn(|i| a[j][i]));
-        for v in v0..v1 {
-            let wv: [__m256; R] = std::array::from_fn(|j| *w.add(512 * j + v));
-            for (i, p) in xp.iter().enumerate() {
-                let xv = _mm256_loadu_ps(p.add(8 * v));
-                for (sj, wj) in s.iter_mut().zip(&wv) {
-                    sj[i] = _mm256_fmadd_ps(*wj, xv, sj[i]);
-                }
-            }
-        }
-        for (aj, sj) in a.iter_mut().zip(&s) {
-            aj[..T].copy_from_slice(sj);
+    for (j, oj) in out.chunks_mut(nt).take(g).enumerate() {
+        for (i, o) in oj.iter_mut().enumerate() {
+            // SAFETY: the vector of row j and token i in its tile, at a multiple of 32
+            *o = unsafe { kernels::sum8(acc[i / 4].0.as_ptr().add(32 * j + 8 * (i % 4))) };
         }
     }
 }
@@ -138,7 +120,7 @@ mod tests {
             let (_, s) = random_mat(fmt, 2, k, true, &mut seed);
             let q: Vec<u8> = (0..fmt.parts(2, k).0).map(|i| i as u8).collect();
             let m = Mat { fmt, q: &q, s: &s, factor: 1.0, rows: 2, k };
-            let mut buf = std::mem::MaybeUninit::<[__m256; 512]>::uninit();
+            let mut buf = std::mem::MaybeUninit::<Rows>::uninit();
             let w = buf.as_mut_ptr() as *mut f32;
             let mut want = vec![0f32; k];
             for r in 0..2 {
@@ -154,7 +136,12 @@ mod tests {
                 };
                 m.dequant_row(r, &mut want);
                 for (i, (g, v)) in got.iter().zip(&want).enumerate() {
-                    assert_eq!(g, v, "{fmt:?} row {r} value {i}: code byte {:#x}", qr[if fmt == Fmt::NvFp4 { i / 2 } else { i }]);
+                    assert_eq!(
+                        g,
+                        v,
+                        "{fmt:?} row {r} value {i}: code byte {:#x}",
+                        qr[if fmt == Fmt::NvFp4 { i / 2 } else { i }]
+                    );
                 }
             }
         }
@@ -167,7 +154,8 @@ mod tests {
             let (q, s) = random_mat(fmt, 10, k, true, &mut seed);
             let m = Mat { fmt, q: &q, s: &s, factor: 1.0, rows: 10, k };
             let xs: Vec<Vec<f32>> = (0..9).map(|_| random_x(k, &mut seed)).collect();
-            for (nr, nt) in [(1, 1), (2, 3), (3, 4), (4, 5), (5, 8), (8, 9), (7, 2)] {
+            // every tile of 1 to 3 rows and 1 to 4 tokens
+            for (nr, nt) in [(1, 1), (2, 3), (3, 4), (4, 5), (5, 8), (8, 9), (7, 2), (2, 2), (6, 7), (1, 3)] {
                 let refs: Vec<&[f32]> = xs[..nt].iter().map(|x| &x[..]).collect();
                 let mut out = vec![f32::NAN; nr * nt];
                 dot_rows(&m, 2, nr, &refs, &mut out);

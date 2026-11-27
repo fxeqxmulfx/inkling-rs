@@ -91,20 +91,6 @@ pub fn dot_mxfp8_ref(q: &[u8], s: &[u8], x: &[f32]) -> f32 {
     acc
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn hsum(v: __m256) -> f32 {
-    hsum128(_mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn hsum128(s: __m128) -> f32 {
-    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    let s = _mm_add_ss(s, _mm_movehdup_ps(s));
-    _mm_cvtss_f32(s)
-}
-
 /// dst = src by non-temporal stores, which skip the read of dst's lines and leave them out of the caches: for host
 /// copies that the GPU then reads by DMA while the other cores keep DRAM busy, where they copy about 1.7 times as fast
 /// as memcpy. Call [`store_fence`] before the GPU may read dst.
