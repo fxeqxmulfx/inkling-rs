@@ -1,9 +1,6 @@
 //! CPU kernels of the experts that miss the GPU cache, AVX2: rows as the checkpoint has them (experts.rs), ModelOpt
 //! NVFP4 and MXFP8, against f32 activations. The kernels decode the stored values exactly (through f16) and sum in f32.
 
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
-
 use crate::experts::{FP4X2, Fmt, Mat, e4m3, e4m3_abs, ue8m0};
 use crate::x86::kernels;
 
@@ -110,10 +107,7 @@ pub fn copy_nt(dst: &mut [u8], src: &[u8]) {
 /// Orders the stores of [`copy_nt`] before the stores after it, such as the driver's for a DMA from dst.
 pub fn store_fence() {
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: sfence has no operands
-    unsafe {
-        _mm_sfence()
-    };
+    kernels::store_fence();
 }
 
 #[cfg(test)]

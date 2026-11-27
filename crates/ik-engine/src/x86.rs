@@ -295,6 +295,12 @@ pub mod kernels {
         ret();
     }
 
+    /// Orders the stores of `copy_nt` before the stores after it.
+    pub extern "sysv64" fn store_fence() {
+        sfence();
+        ret();
+    }
+
     /// For `vpshufb`, in both lanes: the high byte of the f16 of each E2M1 code times 2^-14, which is exact. The code
     /// s e1 e0 m goes to s 0 0 0 e1 e0 m 0: the exponent e1 e0 over f16's bias of 15 against E2M1's 1, and with
     /// e1 e0 = 0 the subnormals of both, m/2 against m/2 2^-14.
