@@ -17,3 +17,8 @@ lto = "thin"
 
 [profile.dev]
 opt-level = 1
+
+# kernite's prototype of what the engine needs, in the worktree beside this one.
+[patch.crates-io]
+kernite-macros = { path = "../inkling/crates/macros" }
+kernite-cuda = { path = "../inkling/crates/cuda" }
