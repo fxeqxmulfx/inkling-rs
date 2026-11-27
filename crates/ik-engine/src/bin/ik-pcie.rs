@@ -1,16 +1,16 @@
 //! Host->device bandwidth from pinned memory, alone and while CPU threads stream RAM: `ik-pcie`
-use ik_engine::cuda::{Ctx, DevBuf, Event, HostBuf, Stream, copy_h2d_async};
+use ik_engine::cuda::{Ctx, DevBuf, Event, HostBuf, Stream, copy};
 fn main() -> Result<(), String> {
     let _ctx = Ctx::new(0)?;
     let s = Stream::new()?;
     let n = 256 << 20;
     let h = HostBuf::new(n)?;
     let d = DevBuf::new(n)?;
-    let (e0, e1) = (Event::new(true)?, Event::new(true)?);
+    let (e0, e1) = (Event::timed()?, Event::timed()?);
     let run = |label: &str| -> Result<(), String> {
         e0.record(&s)?;
         for _ in 0..8 {
-            copy_h2d_async(d.ptr, h.ptr, n, &s)?;
+            copy(d.ptr, h.ptr as u64, n, &s)?;
         }
         e1.record(&s)?;
         e1.sync()?;

@@ -98,6 +98,7 @@ dependencies = [
  "fancy-regex",
  "half",
  "ik-kernels",
+ "kernite-cuda",
  "kernite-macros",
  "libc",
  "memmap2",
