@@ -3,10 +3,9 @@
 //! distance d as scale q.k, plus its relative bias where d is under the extent, less its sink; the partial of a set
 //! of distances is m = max s, l = sum exp(s - m) and acc = sum exp(s - m) v.
 
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
-
 use crate::cpu::simd;
+#[cfg(target_arch = "x86_64")]
+use crate::x86::kernels;
 
 pub const HEADS: usize = 24;
 pub const KV_HEADS: usize = 8;
@@ -31,7 +30,9 @@ pub struct Query<'a> {
     pub pos: usize,
 }
 
-/// The softmax partial of a set of distances, for one head.
+/// The softmax partial of a set of distances, for one head: m at byte 0, l at 4 and acc at 8, as kernels::values
+/// writes them.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Partial {
     pub m: f32,
@@ -150,192 +151,76 @@ unsafe fn rows_scalar(qy: &Query, k: *const u16, v: *const u16, lo: usize, hi: u
     }
 }
 
-/// rows with AVX2: a row's 24 scores as 3 vectors of 8 heads, their exps 8 at a time, and the values of a block in
-/// tiles of 3 heads by 32 dims that stay in registers over its rows. The rows go in rising addresses, from distance
-/// hi - 1 down: in falling ones the DRAM gave 30.7 GB/s, not 33.5.
+/// What kernels::scores reads of a query and a set of distances, a word each.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
+#[repr(C)]
+struct Scoring {
+    /// the queries [24][128] times the scale
+    qs: *const f32,
+    /// r as [16][24]: a row's bias is the sum over rr of its profile value times rt[rr]
+    rt: *const f32,
+    sink: *const f32,
+    proj: *const u16,
+    extent: usize,
+    /// lo + AHEAD: a row at this distance or more fetches the K row AHEAD rows on
+    ahead: usize,
+}
+
+/// A block's scores, 24 a row, and the 24 vectors of a row's dots that kernels::scores sums 8 to a vector.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+struct Block {
+    s: [[f32; HEADS]; BLOCK],
+    hv: [[f32; 8]; HEADS],
+}
+
+/// rows with AVX2, by kernite's kernels: a row's 24 scores as 3 vectors of 8 heads, their exps 8 at a time, and the
+/// values of a block in tiles of 3 heads by 32 dims that stay in registers over its rows. The rows go in rising
+/// addresses, from distance hi - 1 down: in falling ones the DRAM gave 30.7 GB/s, not 33.5.
+///
+/// # Safety
+/// The CPU has AVX2, FMA and F16C; rows pos - hi + 1 ..= pos - lo of k and v hold ROW f16 values each, readable.
+#[cfg(target_arch = "x86_64")]
 unsafe fn rows_avx2(qy: &Query, k: *const u16, v: *const u16, lo: usize, hi: usize, out: &mut [Partial; HEADS]) {
     let qs: Vec<f32> = qy.q[..HEADS * DIM].iter().map(|&x| x * qy.scale).collect();
-    // r as [16][24]: a row's bias is the sum over rr of its profile value times rt[rr]
     let rt: Vec<f32> = (0..N_REL * HEADS).map(|i| qy.r[i % HEADS * N_REL + i / HEADS]).collect();
-    let sink = [ld8(qy.sink, 0), ld8(qy.sink, 8), ld8(qy.sink, 16)];
-    let (mut om, mut ol) = ([0f32; HEADS], [0f32; HEADS]);
+    let a = Scoring {
+        qs: qs.as_ptr(),
+        rt: rt.as_ptr(),
+        sink: qy.sink.as_ptr(),
+        proj: qy.proj.as_ptr(),
+        extent: qy.extent,
+        ahead: lo + AHEAD,
+    };
+    // the 24 maxes, then the 24 sums
+    let mut ml = [0f32; 2 * HEADS];
     for (h, o) in out.iter().enumerate() {
-        (om[h], ol[h]) = (o.m, o.l);
+        (ml[h], ml[HEADS + h]) = (o.m, o.l);
     }
-    let (mut m, mut l) = ([ld8(&om, 0), ld8(&om, 8), ld8(&om, 16)], [ld8(&ol, 0), ld8(&ol, 8), ld8(&ol, 16)]);
     // the K or V row at distance d
     let row = |p: *const u16, d: usize| p.wrapping_add((qy.pos - d) * ROW);
-    let fetch = |p: *const u16| {
-        for c in 0..ROW * 2 / 64 {
-            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(c * 32) as *const i8);
+    let mut block = std::mem::MaybeUninit::<Block>::uninit();
+    let s = block.as_mut_ptr() as *mut f32;
+    let mut f = [0f32; HEADS];
+    // SAFETY: as the caller says; each kernel reads the rows of the block, from distance d1 - 1 down, and the scores
+    // it is given, which kernels::scores writes first; out is 24 partials as repr(C) lays them out
+    unsafe {
+        if hi > lo {
+            kernels::fetch(row(k, hi - 1), (hi - lo).min(AHEAD));
         }
-    };
-    // the rows in rising addresses: blocks from distance hi - 1 down, row b of a block at distance d1 - 1 - b
-    for d in (hi.saturating_sub(AHEAD).max(lo)..hi).rev() {
-        fetch(row(k, d));
-    }
-    let mut s = [[0f32; HEADS]; BLOCK];
-    let mut d1 = hi;
-    while d1 > lo {
-        let nb = (d1 - lo).min(BLOCK);
-        for (b, sb) in s.iter_mut().enumerate().take(nb) {
-            let d = d1 - 1 - b;
-            if d >= lo + AHEAD {
-                fetch(row(k, d - AHEAD));
-            }
-            fetch(row(v, d));
-            // SAFETY: the row is readable (the caller)
-            let mut x = unsafe { scores(&qs, row(k, d)) };
-            if d < qy.extent {
-                for rr in 0..N_REL {
-                    let p = _mm256_set1_ps(bf16_f32(qy.proj[rr * qy.extent + d]));
-                    for (c, x) in x.iter_mut().enumerate() {
-                        *x = _mm256_fmadd_ps(ld8(&rt, rr * HEADS + 8 * c), p, *x);
-                    }
-                }
-            }
-            for (c, x) in x.iter().enumerate() {
-                st8(sb, 8 * c, _mm256_sub_ps(*x, sink[c]));
-            }
+        // row b of a block at distance d1 - 1 - b
+        let mut d1 = hi;
+        while d1 > lo {
+            let nb = (d1 - lo).min(BLOCK);
+            kernels::scores(&a as *const Scoring as *const usize, row(k, d1 - 1), row(v, d1 - 1), nb, d1 - 1, s);
+            kernels::softmax(ml.as_mut_ptr(), s, nb, f.as_mut_ptr());
+            kernels::values(s, row(v, d1 - 1), nb, f.as_ptr(), out.as_mut_ptr() as *mut f32);
+            d1 -= nb;
         }
-        // the new maxes, the sums rescaled once where they grew, then the block's weights
-        let mut alpha = [0f32; HEADS];
-        let mut grew = 0u32;
-        for c in 0..3 {
-            let mut mn = m[c];
-            for sb in &s[..nb] {
-                mn = _mm256_max_ps(mn, ld8(sb, 8 * c));
-            }
-            grew |= (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GT_OQ>(mn, m[c])) as u32) << (8 * c);
-            let a = exp8(_mm256_sub_ps(m[c], mn));
-            st8(&mut alpha, 8 * c, a);
-            (m[c], l[c]) = (mn, _mm256_mul_ps(l[c], a));
-        }
-        for (h, o) in out.iter_mut().enumerate().filter(|(h, _)| grew >> h & 1 != 0) {
-            let a = _mm256_set1_ps(alpha[h]);
-            for i in (0..DIM).step_by(8) {
-                let x = _mm256_mul_ps(ld8(&o.acc, i), a);
-                st8(&mut o.acc, i, x);
-            }
-        }
-        for sb in s[..nb].iter_mut() {
-            for c in 0..3 {
-                let p = exp8(_mm256_sub_ps(ld8(sb, 8 * c), m[c]));
-                st8(sb, 8 * c, p);
-                l[c] = _mm256_add_ps(l[c], p);
-            }
-        }
-        for g in 0..KV_HEADS {
-            for t in 0..DIM / 32 {
-                // a[i][j]: dims 32 t + 8 i .. of head 3 g + j
-                let mut a = [[_mm256_setzero_ps(); 3]; 4];
-                for (b, sb) in s.iter().enumerate().take(nb) {
-                    let vr = row(v, d1 - 1 - b).wrapping_add(g * DIM + 32 * t);
-                    let p = [_mm256_broadcast_ss(&sb[3 * g]), _mm256_broadcast_ss(&sb[3 * g + 1]), _mm256_broadcast_ss(&sb[3 * g + 2])];
-                    for (i, a) in a.iter_mut().enumerate() {
-                        // SAFETY: the row is readable (the caller)
-                        let x = _mm256_cvtph_ps(unsafe { _mm_loadu_si128(vr.add(8 * i) as *const __m128i) });
-                        for (a, p) in a.iter_mut().zip(p) {
-                            *a = _mm256_fmadd_ps(p, x, *a);
-                        }
-                    }
-                }
-                for (i, a) in a.iter().enumerate() {
-                    for (j, a) in a.iter().enumerate() {
-                        let o = &mut out[3 * g + j].acc;
-                        let x = _mm256_add_ps(ld8(o, 32 * t + 8 * i), *a);
-                        st8(o, 32 * t + 8 * i, x);
-                    }
-                }
-            }
-        }
-        d1 -= nb;
-    }
-    for c in 0..3 {
-        st8(&mut om, 8 * c, m[c]);
-        st8(&mut ol, 8 * c, l[c]);
     }
     for (h, o) in out.iter_mut().enumerate() {
-        (o.m, o.l) = (om[h], ol[h]);
+        (o.m, o.l) = (ml[h], ml[HEADS + h]);
     }
-}
-
-/// The 24 heads' dots of the scaled queries qs [24][128] with the K row at k, as 3 vectors of 8 heads.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn scores(qs: &[f32], k: *const u16) -> [__m256; 3] {
-    assert!(qs.len() >= HEADS * DIM);
-    let mut hv = [_mm256_setzero_ps(); HEADS];
-    for g in 0..KV_HEADS {
-        let mut a = [[_mm256_setzero_ps(); 2]; 3];
-        for i in 0..DIM / 16 {
-            // SAFETY: the row has 1024 values (the caller)
-            let kv = unsafe { [_mm256_cvtph_ps(_mm_loadu_si128(k.add(g * DIM + 16 * i) as *const __m128i)), _mm256_cvtph_ps(_mm_loadu_si128(k.add(g * DIM + 16 * i + 8) as *const __m128i))] };
-            for (j, a) in a.iter_mut().enumerate() {
-                for (h, a) in a.iter_mut().enumerate() {
-                    // SAFETY: qs has 24 * 128 floats
-                    *a = _mm256_fmadd_ps(unsafe { _mm256_loadu_ps(qs.as_ptr().add((3 * g + j) * DIM + 16 * i + 8 * h)) }, kv[h], *a);
-                }
-            }
-        }
-        for (j, a) in a.iter().enumerate() {
-            hv[3 * g + j] = _mm256_add_ps(a[0], a[1]);
-        }
-    }
-    [sum8(&hv[..8]), sum8(&hv[8..16]), sum8(&hv[16..])]
-}
-
-/// The 8 floats of p from i.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-fn ld8(p: &[f32], i: usize) -> __m256 {
-    let p = &p[i..i + 8];
-    // SAFETY: 8 floats
-    unsafe { _mm256_loadu_ps(p.as_ptr()) }
-}
-
-/// x into the 8 floats of p from i.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-fn st8(p: &mut [f32], i: usize, x: __m256) {
-    let p = &mut p[i..i + 8];
-    // SAFETY: 8 floats
-    unsafe { _mm256_storeu_ps(p.as_mut_ptr(), x) }
-}
-
-/// Lane i: the sum of the lanes of v[i], i = 0..8.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-fn sum8(v: &[__m256]) -> __m256 {
-    let t = [_mm256_hadd_ps(v[0], v[1]), _mm256_hadd_ps(v[2], v[3]), _mm256_hadd_ps(v[4], v[5]), _mm256_hadd_ps(v[6], v[7])];
-    // lanes of v0 .. v3 summed in fours: the low halves, then the high ones
-    let (u0, u1) = (_mm256_hadd_ps(t[0], t[1]), _mm256_hadd_ps(t[2], t[3]));
-    _mm256_add_ps(_mm256_permute2f128_ps::<0x20>(u0, u1), _mm256_permute2f128_ps::<0x31>(u0, u1))
-}
-
-/// e^x in 8 lanes for x up to 0, within 2 ulp; below -87.3 as at -87.3 (1.2e-38). Cephes' expf: x = n ln 2 + r,
-/// e^r by its polynomial.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-fn exp8(x: __m256) -> __m256 {
-    let x = _mm256_max_ps(x, _mm256_set1_ps(-87.3));
-    let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E)));
-    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693_359_4), x);
-    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.121_944_4e-4), r);
-    let mut y = _mm256_set1_ps(1.987_569_1e-4);
-    for c in [1.398_2e-3, 8.333_452e-3, 4.166_579_6e-2, 0.166_666_65, 0.5] {
-        y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(c));
-    }
-    let y = _mm256_add_ps(_mm256_fmadd_ps(y, _mm256_mul_ps(r, r), r), _mm256_set1_ps(1.0));
-    let e = _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)));
-    _mm256_mul_ps(y, _mm256_castsi256_ps(e))
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 //! The CPU kernels, in kernite's x86: AVX2, FMA and F16C, as their listings say. Each is written as LLVM compiled the
-//! `std::arch` code it replaces, instruction for instruction, and its listing is held to that code's.
+//! `std::arch` code it replaces, instruction for instruction, and its listing is held to that code's. The attention
+//! kernels do that code's float operations in its order, bit for bit, but without its call of memset, its checks of
+//! bounds and its spills, each row.
 
 /// The kernels.
 #[kernite_macros::kernels]
@@ -546,5 +548,262 @@ pub mod kernels {
         vmovaps(sum, [v]);
         hsum(sum, high);
         ret(sum.xmm);
+    }
+
+    /// e^x in each lane of `x`, into `x`, by Cephes' expf: x = n ln 2 + r, e^r by its polynomial, within 2 ulp for x
+    /// up to 0, and x below -87.3 as -87.3 (1.2e-38); `n`, `r` and `y` are scratch.
+    fn exp8(x: ymm, n: ymm, r: ymm, y: ymm) {
+        vmaxps(x, x, [[-87.3f32; 8]]);
+        vmulps(n, x, [[std::f32::consts::LOG2_E; 8]]);
+        vroundps(n, n, 8);
+        vmovaps(r, x);
+        vfnmadd231ps(r, n, [[0.693_359_4f32; 8]]);
+        vfnmadd231ps(r, n, [[-2.121_944_4e-4f32; 8]]);
+        vmovaps(y, [[1.987_569_1e-4f32; 8]]);
+        for c in [1.398_2e-3f32, 8.333_452e-3, 4.166_579_6e-2, 0.166_666_65, 0.5] {
+            vfmadd213ps(y, r, [[c; 8]]);
+        }
+        vmulps(x, r, r);
+        vfmadd213ps(y, x, r);
+        vaddps(y, y, [[1.0f32; 8]]);
+        vcvtps2dq(n, n);
+        vpaddd(n, n, [[127i32; 8]]);
+        vpslld(n, n, 23);
+        vmulps(x, y, n);
+    }
+
+    /// Fetches the `n` K or V rows from `p` on, 2048 bytes each, into each level of the cache.
+    pub unsafe extern "sysv64" fn fetch(p: *const u16, n: usize) {
+        test(n, n);
+        je(done);
+        label(row);
+        for c in 0..32 {
+            prefetcht0([p + 64 * c]);
+        }
+        add(p, 2048);
+        dec(n);
+        jne(row);
+        label(done);
+        ret();
+    }
+
+    /// The scores of the `nb` rows of a block, 1 to 32, into `s`, 24 floats a row: row b is at distance `d` - b, its K
+    /// row at `k` + 2048 b bytes and its V row at `v` + 2048 b. `a` holds a word each: the queries [24][128] times the
+    /// scale, the relative weights by profile [16][24], the sinks [24], the bias profiles [16][extent] in bf16, the
+    /// extent, and lo + 2. A row fetches its V row, and the K row 2 rows on where that is at lo or more. Its 24 dots go
+    /// a KV head at a time: two sums of 8 dims for each of its 3 query heads, added, and the 24 vectors kept at `s` +
+    /// 3072, a multiple of 32, then summed 8 heads to a vector. The bias is added where d is under the extent, and the
+    /// sink taken off.
+    pub unsafe extern "sysv64" fn scores(
+        a: *const usize,
+        k: *const u16,
+        v: *const u16,
+        nb: usize,
+        d: usize,
+        s: *mut f32,
+    ) {
+        let (sb, qs, kp, hp, g, sk): (gpr, gpr, gpr, gpr, gpr, gpr);
+        let x: [ymm; 3];
+        mov(sb, s);
+        label(row);
+        cmp(d, [a + 40]);
+        jb(near);
+        for c in 0..32 {
+            prefetcht0([k + 4096 + 64 * c]);
+        }
+        label(near);
+        for c in 0..32 {
+            prefetcht0([v + 64 * c]);
+        }
+        mov(qs, [a]);
+        mov(kp, k);
+        lea(hp, [s + 3072]);
+        mov(g, 8);
+        label(head);
+        note("query head j of the KV head: dims 16 i to 16 i + 7 into acc[2 j], 16 i + 8 on into acc[2 j + 1]");
+        let acc: [ymm; 6];
+        let kv: [ymm; 2];
+        for j in 0..6 {
+            zero(acc[j]);
+        }
+        for i in 0..8 {
+            vcvtph2ps(kv[0], [kp + 32 * i]);
+            vcvtph2ps(kv[1], [kp + 32 * i + 16]);
+            for j in 0..3 {
+                vfmadd231ps(acc[2 * j], kv[0], [qs + 512 * j + 64 * i]);
+                vfmadd231ps(acc[2 * j + 1], kv[1], [qs + 512 * j + 64 * i + 32]);
+            }
+        }
+        for j in 0..3 {
+            vaddps(acc[2 * j], acc[2 * j], acc[2 * j + 1]);
+            vmovaps([hp + 32 * j], acc[2 * j]);
+        }
+        add(kp, 256);
+        add(qs, 1536);
+        add(hp, 96);
+        dec(g);
+        jne(head);
+        note("lane i of x[c]: the sum of the lanes of head 8 c + i's vector");
+        for c in 0..3 {
+            let (t0, t1, t2, t3): (ymm, ymm, ymm, ymm);
+            vmovaps(t0, [s + 3072 + 256 * c]);
+            vhaddps(t0, t0, [s + 3072 + 256 * c + 32]);
+            vmovaps(t1, [s + 3072 + 256 * c + 64]);
+            vhaddps(t1, t1, [s + 3072 + 256 * c + 96]);
+            vmovaps(t2, [s + 3072 + 256 * c + 128]);
+            vhaddps(t2, t2, [s + 3072 + 256 * c + 160]);
+            vmovaps(t3, [s + 3072 + 256 * c + 192]);
+            vhaddps(t3, t3, [s + 3072 + 256 * c + 224]);
+            vhaddps(t0, t0, t1);
+            vhaddps(t2, t2, t3);
+            vperm2f128(t1, t0, t2, 0x20);
+            vperm2f128(t3, t0, t2, 0x31);
+            vaddps(x[c], t1, t3);
+        }
+        cmp(d, [a + 32]);
+        jae(far);
+        note("the bias: each profile's value at d times its weights, profile by profile");
+        let (pd, step, rt): (gpr, gpr, gpr);
+        let p: ymm;
+        mov(pd, [a + 24]);
+        lea(pd, [pd + d * 2]);
+        mov(step, [a + 32]);
+        add(step, step);
+        mov(rt, [a + 8]);
+        for rr in 0..16 {
+            note("the f32 of the bf16: its bits in the high half of each lane");
+            vpbroadcastw(p, [pd]);
+            vpslld(p, p, 16);
+            for c in 0..3 {
+                vfmadd231ps(x[c], p, [rt + 96 * rr + 32 * c]);
+            }
+            if rr < 15 {
+                add(pd, step);
+            }
+        }
+        label(far);
+        mov(sk, [a + 16]);
+        for c in 0..3 {
+            vsubps(x[c], x[c], [sk + 32 * c]);
+            vmovups([sb + 32 * c], x[c]);
+        }
+        add(k, 2048);
+        add(v, 2048);
+        add(sb, 96);
+        dec(d);
+        dec(nb);
+        jne(row);
+        ret();
+    }
+
+    /// A block's softmax over its `nb` rows of scores at `s`, 1 or more, 24 floats a row, for the 24 heads whose maxes
+    /// and sums are at `ml`, the 24 maxes then the 24 sums. Each head's max takes in the block's; its sum is times
+    /// e^(max - the new max); `f`, 24 floats, gets that factor where the max grew, else 1; and each score s becomes
+    /// e^(s - the new max), added to the sum.
+    pub unsafe extern "sysv64" fn softmax(ml: *mut f32, s: *mut f32, nb: usize, f: *mut f32) {
+        let (sb, b): (gpr, gpr);
+        let (m, l): ([ymm; 3], [ymm; 3]);
+        let (x, n, r, y): (ymm, ymm, ymm, ymm);
+        for c in 0..3 {
+            let (mn, grew, one): (ymm, ymm, ymm);
+            vmovups(m[c], [ml + 32 * c]);
+            vmovups(l[c], [ml + 96 + 32 * c]);
+            vmovaps(mn, m[c]);
+            mov(sb, s);
+            mov(b, nb);
+            label(max);
+            vmaxps(mn, mn, [sb + 32 * c]);
+            add(sb, 96);
+            dec(b);
+            jne(max);
+            vcmpgt_oqps(grew, mn, m[c]);
+            vsubps(x, m[c], mn);
+            exp8(x, n, r, y);
+            vmulps(l[c], l[c], x);
+            vmovaps(one, [[1.0f32; 8]]);
+            vblendvps(x, one, x, grew);
+            vmovups([f + 32 * c], x);
+            vmovaps(m[c], mn);
+        }
+        mov(sb, s);
+        mov(b, nb);
+        label(exps);
+        for c in 0..3 {
+            vmovups(x, [sb + 32 * c]);
+            vsubps(x, x, m[c]);
+            exp8(x, n, r, y);
+            vmovups([sb + 32 * c], x);
+            vaddps(l[c], l[c], x);
+        }
+        add(sb, 96);
+        dec(b);
+        jne(exps);
+        for c in 0..3 {
+            vmovups([ml + 32 * c], m[c]);
+            vmovups([ml + 96 + 32 * c], l[c]);
+        }
+        ret();
+    }
+
+    /// A block's values into the 24 heads' sums: head h's 128, at `out` + 520 h + 8 bytes as the partials hold them,
+    /// become f[h] times what they were, plus each row's weight s[b][h] times the dims of h's KV head in the row's V
+    /// row, at `v` + 2048 b; the weights of the `nb` rows, 1 or more, are at `s`, 24 floats a row. Tiles of 3 heads by
+    /// 32 dims, whose 12 sums stay in registers over the rows.
+    pub unsafe extern "sysv64" fn values(s: *const f32, v: *const u16, nb: usize, f: *const f32, out: *mut f32) {
+        let (g, t, b, sb, vb, vt, o): (gpr, gpr, gpr, gpr, gpr, gpr, gpr);
+        add(out, 8);
+        mov(g, 8);
+        label(kv);
+        mov(vt, v);
+        mov(o, out);
+        mov(t, 4);
+        label(tile);
+        note("acc[3 i + j]: dims 32 t + 8 i on of head 3 g + j");
+        let acc: [ymm; 12];
+        for j in 0..12 {
+            zero(acc[j]);
+        }
+        mov(sb, s);
+        mov(vb, vt);
+        mov(b, nb);
+        label(rows);
+        let p: [ymm; 3];
+        for j in 0..3 {
+            vbroadcastss(p[j], [sb + 4 * j]);
+        }
+        for i in 0..4 {
+            let x: ymm;
+            vcvtph2ps(x, [vb + 16 * i]);
+            for j in 0..3 {
+                vfmadd231ps(acc[3 * i + j], p[j], x);
+            }
+        }
+        add(sb, 96);
+        add(vb, 2048);
+        dec(b);
+        jne(rows);
+        let fs: [ymm; 3];
+        for j in 0..3 {
+            vbroadcastss(fs[j], [f + 4 * j]);
+        }
+        for i in 0..4 {
+            for j in 0..3 {
+                let y: ymm;
+                vmulps(y, fs[j], [o + 520 * j + 32 * i]);
+                vaddps(y, y, acc[3 * i + j]);
+                vmovups([o + 520 * j + 32 * i], y);
+            }
+        }
+        add(vt, 64);
+        add(o, 128);
+        dec(t);
+        jne(tile);
+        add(v, 256);
+        add(s, 12);
+        add(f, 12);
+        add(out, 1560);
+        dec(g);
+        jne(kv);
+        ret();
     }
 }
