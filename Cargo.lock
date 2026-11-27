@@ -98,6 +98,7 @@ dependencies = [
  "fancy-regex",
  "half",
  "ik-kernels",
+ "kernite-cpu",
  "kernite-cuda",
  "kernite-macros",
  "libc",
@@ -146,6 +147,10 @@ dependencies = [
 
 [[package]]
 name = "kernite-core"
+version = "0.7.0"
+
+[[package]]
+name = "kernite-cpu"
 version = "0.7.0"
 
 [[package]]

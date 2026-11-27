@@ -631,7 +631,7 @@ impl Engine {
         let err = HostBuf::new(64)?;
         let cpu_out = HostBuf::new(4 * 8 * n)?;
         let threads = if opt.threads.is_empty() { vec![None] } else { opt.threads.clone() };
-        let pool = Pool::new(ex.clone(), &job, &ack, &cpu_out, hp.n_phys, hp.n_expert, threads);
+        let pool = Pool::new(ex.clone(), &job, &ack, &cpu_out, hp.n_phys, hp.n_expert, threads)?;
         let mut e = Engine {
             params: DevBuf::zeroed(16, &s)?,
             ptrs: DevBuf::zeroed(8 * 16384, &s)?,

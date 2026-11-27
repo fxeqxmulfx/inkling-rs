@@ -22,3 +22,4 @@ opt-level = 1
 [patch.crates-io]
 kernite-macros = { path = "../inkling/crates/macros" }
 kernite-cuda = { path = "../inkling/crates/cuda" }
+kernite-cpu = { path = "../inkling/crates/cpu" }

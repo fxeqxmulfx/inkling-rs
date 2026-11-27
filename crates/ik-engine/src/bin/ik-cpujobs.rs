@@ -42,7 +42,7 @@ fn main() -> Result<(), String> {
         seed
     };
     for t in &teams {
-        let pool = Pool::new(ex.clone(), &job, &ack, &out, hp.n_phys, ne, team(t));
+        let pool = Pool::new(ex.clone(), &job, &ack, &out, hp.n_phys, ne, team(t))?;
         let p = job.ptr as *mut u32;
         // SAFETY: host-mapped memory the pool reads after seq, as the GPU writes it
         let (seq, ackv) = unsafe { (&*(p as *const AtomicU32), &*(ack.ptr as *const AtomicU32)) };
