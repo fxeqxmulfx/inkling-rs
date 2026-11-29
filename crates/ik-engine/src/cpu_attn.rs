@@ -77,6 +77,36 @@ pub fn bf16_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
+/// A query as kernels::scores takes it: the queries [24][128] times the scale, and the relative weights by profile
+/// [16][24]. Made once per token, for the rows of a visit.
+pub struct Prep {
+    qs: Vec<f32>,
+    rt: Vec<f32>,
+}
+
+impl Prep {
+    pub fn new(qy: &Query) -> Prep {
+        Prep {
+            qs: qy.q[..HEADS * DIM].iter().map(|&x| x * qy.scale).collect(),
+            rt: (0..N_REL * HEADS).map(|i| qy.r[i % HEADS * N_REL + i / HEADS]).collect(),
+        }
+    }
+}
+
+/// `rows` of a query that was prepared: the queries' scaling and transposition are not done again.
+///
+/// # Safety
+/// As `rows`, and `prep` is of `qy`.
+pub unsafe fn rows_prep(qy: &Query, prep: &Prep, k: *const u16, v: *const u16, lo: usize, hi: usize, out: &mut [Partial; HEADS]) {
+    #[cfg(target_arch = "x86_64")]
+    if simd() {
+        // SAFETY: as the caller says
+        return unsafe { rows_avx2(qy, prep, k, v, lo, hi, out) };
+    }
+    // SAFETY: as the caller says
+    unsafe { rows_scalar(qy, k, v, lo, hi, out) }
+}
+
 /// Rows scored at a time: their scores, then one rescale of each head's sums, then their values.
 const BLOCK: usize = 32;
 /// While a row is scored, its V row is fetched for the block's values, and the K row this many rows on for the scores:
@@ -93,7 +123,7 @@ pub unsafe fn rows(qy: &Query, k: *const u16, v: *const u16, lo: usize, hi: usiz
     #[cfg(target_arch = "x86_64")]
     if simd() {
         // SAFETY: the CPU has AVX2, FMA and F16C; the rows as the caller says
-        return unsafe { rows_avx2(qy, k, v, lo, hi, out) };
+        return unsafe { rows_avx2(qy, &Prep::new(qy), k, v, lo, hi, out) };
     }
     // SAFETY: as the caller says
     unsafe { rows_scalar(qy, k, v, lo, hi, out) }
@@ -181,12 +211,10 @@ struct Block {
 /// # Safety
 /// The CPU has AVX2, FMA and F16C; rows pos - hi + 1 ..= pos - lo of k and v hold ROW f16 values each, readable.
 #[cfg(target_arch = "x86_64")]
-unsafe fn rows_avx2(qy: &Query, k: *const u16, v: *const u16, lo: usize, hi: usize, out: &mut [Partial; HEADS]) {
-    let qs: Vec<f32> = qy.q[..HEADS * DIM].iter().map(|&x| x * qy.scale).collect();
-    let rt: Vec<f32> = (0..N_REL * HEADS).map(|i| qy.r[i % HEADS * N_REL + i / HEADS]).collect();
+unsafe fn rows_avx2(qy: &Query, prep: &Prep, k: *const u16, v: *const u16, lo: usize, hi: usize, out: &mut [Partial; HEADS]) {
     let a = Scoring {
-        qs: qs.as_ptr(),
-        rt: rt.as_ptr(),
+        qs: prep.qs.as_ptr(),
+        rt: prep.rt.as_ptr(),
         sink: qy.sink.as_ptr(),
         proj: qy.proj.as_ptr(),
         extent: qy.extent,

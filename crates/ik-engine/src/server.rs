@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use crate::chat::{self, Delta, Parser};
 use crate::compact;
-use crate::engine::{Engine, T_MAX};
+use crate::engine::T_MAX;
+use crate::model::Model;
 
 /// Tokens of a progress note's branch, its request and its text, at most; the checkpoint comes back from T_MAX.
 const NOTE_BRANCH: usize = 256;
@@ -146,11 +147,11 @@ impl Noter {
 /// grows by `cap` tokens at most. Sampled as the request asks but no hotter than 0.6 (at 1.0 a summary went on solving,
 /// at 0.3 it looped); a line that repeats an earlier one is dropped, and after 4 such the text ends. `on(piece, tokens
 /// kept so far)` sees each piece; false from it (the client left) stops it: Ok(None).
-fn generate(eng: &mut Engine, tok: &Tokenizer, mut logits: Vec<f32>, cap: usize, params: &SamplingParams, on: &mut dyn FnMut(&str, usize) -> bool) -> Result<Option<Vec<u32>>, String> {
+fn generate(eng: &mut dyn Model, tok: &Tokenizer, mut logits: Vec<f32>, cap: usize, params: &SamplingParams, on: &mut dyn FnMut(&str, usize) -> bool) -> Result<Option<Vec<u32>>, String> {
     let mut sampler = Sampler::new(SamplingParams { temperature: params.temperature.min(0.6), ..params.clone() });
     let (mut out, mut utf8, mut lines) = (vec![], Utf8Buf::default(), compact::Lines::default());
     for step in 1..=cap {
-        let t = sampler.sample(&logits, &eng.tokens, &[]);
+        let t = sampler.sample(&logits, &eng.tokens(), &[]);
         if tok.is_control(t) || tok.eos.contains(&t) {
             break;
         }
@@ -173,13 +174,13 @@ fn generate(eng: &mut Engine, tok: &Tokenizer, mut logits: Vec<f32>, cap: usize,
 /// Takes a progress note on a branch of the cache: the thinking ends, the request follows, the model writes the note,
 /// and the sequence goes back to the checkpoint, so the logits the caller holds stay right. Streams it; returns
 /// whether the client is still there.
-fn take_note(eng: &mut Engine, tok: &Tokenizer, nt: &mut Noter, params: &SamplingParams, tx: &Sender<Event>) -> Result<bool, String> {
+fn take_note(eng: &mut dyn Model, tok: &Tokenizer, nt: &mut Noter, params: &SamplingParams, tx: &Sender<Event>) -> Result<bool, String> {
     let t0 = std::time::Instant::now();
     nt.since = 0;
     nt.wait = 0;
     let req = tok.encode(&compact::note_request(nt.system), true);
     // the branch stays within NOTE_BRANCH tokens
-    if req.len() + 24 > NOTE_BRANCH || eng.tokens.len() + NOTE_BRANCH >= eng.n_ctx {
+    if req.len() + 24 > NOTE_BRANCH || eng.tokens().len() + NOTE_BRANCH >= eng.n_ctx() {
         return Ok(true);
     }
     eng.checkpoint()?;
@@ -204,9 +205,9 @@ type Summaries = Vec<(u64, usize, String)>;
 /// replaced by a summary (made now, in chunks if they are longer than the context, or made at an earlier turn of the
 /// same chat), and the last ones kept. Returns the new prompt and how many messages a new summary covers (0: a
 /// summary from before); None to keep the prompt there is.
-fn compact_history(eng: &mut Engine, tok: &Tokenizer, job: &Job, cache: &mut Summaries) -> Result<Option<(Vec<u32>, usize)>, String> {
+fn compact_history(eng: &mut dyn Model, tok: &Tokenizer, job: &Job, cache: &mut Summaries) -> Result<Option<(Vec<u32>, usize)>, String> {
     let (Some(ch), cfg) = (&job.chat, &job.compaction) else { return Ok(None) };
-    let fits = |len: usize| len + cfg.reserve <= eng.n_ctx;
+    let fits = |len: usize| len + cfg.reserve <= eng.n_ctx();
     if !cfg.enabled || fits(job.prompt.len()) {
         return Ok(None);
     }
@@ -234,10 +235,10 @@ fn compact_history(eng: &mut Engine, tok: &Tokenizer, job: &Job, cache: &mut Sum
     let roles: Vec<String> = msgs.iter().map(role).collect();
     let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
     let head = render(&msgs[..lead], true)?.len();
-    let keep = cfg.keep.min((eng.n_ctx.saturating_sub(cfg.reserve) / 2).saturating_sub(head + budget));
+    let keep = cfg.keep.min((eng.n_ctx().saturating_sub(cfg.reserve) / 2).saturating_sub(head + budget));
     let Some(cut) = compact::cut_point(&sizes, &roles, start, keep) else { return Ok(None) };
     // the summarized messages in chunks that fit with the request, the previous summary and the new one
-    let room = eng.n_ctx.saturating_sub(3 * budget + 1024).max(1024);
+    let room = eng.n_ctx().saturating_sub(3 * budget + 1024).max(1024);
     let mut chunks: Vec<Vec<String>> = vec![vec![]];
     let mut used = 0;
     for m in &msgs[start..cut] {
@@ -266,7 +267,7 @@ fn compact_history(eng: &mut Engine, tok: &Tokenizer, job: &Job, cache: &mut Sum
         let (logits, _) = eng.feed_progress(&ids, &mut |done, _| {
             let _ = job.tx.send(Event::Compaction { stage: "history", done, total: n_ids });
         })?;
-        let cap = budget.min(eng.n_ctx.saturating_sub(n_ids + 1));
+        let cap = budget.min(eng.n_ctx().saturating_sub(n_ids + 1));
         let out = generate(eng, tok, logits, cap, &job.params, &mut |_, _| true)?.unwrap_or_default();
         let text = tok.decode(&out, false).trim().to_string();
         if text.is_empty() {
@@ -319,14 +320,14 @@ enum Compacted {
 /// sequence as the tokens before `t`, and one model message whose thinking is the summary and the end of the turn
 /// kept verbatim (tool calls and results in it as they are). `close`: a section is open at the end of the sequence
 /// (false when a prompt fed in parts was cut between messages).
-fn compact(eng: &mut Engine, tok: &Tokenizer, c: &mut Compactor, t: usize, params: &SamplingParams, show: bool, tx: &Sender<Event>, close: bool) -> Compacted {
+fn compact(eng: &mut dyn Model, tok: &Tokenizer, c: &mut Compactor, t: usize, params: &SamplingParams, show: bool, tx: &Sender<Event>, close: bool) -> Compacted {
     let open = tok.encode(&format!("{}{}", chat::MESSAGE_MODEL, chat::CONTENT_THINKING), true);
     let (head, tail) = (tok.encode(compact::SUMMARY_HEAD, false), tok.encode(compact::SUMMARY_TAIL, false));
-    let len = eng.tokens.len();
+    let len = eng.tokens().len();
     if t + open.len() >= len {
         return Compacted::NoRoom;
     }
-    let turn = &eng.tokens[t..len];
+    let turn = &eng.tokens()[t..len];
     // a turn that begins with an earlier summary: it is updated
     let again = turn.starts_with(&[open.as_slice(), head.as_slice()].concat());
     let b = if c.body > t { c.body } else { t + compact::body_start(turn, &open, &head, &tail) };
@@ -336,14 +337,14 @@ fn compact(eng: &mut Engine, tok: &Tokenizer, c: &mut Compactor, t: usize, param
     let budget = ((len - start) / 3).clamp(768, c.cfg.summary_tokens.max(768));
     let req = tok.encode(&compact::request(again, c.system, budget * 3 / 5, close, tools), true);
     // the rebuilt sequence takes half the context before the reserve at most, so that the next compaction is far
-    let target = eng.n_ctx.saturating_sub(c.cfg.reserve) / 2;
+    let target = eng.n_ctx().saturating_sub(c.cfg.reserve) / 2;
     let fixed = start + head.len() + tail.len();
-    let cap = budget.min(c.cfg.summary_tokens).min(eng.n_ctx.saturating_sub(len + req.len() + 1)).min(target.saturating_sub(fixed));
+    let cap = budget.min(c.cfg.summary_tokens).min(eng.n_ctx().saturating_sub(len + req.len() + 1)).min(target.saturating_sub(fixed));
     if cap < 256 || len <= b {
         return Compacted::NoRoom;
     }
-    let body: Vec<u32> = eng.tokens[b..len].to_vec();
-    let base: Vec<u32> = eng.tokens[..t].to_vec();
+    let body: Vec<u32> = eng.tokens()[b..len].to_vec();
+    let base: Vec<u32> = eng.tokens()[..t].to_vec();
     let gone = |ev: Event| tx.send(ev).is_err();
 
     // the summary, on the cache: the section ends, the request follows, and the model answers it in plain text
@@ -401,7 +402,7 @@ fn compact(eng: &mut Engine, tok: &Tokenizer, c: &mut Compactor, t: usize, param
     if left || gone(Event::Delta(Delta::Reasoning(note))) {
         return Compacted::Gone;
     }
-    eprintln!("compaction {}: {} -> {} tokens ({} summary, {kept} kept, turn at {t}{})", c.count, len, eng.tokens.len(), summary.len(), if rebase > 0 { ", fed again before it" } else { "" });
+    eprintln!("compaction {}: {} -> {} tokens ({} summary, {kept} kept, turn at {t}{})", c.count, len, eng.tokens().len(), summary.len(), if rebase > 0 { ", fed again before it" } else { "" });
     Compacted::Done(logits)
 }
 
@@ -418,14 +419,14 @@ fn tags(tok: &Tokenizer, ids: &[u32]) -> Vec<compact::Tag> {
 /// Feeds a prompt too long for the context whose overflow is in the current turn (it starts at `t`): up to the
 /// compaction threshold, cut at a line end or between messages; then the turn is compacted as during generation and
 /// the rest of the prompt follows, as many times as it takes. Returns the logits and the tokens reused.
-fn feed_turn(eng: &mut Engine, tok: &Tokenizer, c: &mut Compactor, prompt: &[u32], t: usize, params: &SamplingParams, show: bool, tx: &Sender<Event>, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<(Vec<f32>, usize)>, String> {
-    let limit = eng.n_ctx.saturating_sub(c.cfg.reserve);
+fn feed_turn(eng: &mut dyn Model, tok: &Tokenizer, c: &mut Compactor, prompt: &[u32], t: usize, params: &SamplingParams, show: bool, tx: &Sender<Event>, progress: &mut dyn FnMut(usize, usize)) -> Result<Option<(Vec<f32>, usize)>, String> {
+    let limit = eng.n_ctx().saturating_sub(c.cfg.reserve);
     let tags = tags(tok, prompt);
     let ends_line = |i: usize| tok.piece_bytes(prompt[i], true).last() == Some(&b'\n');
     // on top of the whole cache when the prompt extends it (compacted at its end when the cut is not past it: an agentic
     // client's tool result crossing the threshold), or of the snapshot; else the part before the turn first, so that
     // the snapshot is where the compactions rebuild from
-    let plan = compact::feed_plan(&eng.tokens, eng.snapshot_pos(), prompt, &tags, &ends_line, t, limit);
+    let plan = compact::feed_plan(&eng.tokens(), eng.snapshot_pos(), prompt, &tags, &ends_line, t, limit);
     let (cut, mut close) = (plan.cut, plan.close);
     let (mut logits, reused) = match plan.start {
         compact::Start::Cache if cut > plan.base => eng.feed_progress(&prompt[..cut], progress)?,
@@ -459,14 +460,14 @@ fn feed_turn(eng: &mut Engine, tok: &Tokenizer, c: &mut Compactor, prompt: &[u32
             Compacted::Gone => return Ok(None),
             Compacted::Error(e) => return Err(e),
         }
-        let room = limit.saturating_sub(eng.tokens.len());
+        let room = limit.saturating_sub(eng.tokens().len());
         if room < 1024 {
             return Err("no room left after a compaction of the prompt".into());
         }
         // the rest when it fits, else up to the threshold again
         let (next, cl) = if fed + room >= prompt.len() { (prompt.len(), true) } else { compact::feed_cut(&tags, &ends_line, fed, fed + room, 2048) };
         // progress in the prompt's own positions: the compacted sequence is shorter than what was fed
-        let before = eng.tokens.len();
+        let before = eng.tokens().len();
         logits = eng.extend(&prompt[fed..next], &mut |pos| progress(fed + pos - before, reused))?;
         (fed, close) = (next, cl);
     }
@@ -493,7 +494,7 @@ fn prepare(tok: &Tokenizer, ch: &ChatIn, rendered: &[u32], seqs: &compact::Seque
 }
 
 /// The scheduler: owns the engine, runs the jobs in order, and keeps the cached sequence for the next prompt.
-pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
+pub fn scheduler(mut eng: Box<dyn Model>, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
     let end_sampling = tok.token_id(chat::END_SAMPLING);
     let end_message = tok.token_id(chat::END_MESSAGE);
     let eot = tok.token_id("<|endoftext|>");
@@ -524,9 +525,9 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
             None => (job.prompt.clone(), None, None, true),
         };
         let total = prompt.len();
-        let over = comp.cfg.enabled && total + comp.cfg.reserve > eng.n_ctx;
+        let over = comp.cfg.enabled && total + comp.cfg.reserve > eng.n_ctx();
         // the overflow is in the current turn when what comes before it leaves room for a compacted turn
-        let in_turn = turn.is_some_and(|t| t + 4096 <= eng.n_ctx.saturating_sub(comp.cfg.reserve) / 2);
+        let in_turn = turn.is_some_and(|t| t + 4096 <= eng.n_ctx().saturating_sub(comp.cfg.reserve) / 2);
         let t0 = std::time::Instant::now();
         let tx = job.tx.clone();
         let progress = job.progress;
@@ -536,7 +537,7 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
             }
         };
         let (fed, prompt, summarized, hist_s) = if over && in_turn {
-            match feed_turn(&mut eng, &tok, &mut comp, &prompt, turn.unwrap(), &job.params, !hide, &job.tx, &mut on_progress) {
+            match feed_turn(&mut *eng, &tok, &mut comp, &prompt, turn.unwrap(), &job.params, !hide, &job.tx, &mut on_progress) {
                 // the client left during a compaction: the cache stays as it is for the next request
                 Ok(None) => continue,
                 r => (r.map(Option::unwrap), prompt, 0, 0.0),
@@ -545,7 +546,7 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
             // a chat longer than the context, before its current turn: its older messages summarized
             let th = std::time::Instant::now();
             let (prompt, summarized) = if over {
-                match compact_history(&mut eng, &tok, &job, &mut summaries) {
+                match compact_history(&mut *eng, &tok, &job, &mut summaries) {
                     Ok(Some((p, n))) => {
                         turn = None;
                         (p, n)
@@ -613,7 +614,7 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
             job.tx.send(Event::Delta(d)).is_ok()
         };
         'tokens: loop {
-            let room = eng.n_ctx.saturating_sub(eng.tokens.len() + 1);
+            let room = eng.n_ctx().saturating_sub(eng.tokens().len() + 1);
             if n >= limit || room == 0 {
                 break;
             }
@@ -628,14 +629,14 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
             // thinking runs to the end of the context as before.
             let mut full = false;
             if thinking {
-                full = comp.cfg.enabled && eng.tokens.len() + comp.cfg.reserve >= eng.n_ctx;
+                full = comp.cfg.enabled && eng.tokens().len() + comp.cfg.reserve >= eng.n_ctx();
                 let asked = job.control.compact.load(Ordering::Relaxed);
                 let can = !comp.failed && comp.count - comp.at_prompt < comp.cfg.max;
                 if (full || asked) && can && (line_end || comp.wait >= LINE_WAIT.min(comp.cfg.reserve / 4)) {
                     comp.wait = 0;
                     job.control.compact.store(false, Ordering::Relaxed);
                     let tc = std::time::Instant::now();
-                    let r = compact(&mut eng, &tok, &mut comp, turn_start, &job.params, !hide, &job.tx, true);
+                    let r = compact(&mut *eng, &tok, &mut comp, turn_start, &job.params, !hide, &job.tx, true);
                     comp.secs += tc.elapsed().as_secs_f64();
                     match r {
                         Compacted::Done(l) => {
@@ -662,7 +663,7 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
                 // a progress note, at the end of a line (up to 64 tokens later)
                 if notes.due() {
                     if line_end || notes.wait >= 64 {
-                        match take_note(&mut eng, &tok, &mut notes, &job.params, &job.tx) {
+                        match take_note(&mut *eng, &tok, &mut notes, &job.params, &job.tx) {
                             Ok(true) => {}
                             Ok(false) => {
                                 finish = "abort";
@@ -686,10 +687,10 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
                 // the thinking is closed at the reserve, uncompacted (no room for a summary, or max_compactions reached)
                 let _ = job.tx.send(Event::Compaction { stage: "closed", done: comp.count, total: comp.cfg.max });
             }
-            let t = if closing { None } else { Some(sampler.sample(&logits, &eng.tokens, &banned)) };
+            let t = if closing { None } else { Some(sampler.sample(&logits, &eng.tokens(), &banned)) };
             // the thinking ends (closed, or the model ends it): the last note, before the end goes into the cache
             if thinking && notes.last_due() && (closing || t == end_message) {
-                match take_note(&mut eng, &tok, &mut notes, &job.params, &job.tx) {
+                match take_note(&mut *eng, &tok, &mut notes, &job.params, &job.tx) {
                     Ok(true) => {}
                     Ok(false) => {
                         finish = "abort";
@@ -776,10 +777,10 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
         }
         // a reply that ended as the model ends one: its sequence, for the client's next request in the same turn
         if let (Some(h), Some(_)) = (&hashes, turn) {
-            if finish == "stop" && end_sampling.is_some() && eng.tokens.last() == end_sampling.as_ref() {
+            if finish == "stop" && end_sampling.is_some() && eng.tokens().last() == end_sampling.as_ref() {
                 let reply = compact::reply_message(&job.id, &text, &calls.borrow());
                 let hash = compact::prefix_hashes(*h.last().unwrap(), std::slice::from_ref(&reply))[1];
-                seqs.put(compact::Sequence { hash, tokens: eng.tokens.clone(), turn: turn_start });
+                seqs.put(compact::Sequence { hash, tokens: eng.tokens().to_vec(), turn: turn_start });
             }
         }
         let _ = job.tx.send(Event::Done {

@@ -11,12 +11,12 @@ const KB: usize = 64;
 
 /// Three decoded rows of up to 4096 values, 512 vectors apart, at a multiple of 32 as the kernels read them.
 #[repr(C, align(32))]
-struct Rows([f32; 3 * 4096]);
+pub(crate) struct Rows(pub(crate) [f32; 3 * 4096]);
 
 /// The sums of a tile of 3 rows and 4 tokens, [3][4] vectors of 8, at a multiple of 32.
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
-struct Tile([f32; 96]);
+pub(crate) struct Tile(pub(crate) [f32; 96]);
 
 /// out[j * xs.len() + i] = row r0 + j of `m` . xs[i], for the rows j in 0..nr and each token i (k values each), the
 /// expert's factor left out. The rows are decoded 3 at a time, and taken against 4 tokens at a time with the 12 sums
@@ -65,7 +65,7 @@ pub fn dot_rows(m: &Mat, r0: usize, nr: usize, xs: &[&[f32]], out: &mut [f32]) {
 /// # Safety
 /// The CPU has AVX2 and FMA; the rows, at a multiple of 32, and the tokens hold nv vectors each.
 #[cfg(target_arch = "x86_64")]
-unsafe fn rows_dot(w: *const f32, g: usize, nv: usize, xp: &[*const f32], acc: &mut [Tile], out: &mut [f32]) {
+pub(crate) unsafe fn rows_dot(w: *const f32, g: usize, nv: usize, xp: &[*const f32], acc: &mut [Tile], out: &mut [f32]) {
     let nt = xp.len();
     acc.fill(Tile([0.0; 96]));
     for v0 in (0..nv).step_by(KB) {

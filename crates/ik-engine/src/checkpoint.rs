@@ -86,25 +86,43 @@ pub struct Checkpoint {
 impl Checkpoint {
     /// Opens the checkpoint in directory `path`, or in the directory of the .safetensors file `path`.
     pub fn open(path: &Path) -> Result<Checkpoint, String> {
-        let dir = if path.is_dir() { path.to_path_buf() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() };
-        let config = read_json(&dir.join("config.json"))?;
+        let dir = dir_of(path);
         // the weight files: those the index names (one or more shards), else model.safetensors
         let index = dir.join("model.safetensors.index.json");
-        let mut names: Vec<String> = if index.is_file() {
+        let names: Vec<String> = if index.is_file() {
             let ix = read_json(&index)?;
             let map = ix["weight_map"].as_object().ok_or_else(|| format!("{}: no weight_map", index.display()))?;
-            map.values().filter_map(Value::as_str).map(str::to_string).collect()
+            let mut v: Vec<String> = map.values().filter_map(Value::as_str).map(str::to_string).collect();
+            v.sort();
+            v.dedup();
+            v
         } else {
             vec!["model.safetensors".to_string()]
         };
-        names.sort();
-        names.dedup();
-        let mut files = vec![];
-        let mut tensors = HashMap::new();
         for name in &names {
             if name.contains('/') || name.contains("..") {
                 return Err(format!("{}: weight file {name} is not in the checkpoint's directory", index.display()));
             }
+        }
+        Self::open_files(dir, &names)
+    }
+
+    /// The draft model that comes beside the checkpoint's weights (mtp.safetensors; not in the index), if there is one.
+    pub fn open_draft(path: &Path) -> Result<Option<Checkpoint>, String> {
+        let dir = dir_of(path);
+        let name = "mtp.safetensors".to_string();
+        if !dir.join(&name).is_file() {
+            return Ok(None);
+        }
+        Self::open_files(dir, &[name]).map(Some)
+    }
+
+    /// The weight files `names` of directory `dir`, with its config.json.
+    fn open_files(dir: PathBuf, names: &[String]) -> Result<Checkpoint, String> {
+        let config = read_json(&dir.join("config.json"))?;
+        let mut files = vec![];
+        let mut tensors = HashMap::new();
+        for name in names {
             let p = dir.join(name);
             let f = File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             // SAFETY: the checkpoint is not modified while it is mapped
@@ -121,6 +139,11 @@ impl Checkpoint {
 
     pub fn bytes(&self, t: &Tensor) -> &[u8] {
         &self.files[t.file][t.start..t.end]
+    }
+
+    /// The bytes of all weight files.
+    pub fn total_bytes(&self) -> usize {
+        self.files.iter().map(|f| f.len()).sum()
     }
 
     /// Weight file i as mapped (the files in the order of their names).
@@ -172,6 +195,11 @@ impl Checkpoint {
     pub fn tokenizer(&self) -> Result<Tokenizer, String> {
         Tokenizer::from_hf(&self.text("tokenizer.json")?, &self.eos())
     }
+}
+
+/// The directory of a checkpoint that is given by it or by one of its files.
+fn dir_of(path: &Path) -> PathBuf {
+    if path.is_dir() { path.to_path_buf() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() }
 }
 
 fn read_json(p: &Path) -> Result<Value, String> {
