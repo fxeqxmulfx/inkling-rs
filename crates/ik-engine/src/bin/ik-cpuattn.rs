@@ -58,7 +58,7 @@ fn main() -> Result<(), String> {
                 let s = Stream::new()?;
                 let page = VmBuf::granularity(c.device)?;
                 let mut m = VmBuf::reserve(page + all * ROW * 2, c.device)?;
-                m.set_host_from(page);
+                m.move_split(page, &s)?;
                 m.resize(page + all * ROW * 2, &s)?;
                 s.sync()?;
                 Ok(Mem::Vmm(m, page))

@@ -7,6 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
+use kernite_cpu::Grid;
+
 use crate::cpu::{dot_row, order_x, x_pos};
 use crate::cpu_attn::{self, DIM, HEADS, N_REL, Partial};
 use crate::cpu_batch::dot_rows;
@@ -165,7 +167,8 @@ pub static DEC_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 pub struct Pool {
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
+    /// the leader's thread, which launches the team
+    team: Option<JoinHandle<()>>,
     pub usage: Arc<Mutex<Usage>>,
     pub busy_ns: Arc<AtomicU64>,
 }
@@ -198,17 +201,6 @@ fn barrier(sh: &Shared) {
         let mut spins = 0;
         while sh.phase.load(Ordering::Acquire) == phase {
             pause(&mut spins);
-        }
-    }
-}
-
-fn pin(cpu: Option<usize>) {
-    if let Some(c) = cpu {
-        // SAFETY: plain libc call on the current thread.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(c, &mut set);
-            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set);
         }
     }
 }
@@ -478,8 +470,12 @@ fn run_decode(sh: &Shared, cx: &Ctx, t: usize, epoch: u32) {
 }
 
 impl Pool {
-    /// `cpus`: the CPU of each thread (the first is the leader), or None to leave them unpinned.
-    pub fn new(ex: Arc<Experts>, job: &HostBuf, ack: &HostBuf, out: &HostBuf, n_layers: usize, n_expert: usize, cpus: Vec<Option<usize>>) -> Pool {
+    /// `cpus`: the CPU of each thread, the first the leader's; the threads are pinned if each has one, else left to the
+    /// system. The team is one launch of kernite-cpu's, which lasts as long as the pool: the leader is its first
+    /// thread, which the pool starts, and the helpers are the threads kernite keeps for it. A grid that kernite refuses
+    /// is the error: a CPU the leader's thread may not run on, one given twice, or more threads than the process runs
+    /// at once.
+    pub fn new(ex: Arc<Experts>, job: &HostBuf, ack: &HostBuf, out: &HostBuf, n_layers: usize, n_expert: usize, cpus: Vec<Option<usize>>) -> Result<Pool, String> {
         let n = cpus.len().max(1);
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -502,27 +498,32 @@ impl Pool {
         });
         let usage = Arc::new(Mutex::new(Usage { freq: vec![vec![0.0; n_expert]; n_layers], misses: vec![], hits: 0, miss_count: 0 }));
         let busy_ns = Arc::new(AtomicU64::new(0));
-        let mut threads = vec![];
-        for (t, cpu) in cpus.iter().copied().enumerate() {
-            let sh = shared.clone();
-            let cx = Ctx { ex: ex.clone(), job: job.ptr as usize, ack: ack.ptr as usize, out: out.ptr as usize };
-            let usage = usage.clone();
-            let busy = busy_ns.clone();
-            threads.push(
-                std::thread::Builder::new()
-                    .name(format!("ik-moe-{t}"))
-                    .spawn(move || {
-                        pin(cpu);
-                        if t == 0 {
-                            leader(&sh, &cx, &usage, &busy);
-                        } else {
-                            helper(&sh, &cx, t);
-                        }
-                    })
-                    .unwrap(),
-            );
-        }
-        Pool { shared, threads, usage, busy_ns }
+        let (sh, us, busy) = (shared.clone(), usage.clone(), busy_ns.clone());
+        let cx = Ctx { ex, job: job.ptr as usize, ack: ack.ptr as usize, out: out.ptr as usize };
+        let (started, start) = std::sync::mpsc::channel();
+        let team = std::thread::Builder::new()
+            .name("ik-moe-0".into())
+            .spawn(move || {
+                // each thread on its CPU, if every thread has one
+                let placed: Option<Vec<usize>> = cpus.iter().copied().collect();
+                let grid = placed.as_deref().map_or(Grid::new(n), Grid::on);
+                let refused = started.clone();
+                let ran = kernite_cpu::launch(grid, move |p| {
+                    let t = p.thread() as usize;
+                    if t == 0 {
+                        let _ = started.send(Ok(()));
+                        leader(&sh, &cx, &us, &busy);
+                    } else {
+                        helper(&sh, &cx, t);
+                    }
+                });
+                if let Err(e) = ran {
+                    let _ = refused.send(Err(e.to_string()));
+                }
+            })
+            .map_err(|e| format!("the CPU team's thread: {e}"))?;
+        start.recv().map_err(|_| "the CPU team's thread ended before the team started".to_string())??;
+        Ok(Pool { shared, team: Some(team), usage, busy_ns })
     }
 }
 
@@ -844,7 +845,7 @@ impl Pool {
 impl Drop for Pool {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        for t in self.threads.drain(..) {
+        if let Some(t) = self.team.take() {
             let _ = t.join();
         }
     }

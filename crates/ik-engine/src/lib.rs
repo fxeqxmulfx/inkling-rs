@@ -18,3 +18,4 @@ pub mod server;
 pub mod tokenizer;
 pub mod tools;
 pub mod weights;
+mod x86;

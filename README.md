@@ -2,8 +2,9 @@
 
 An inference engine for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) that runs the
 checkpoint as Thinking Machines publish it, from its original weights, on one laptop: RTX 3070 Ti Laptop (8 GB) +
-i7-12700H + 64 GB DDR4-3200. Written from scratch in Rust; the GPU kernels are written in
-[kernite](https://github.com/fxeqxmulfx/kernite). It serves an OpenAI-compatible API and llama.cpp's chat UI.
+i7-12700H + 64 GB DDR4-3200. Written from scratch in Rust on [kernite](https://github.com/fxeqxmulfx/kernite): the
+GPU kernels and the CPU's AVX2 kernels are written in it, the GPU is driven by kernite-cuda, and the CPU threads are
+a grid of kernite-cpu. It serves an OpenAI-compatible API and llama.cpp's chat UI.
 
 The model is a mixture of experts (128 experts, 8 per token) whose middle layers run three times per token; its
 checkpoint is 19 GB, so it does not fit in 8 GB of VRAM. The speeds below were measured before the engine moved to the

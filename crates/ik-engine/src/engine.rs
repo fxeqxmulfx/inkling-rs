@@ -292,8 +292,8 @@ struct PfStream {
     up: Vec<cuda::Event>,
     free: Vec<cuda::Event>,
     /// the copy stream at a layer's first upload, and the stream past its last pair, for the throughput
-    t0: cuda::Event,
-    t1: cuda::Event,
+    t0: cuda::Event<cuda::Timed>,
+    t1: cuda::Event<cuda::Timed>,
     /// bytes a second through the stream, and the CPU team's seconds a pair, as measured (moving averages)
     bw: f64,
     cpu_pair_s: f64,
@@ -308,7 +308,7 @@ struct PfStream {
 impl PfStream {
     /// The stream; place lays its device buffers out.
     fn new(ex: &Experts, hp: &Hp) -> Result<PfStream> {
-        let events = || (0..STREAM_SLOTS).map(|_| cuda::Event::new(false)).collect::<Result<Vec<_>>>();
+        let events = || (0..STREAM_SLOTS).map(|_| cuda::Event::new()).collect::<Result<Vec<_>>>();
         let slot = ex.gu_bytes.iter().max().unwrap() + ex.down_bytes.iter().max().unwrap();
         let none = || DevBuf::view(0, 0);
         Ok(PfStream {
@@ -325,8 +325,8 @@ impl PfStream {
             s: Stream::new_nonblocking_high()?,
             up: events()?,
             free: events()?,
-            t0: cuda::Event::new(true)?,
-            t1: cuda::Event::new(true)?,
+            t0: cuda::Event::timed()?,
+            t1: cuda::Event::timed()?,
             bw: 6.0e9,
             cpu_pair_s: 55e-6,
             last_bytes: 0,
@@ -390,8 +390,6 @@ pub struct Engine {
     kv_split: usize,
     /// the VRAM that decode leaves the expert cache when it takes more KV rows than prefill (IK_DEC_CACHE_MIB)
     dec_cache: usize,
-    /// a page of addresses with nothing mapped: the KV pages that move between VRAM and host memory get their copy there
-    kv_scratch: Option<VmBuf>,
     /// whether the caches have rows past kv_vram_rows: then decode posts attention jobs to the CPU team for them
     kv_cpu: bool,
     /// the order of each full-attention slot among them: its attention job's step is ATTN_STEP + this
@@ -633,7 +631,7 @@ impl Engine {
         let err = HostBuf::new(64)?;
         let cpu_out = HostBuf::new(4 * 8 * n)?;
         let threads = if opt.threads.is_empty() { vec![None] } else { opt.threads.clone() };
-        let pool = Pool::new(ex.clone(), &job, &ack, &cpu_out, hp.n_phys, hp.n_expert, threads);
+        let pool = Pool::new(ex.clone(), &job, &ack, &cpu_out, hp.n_phys, hp.n_expert, threads)?;
         let mut e = Engine {
             params: DevBuf::zeroed(16, &s)?,
             ptrs: DevBuf::zeroed(8 * 16384, &s)?,
@@ -673,7 +671,6 @@ impl Engine {
             kv_vram_rows: 0,
             kv_split: 0,
             dec_cache: std::env::var("IK_DEC_CACHE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEC_CACHE_MIB) << 20,
-            kv_scratch: None,
             kv_cpu: false,
             attn_idx: vec![],
             attn_out: HostBuf::new(4 * ATTN_OUT)?,
@@ -754,7 +751,7 @@ impl Engine {
         };
         e.floor = t;
         for v in e.kv_vm.iter_mut().flatten().flatten() {
-            v.set_host_from(vram_rows * KV_ROW);
+            v.move_split(vram_rows * KV_ROW, &e.s)?;
         }
         e.kv_vram_rows = vram_rows;
         e.kv_split = vram_rows;
@@ -781,7 +778,6 @@ impl Engine {
                 scale: 1.0 / (hp.head_dim as f32).sqrt(),
                 out: e.attn_out.ptr as usize,
             });
-            e.kv_scratch = Some(VmBuf::reserve(1, e.ctx.device)?);
         }
         // the region's bytes in each layout, which pf_plan chooses from
         let mut t = T_MIN;
@@ -920,7 +916,7 @@ impl Engine {
                 for &(row, n) in &runs {
                     let (first, second) = (v.at(row * KV_ROW), v.at((row + w) * KV_ROW));
                     let (dst, src) = if short { (first, second) } else { (second, first) };
-                    cuda::copy_d2d(dst, src, n * KV_ROW, &self.s)?;
+                    cuda::copy(dst, src, n * KV_ROW, &self.s)?;
                 }
             }
             if !short {
@@ -960,13 +956,12 @@ impl Engine {
     /// jobs and the decode graph follow. If a page fails to move, the split is where every cache has only host pages
     /// past it, as the CPU team's part needs.
     fn move_split(&mut self, split: usize) -> Result<()> {
-        let scratch = self.kv_scratch.as_ref().ok_or("no addresses to move KV pages through")?.ptr;
         let t = std::time::Instant::now();
         let vram = |e: &Engine| e.kv_vm.iter().flatten().flatten().map(|v| v.split().min(v.mapped())).sum::<usize>() as i64;
         let before = vram(self);
         let mut r = Ok(());
         for v in self.kv_vm.iter_mut().flatten().flatten() {
-            r = v.move_split(split * KV_ROW, scratch, &self.s);
+            r = v.move_split(split * KV_ROW, &self.s);
             if r.is_err() {
                 break;
             }
@@ -1122,7 +1117,7 @@ impl Engine {
     /// Starts a new sequence: the conv states are zeroed; the KV rows past the position are never read.
     pub fn reset(&mut self) -> Result<()> {
         for c in &self.conv {
-            c.memset(0, &self.s)?;
+            c.zero(&self.s)?;
         }
         self.s.sync()?;
         self.pos = 0;
@@ -1204,7 +1199,7 @@ impl Engine {
     pub fn checkpoint(&mut self) -> Result<()> {
         let per = self.conv[0].len;
         for (il, c) in self.conv.iter().enumerate() {
-            cuda::copy_d2d(self.ckpt_conv.at(il * per), c.ptr, per, &self.s)?;
+            cuda::copy(self.ckpt_conv.at(il * per), c.ptr, per, &self.s)?;
         }
         self.s.sync()?;
         self.ckpt_pos = Some(self.pos);
@@ -1219,7 +1214,7 @@ impl Engine {
         }
         let per = self.conv[0].len;
         for (il, c) in self.conv.iter().enumerate() {
-            cuda::copy_d2d(c.ptr, self.ckpt_conv.at(il * per), per, &self.s)?;
+            cuda::copy(c.ptr, self.ckpt_conv.at(il * per), per, &self.s)?;
         }
         self.s.sync()?;
         self.pos = c;
@@ -1246,7 +1241,7 @@ impl Engine {
     fn snapshot(&mut self) -> Result<()> {
         let per = self.conv[0].len;
         for (il, c) in self.conv.iter().enumerate() {
-            cuda::copy_d2d(self.snap_conv.at(il * per), c.ptr, per, &self.s)?;
+            cuda::copy(self.snap_conv.at(il * per), c.ptr, per, &self.s)?;
         }
         let w = self.hp.n_swa;
         for il in 0..self.swa.len() {
@@ -1258,7 +1253,7 @@ impl Engine {
                 for (row, off, cnt) in self.window_rows(ring) {
                     // SAFETY: inside the page-locked snapshot buffer
                     let dst = unsafe { self.snap_swa.ptr.add(base + off * KV_ROW) };
-                    cuda::copy_d2h_async(dst, cache.at(row * KV_ROW), cnt * KV_ROW, &self.s)?;
+                    cuda::copy(dst as u64, cache.at(row * KV_ROW), cnt * KV_ROW, &self.s)?;
                 }
             }
         }
@@ -1271,7 +1266,7 @@ impl Engine {
     fn restore(&mut self, p: usize) -> Result<()> {
         let per = self.conv[0].len;
         for (il, c) in self.conv.iter().enumerate() {
-            cuda::copy_d2d(c.ptr, self.snap_conv.at(il * per), per, &self.s)?;
+            cuda::copy(c.ptr, self.snap_conv.at(il * per), per, &self.s)?;
         }
         self.pos = p;
         self.tokens.truncate(p);
@@ -1285,7 +1280,7 @@ impl Engine {
                 for (row, off, cnt) in self.window_rows(ring) {
                     // SAFETY: inside the page-locked snapshot buffer
                     let src = unsafe { self.snap_swa.ptr.add(base + off * KV_ROW) };
-                    cuda::copy_h2d_async(cache.at(row * KV_ROW), src, cnt * KV_ROW, &self.s)?;
+                    cuda::copy(cache.at(row * KV_ROW), src as u64, cnt * KV_ROW, &self.s)?;
                 }
             }
         }
@@ -1314,11 +1309,8 @@ impl Engine {
         let use_graph = self.graph_on && self.probe.is_none() && self.eager_done;
         if use_graph {
             if self.graph.is_none() {
-                self.s.begin_capture()?;
-                let r = self.token_body();
-                let g = self.s.end_capture();
-                r?;
-                self.graph = Some(g?);
+                let s = self.s.clone();
+                self.graph = Some(s.capture(|| self.token_body())?);
             }
             self.graph.as_ref().unwrap().launch(&self.s)?;
         } else {
@@ -1393,14 +1385,14 @@ impl Engine {
         for (si, st) in sched.iter().enumerate() {
             if st.ip == hp.loop_start {
                 if st.pass == 0 {
-                    cuda::copy_d2d(self.bl.prelude.ptr, self.sc.x.ptr, n * 4, &self.s)?;
+                    cuda::copy(self.bl.prelude.ptr, self.sc.x.ptr, n * 4, &self.s)?;
                     prelude_blocks = blocks.clone();
                 } else {
                     // the bank of the previous pass: its blocks after the first core block, and its output
                     let bank: Vec<P> = blocks[prelude_blocks.len() + 1..].to_vec();
                     let out = self.bl.pass_out[st.pass - 1].ptr;
-                    cuda::copy_d2d(out, self.sc.x.ptr, n * 4, &self.s)?;
-                    cuda::copy_d2d(self.sc.x.ptr, self.bl.prelude.ptr, n * 4, &self.s)?;
+                    cuda::copy(out, self.sc.x.ptr, n * 4, &self.s)?;
+                    cuda::copy(self.sc.x.ptr, self.bl.prelude.ptr, n * 4, &self.s)?;
                     blocks = prelude_blocks.clone();
                     self.pass_bank = (bank, out);
                 }
@@ -1537,13 +1529,13 @@ impl Engine {
         for st in &sched {
             if st.ip == hp.loop_start {
                 if st.pass == 0 {
-                    cuda::copy_d2d(self.b.bl.prelude.ptr, x, nt * n * 4, &self.s)?;
+                    cuda::copy(self.b.bl.prelude.ptr, x, nt * n * 4, &self.s)?;
                     prelude_blocks = blocks.clone();
                 } else {
                     let bank: Vec<P> = blocks[prelude_blocks.len() + 1..].to_vec();
                     let out = self.b.bl.pass_out[st.pass - 1].ptr;
-                    cuda::copy_d2d(out, x, nt * n * 4, &self.s)?;
-                    cuda::copy_d2d(x, self.b.bl.prelude.ptr, nt * n * 4, &self.s)?;
+                    cuda::copy(out, x, nt * n * 4, &self.s)?;
+                    cuda::copy(x, self.b.bl.prelude.ptr, nt * n * 4, &self.s)?;
                     blocks = prelude_blocks.clone();
                     self.pass_bank_t = (bank, out);
                 }
@@ -1622,7 +1614,7 @@ impl Engine {
         } else {
             self.b.inp_sa.ptr
         };
-        cuda::copy_d2d(inp_sa, x, nb, &self.s)?;
+        cuda::copy(inp_sa, x, nb, &self.s)?;
 
         let mut ins: [P; 3] = [x, x, x];
         if let Some(q) = self.w.layers[ip].attn_res_query.as_ref().map(|b| b.ptr) {
@@ -1716,8 +1708,8 @@ impl Engine {
             while r0 < end {
                 let r1 = (r0 + STAGE_ROWS).min(end);
                 let off = (r0 * KV_ROW) as u64;
-                cuda::copy_d2d(sk, kc + off, (r1 - r0) * KV_ROW, &self.s)?;
-                cuda::copy_d2d(sv, vc + off, (r1 - r0) * KV_ROW, &self.s)?;
+                cuda::copy(sk, kc + off, (r1 - r0) * KV_ROW, &self.s)?;
+                cuda::copy(sv, vc + off, (r1 - r0) * KV_ROW, &self.s)?;
                 pass(self, sk.wrapping_sub(off), sv.wrapping_sub(off), (r0 as u32, r1 as u32), state, if r1 == end { 1 } else { 3 })?;
                 r0 = r1;
             }
@@ -1731,7 +1723,7 @@ impl Engine {
         self.k.conv4_seq(&self.s, self.b.a.ptr, l.post_conv.ptr, st_post, None, self.b.a2.ptr, nu, 1, pscale, ntu, 0, nu)?;
         if block_start {
             blocks.push(inp_sa);
-            cuda::copy_d2d(x, self.b.a2.ptr, nb, &self.s)?;
+            cuda::copy(x, self.b.a2.ptr, nb, &self.s)?;
         } else {
             self.k.add(&self.s, inp_sa, self.b.a2.ptr, x, ntu * nu)?;
         }
@@ -1767,8 +1759,8 @@ impl Engine {
     fn moe_t(&mut self, ip: usize, nt: usize) -> Result<()> {
         let n = self.hp.n_embd;
         let nu = n as u32;
-        cuda::copy_d2h_async(self.bh.ids.ptr, self.b.ids.ptr, nt * 8 * 4, &self.s)?;
-        cuda::copy_d2h_async(self.bh.xn.ptr, self.b.xn.ptr, nt * n * 4, &self.s)?;
+        cuda::copy(self.bh.ids.ptr as u64, self.b.ids.ptr, nt * 8 * 4, &self.s)?;
+        cuda::copy(self.bh.xn.ptr as u64, self.b.xn.ptr, nt * n * 4, &self.s)?;
         let t0 = std::time::Instant::now();
         self.s.sync()?;
         let t1 = std::time::Instant::now();
@@ -1811,13 +1803,13 @@ impl Engine {
             streamed = groups.drain(..k).collect::<Vec<_>>();
         }
         self.bh.slots.as_mut_slice::<i32>()[..nt * 8].copy_from_slice(&slots);
-        cuda::copy_h2d_async(self.b.slots.ptr, self.bh.slots.ptr, nt * 8 * 4, &self.s)?;
+        cuda::copy(self.b.slots.ptr, self.bh.slots.ptr as u64, nt * 8 * 4, &self.s)?;
         let crow = &mut self.bh.crow.as_mut_slice::<i32>()[..nt * 8];
         crow.fill(-1);
         for &(_, p) in groups.iter().flat_map(|g| &g.1) {
             crow[p] = p as i32;
         }
-        cuda::copy_h2d_async(self.b.crow.ptr, self.bh.crow.ptr, nt * 8 * 4, &self.s)?;
+        cuda::copy(self.b.crow.ptr, self.bh.crow.ptr as u64, nt * 8 * 4, &self.s)?;
         let on_gpu = slots.iter().filter(|&&s| s >= 0).count();
         self.stats.pf_gpu_pairs += on_gpu as u64;
         self.stats.pf_cpu_pairs += (nt * 8 - on_gpu) as u64;
@@ -1916,15 +1908,15 @@ impl Engine {
                 i += 1;
             }
         }
-        cuda::copy_h2d_async(ps.lists.ptr, ps.lists_h.ptr, 3 * cap * 4, &ps.s)?;
-        ps.acc.memset(0, &ps.s)?;
+        cuda::copy(ps.lists.ptr, ps.lists_h.ptr as u64, 3 * cap * 4, &ps.s)?;
+        ps.acc.zero(&ps.s)?;
         // an expert's gate_up reads its staging slot and the gathered x, its down the activations
         let tab = ps.tab_h.as_mut_slice::<u64>();
         for (j, (e, pairs)) in streamed.iter().enumerate() {
             let (slot, me) = (j % STREAM_SLOTS, pairs.len() as u64 | (*e as u64) << 32);
             tab[8 * j..8 * j + 8].copy_from_slice(&[ps.gu.at(slot * gu_b), ps.x.ptr, ps.gu_out.ptr, me, ps.dn.at(slot * dn_b), ps.af.ptr, ps.x.ptr, me]);
         }
-        cuda::copy_h2d_async(ps.tab.ptr, ps.tab_h.ptr, 64 * streamed.len(), &ps.s)?;
+        cuda::copy(ps.tab.ptr, ps.tab_h.ptr as u64, 64 * streamed.len(), &ps.s)?;
         ps.t0.record(&self.copy_s)?;
         let mut o = 0;
         for (j, (e, pairs)) in streamed.iter().enumerate() {
@@ -1948,8 +1940,8 @@ impl Engine {
             self.stats.pf_stream_wait_s += (tc - tw).as_secs_f64();
             self.stats.pf_stream_copy_s += tc.elapsed().as_secs_f64();
             let src = dst.as_ptr();
-            cuda::copy_h2d_async(ps.gu.at(slot * gu_b), src, gu_b, &self.copy_s)?;
-            cuda::copy_h2d_async(ps.dn.at(slot * dn_b), src.wrapping_add(gu_b), dn_b, &self.copy_s)?;
+            cuda::copy(ps.gu.at(slot * gu_b), src as u64, gu_b, &self.copy_s)?;
+            cuda::copy(ps.dn.at(slot * dn_b), src.wrapping_add(gu_b) as u64, dn_b, &self.copy_s)?;
             ps.bounced[slot].record(&self.copy_s)?;
             ps.up[slot].record(&self.copy_s)?;
             ps.s.wait(&ps.up[slot])?;
@@ -1999,7 +1991,7 @@ impl Engine {
     /// GPU's in g0.
     fn take_dense(&self, si: u32, nh: usize, dr: usize) -> Result<()> {
         self.k.moe_wait(&self.s, self.ack.dev, self.params.ptr, DENSE_STEP + si, self.err.dev, 5_000_000_000)?;
-        cuda::copy_d2d(self.sc.g0.at((2 * nh - dr) * 4), self.dense_out.dev, dr * 4, &self.s)
+        cuda::copy(self.sc.g0.at((2 * nh - dr) * 4), self.dense_out.dev, dr * 4, &self.s)
     }
 
     fn layer(&mut self, st: Step, si: u32, blocks: &mut Vec<P>, p_pos: P, p_tau: P, p_one: P) -> Result<()> {
@@ -2033,7 +2025,7 @@ impl Engine {
         } else {
             self.sc.inp_sa.ptr
         };
-        cuda::copy_d2d(inp_sa, x, n * 4, &self.s)?;
+        cuda::copy(inp_sa, x, n * 4, &self.s)?;
 
         // attention inputs
         let mut ins: [P; 3] = [x, x, x];
@@ -2330,7 +2322,7 @@ impl Engine {
             t[tab_at / 8 + 4 * i..][..4].copy_from_slice(&en[..4]);
             t[tab_at / 8 + 4 * (ne_ + i)..][..4].copy_from_slice(&en[4..]);
         }
-        cuda::copy_h2d_async(b.grp.ptr, self.bh.grp.ptr, tab_at + 64 * ne_, &self.s)?;
+        cuda::copy(b.grp.ptr, self.bh.grp.ptr as u64, tab_at + 64 * ne_, &self.s)?;
         let (nu, fu) = (n as u32, ffu as u32);
         // gate_up (rows 2 n_ff, k n) or down (n, n_ff) of the nz experts of tab
         let grouped = |tab: P, rows: u32, k: u32, down: usize, mm: u32, nz: u32| match f {
@@ -2366,8 +2358,8 @@ impl Engine {
         self.plan_kv(self.n_ctx)?;
         let tm = self.tm;
         let mut res = vec![];
-        let ev0 = cuda::Event::new(true)?;
-        let ev1 = cuda::Event::new(true)?;
+        let ev0 = cuda::Event::timed()?;
+        let ev1 = cuda::Event::timed()?;
         macro_rules! time {
             ($name:expr, $bytes:expr, $body:expr) => {{
                 for _ in 0..3 {
