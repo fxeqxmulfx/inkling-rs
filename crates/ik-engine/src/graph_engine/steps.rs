@@ -5,14 +5,14 @@
 //! a sum over them: each place makes its part, and both read the two. A vector that a matrix takes whole is gathered at
 //! each place that has rows of the matrix.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::ops::{Deref, Range};
 
-use kernite_cpu::{Grid, launch};
+use kernite_cpu::{Grid, Items, Rows, launch, launch_parts};
 
 use super::gpu::Share;
 use super::math::{self, CTRL, CTRL_BLOCK, GATES, To};
-use super::place::{Count, Looped, Out, Product, Ring, Sums, items, products, split};
-use super::weights::{Experts, LayerW, Weights};
+use super::place::{Looped, Product, Ring, Sums, at_columns, by_channels, products, summed};
+use super::weights::{Experts, LayerW, LoopW, Weights};
 use super::{ATT_BATCH, Dims, KC, SEG};
 use crate::cpu_attn::{DIM, HEADS, KV_HEADS, N_REL, Partial, ROW, Scored, rows_scored};
 use crate::cpu_batch::dot_rows;
@@ -22,14 +22,14 @@ use crate::experts::Mat;
 use crate::g4;
 use crate::hp::Hp;
 
-/// What a run is of, which the host writes before it: how many tokens, the position of the first, the first row of the
-/// convolutions' rings, and the logits that are wanted.
-#[derive(Default)]
-pub struct Ctl {
-    tokens: AtomicUsize,
-    pos: AtomicUsize,
-    start: AtomicUsize,
-    want: AtomicUsize,
+/// What a run is of: how many tokens, the position of the first, the first row of the convolutions' rings, and the logits
+/// that are wanted.
+#[derive(Clone, Copy)]
+pub struct Run {
+    pub tokens: usize,
+    pub pos: usize,
+    pub start: usize,
+    pub want: Want,
 }
 
 /// Which tokens' logits a run gives.
@@ -43,72 +43,49 @@ pub enum Want {
     All,
 }
 
-impl Ctl {
-    /// The next run is of `tokens` tokens from position `pos` on, with the rings' first rows at `start`.
-    pub fn set(&self, tokens: usize, pos: usize, start: usize, want: Want) {
-        self.tokens.store(tokens, Relaxed);
-        self.pos.store(pos, Relaxed);
-        self.start.store(start, Relaxed);
-        self.want.store(want as usize, Relaxed);
-    }
-    pub fn tokens(&self) -> usize {
-        self.tokens.load(Relaxed)
-    }
-    fn pos(&self) -> usize {
-        self.pos.load(Relaxed)
-    }
-    fn start(&self) -> usize {
-        self.start.load(Relaxed)
-    }
+impl Run {
     /// The first of the tokens whose logits are wanted, and how many they are.
     pub fn wanted(&self) -> (usize, usize) {
-        let nt = self.tokens();
-        match self.want.load(Relaxed) {
-            0 => (nt, 0),
-            1 => (nt - 1, 1),
-            _ => (0, nt),
+        match self.want {
+            Want::None => (self.tokens, 0),
+            Want::Last => (self.tokens - 1, 1),
+            Want::All => (0, self.tokens),
         }
     }
 }
 
-/// A place, and what a call there needs besides memory.
-#[derive(Clone, Copy)]
-pub struct Here<'e> {
+/// What the calls at a place need besides the vectors.
+pub struct Env {
     /// The place: 0 or 1.
     pub p: usize,
-    pub grid: Grid<'e>,
+    pub grid: Grid<'static>,
     /// The threads of the grid.
     pub threads: usize,
     pub simd: Simd,
-    pub hp: &'e Hp,
+    pub hp: Hp,
     pub d: Dims,
-    pub ctl: &'e Ctl,
-    pub w: &'e Weights<'e>,
+    /// The weights that are there.
+    pub w: Weights,
     /// What the GPU makes of a run of one token.
     pub share: Share,
+    /// The run, which the host writes before it.
+    pub run: Run,
 }
 
-impl<'e> Here<'e> {
+impl Env {
     /// What the GPU makes of this run.
     fn gpu(&self) -> Share {
-        if self.ctl.tokens() == 1 { self.share } else { Share::default() }
+        if self.run.tokens == 1 { self.share } else { Share::default() }
     }
 
-    /// Runs f(thread, its channels of the place's) on each thread.
-    fn each(&self, f: impl Fn(usize, std::ops::Range<usize>) + Sync) -> Looped {
-        split(self.grid, self.d.h, 16, f)
-    }
-
-    /// Row i of a ring of rows `width` wide: 0..3 are the state of the token before the run's first, and 3 + t the input
-    /// of its token t.
-    fn ring(&self, i: usize, width: usize) -> std::ops::Range<usize> {
-        let r = (self.ctl.start() + i) % self.d.cap;
-        r * width..(r + 1) * width
+    /// Row i of a ring: 0..3 are the state of the token before the run's first, and 3 + t the input of its token t.
+    fn ring(&self, i: usize) -> usize {
+        (self.run.start + i) % self.d.cap
     }
 
     /// The rows of a ring that the tokens' inputs go to.
-    fn inputs(&self, width: usize) -> Ring {
-        Ring { first: self.ctl.start() + 3, of: self.d.cap, width }
+    fn inputs(&self) -> Ring {
+        Ring { first: self.run.start + 3, of: self.d.cap }
     }
 }
 
@@ -130,11 +107,10 @@ impl Blocks {
     }
 }
 
-/// A visit of a layer, at a place.
+/// A visit of a layer.
 #[derive(Clone, Copy)]
-pub struct Visit<'e> {
-    pub at: Here<'e>,
-    pub l: &'e LayerW<'e>,
+pub struct Visit {
+    pub layer: usize,
     /// Whether it has controllers, and, of them, which pass's output is the last of the messages' states.
     pub looped: bool,
     pub pass: usize,
@@ -147,6 +123,28 @@ pub struct Visit<'e> {
     pub bank: Blocks,
 }
 
+/// A visit at a place.
+#[derive(Clone, Copy)]
+struct At<'e> {
+    at: &'e Env,
+    l: &'e LayerW,
+    visit: Visit,
+}
+
+impl Deref for At<'_> {
+    type Target = Visit;
+
+    fn deref(&self) -> &Visit {
+        &self.visit
+    }
+}
+
+impl Visit {
+    fn at(self, env: &[Env]) -> At<'_> {
+        At { at: &env[0], l: &env[0].w.layers[self.layer], visit: self }
+    }
+}
+
 /// Floats a token of each call's partial sums.
 pub const MIX_SUMS: usize = 128;
 pub const MIX_PARTS: usize = 8 + 6 * GATES;
@@ -157,7 +155,7 @@ pub const FFN_PARTS: usize = 8 + 2 * GATES;
 /// The message that each controller takes (q, k, v, the experts' input), by the order of their queries.
 const MSG: [usize; 4] = [0, 2, 3, 1];
 
-impl<'e> Visit<'e> {
+impl<'e> At<'e> {
     /// The states of the messages, and of the attention's inputs, and the queries of these.
     fn states(&self) -> (usize, usize, usize) {
         let nq = self.l.attn_q.len();
@@ -170,7 +168,7 @@ impl<'e> Visit<'e> {
         m * 5 + a * (1 + nq)
     }
 
-    fn lp(&self) -> &'e super::weights::LoopW<'e> {
+    fn lp(&self) -> &'e LoopW {
         self.l.lp.as_ref().expect("a layer of the loop")
     }
 }
@@ -197,27 +195,39 @@ fn mix_weights(n: usize, sums: impl Fn(usize) -> (f32, f32), c: &mut [f32]) {
     }
 }
 
+/// What a thread has of a row.
+fn mine<'a>(x: &'a mut Rows<f32>, row: usize) -> &'a mut [f32] {
+    x.row_mut(row).expect("a row of the vectors")
+}
+
+/// What a thread has of a row, to read.
+fn held<'a>(x: &'a Rows<f32>, row: usize) -> &'a [f32] {
+    x.row(row).expect("a row of the vectors")
+}
+
 /// The partial sums of the visit's mixes, for its messages and the attention's inputs; and the layer's input kept, for
 /// the residual or as a block's.
-pub fn mix_sums(v: Visit, x: &[f32], pass_out: &[f32], arena: &mut [f32], inp: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
-    let (h, b, nt, simd) = (v.at.d.h, v.at.d.b, v.at.ctl.tokens(), v.at.simd);
+#[allow(clippy::too_many_arguments)]
+pub fn mix_sums(
+    env: &[Env], v: Visit, x: &[f32], pass_out: &[f32], arena: &mut [f32], inp: &mut [f32], scratch: &mut [f32], out: &mut [f32],
+) -> Looped {
+    let v = v.at(env);
+    let (h, b, nt, simd) = (v.at.d.h, v.at.d.b, v.at.run.tokens, v.at.simd);
     let (m, a, _) = v.states();
     let width = v.mix_width();
     assert!(width <= MIX_SUMS);
-    let sums = Sums::new(scratch, v.at.threads, nt * width);
-    let (arena, inp) = (Out::new(arena), Out::new(inp));
-    v.at.each(|t, r| {
-        // SAFETY: the thread's own sums; and of the arena and of inp, it reaches its own channels alone
-        let mine = unsafe { sums.mine(t) };
-        let block = |id: u8, tok: usize| unsafe { arena.part((id as usize * b + tok) * h + r.start, r.len()) };
-        for (tok, mine) in mine.chunks_exact_mut(width.max(1)).enumerate().take(nt) {
+    let of = (by_channels(arena, h), by_channels(inp, h));
+    summed(v.at.grid, Sums::new(scratch, v.at.threads, nt * width), out, of, |_, sums, (mut arena, mut inp)| {
+        let r = arena.columns();
+        for (tok, sums) in sums.chunks_exact_mut(width.max(1)).enumerate().take(nt) {
             let x = part(x, tok * h, &r);
+            let block = |id: u8| held(&arena, id as usize * b + tok);
             let mut at = 0;
             if v.looped {
-                let q: [&[f32]; 4] = v.lp().msg_q.map(|q| &q[r.clone()]);
+                let q: [&[f32]; 4] = std::array::from_fn(|q| &v.lp().msg_q[q][r.clone()]);
                 for j in 0..m {
-                    let s = if j < v.bank.n { &*block(v.bank.ids[j], tok) } else { part(pass_out, (v.pass * b + tok) * h, &r) };
-                    math::dots(simd, s, &q, &mut mine[at..at + 5]);
+                    let s = if j < v.bank.n { block(v.bank.ids[j]) } else { part(pass_out, (v.pass * b + tok) * h, &r) };
+                    math::dots(simd, s, &q, &mut sums[at..at + 5]);
                     at += 5;
                 }
             }
@@ -227,33 +237,30 @@ pub fn mix_sums(v: Visit, x: &[f32], pass_out: &[f32], arena: &mut [f32], inp: &
             }
             let q = &q[..v.l.attn_q.len()];
             for j in 0..a {
-                let s = if j < v.blocks.n { &*block(v.blocks.ids[j], tok) } else { x };
-                math::dots(simd, s, q, &mut mine[at..at + 1 + q.len()]);
+                let s = if j < v.blocks.n { block(v.blocks.ids[j]) } else { x };
+                math::dots(simd, s, q, &mut sums[at..at + 1 + q.len()]);
                 at += 1 + q.len();
             }
         }
         for tok in 0..nt {
-            let x = part(x, tok * h, &r);
-            match v.starts {
-                Some(id) => block(id as u8, tok).copy_from_slice(x),
-                // SAFETY: as above
-                None => unsafe { inp.part(tok * h + r.start, r.len()) }.copy_from_slice(x),
-            }
+            let to = match v.starts {
+                Some(id) => mine(&mut arena, id * b + tok),
+                None => mine(&mut inp, tok),
+            };
+            to.copy_from_slice(part(x, tok * h, &r));
         }
-    })?;
-    if width > 0 {
-        sums.total(&mut out[..nt * width]);
-    }
-    Ok(())
+    })
 }
 
 /// The mixes: the visit's messages, and the attention's inputs; and the partial sums that come of them: of the squares of
 /// each, for its norm, and, of a visit that has controllers, of the q, k and v controllers' down products.
 #[allow(clippy::too_many_arguments)]
 pub fn mix(
-    v: Visit, s0: &[f32], s1: &[f32], x: &[f32], pass_out: &[f32], arena: &[f32], msgs: &mut [f32], mixed: &mut [f32], scratch: &mut [f32], out: &mut [f32],
+    env: &[Env], v: Visit, s0: &[f32], s1: &[f32], x: &[f32], pass_out: &[f32], arena: &[f32], msgs: &mut [f32], mixed: &mut [f32],
+    scratch: &mut [f32], out: &mut [f32],
 ) -> Looped {
-    let (h, b, nt, simd, n) = (v.at.d.h, v.at.d.b, v.at.ctl.tokens(), v.at.simd, v.at.d.n);
+    let v = v.at(env);
+    let (h, b, nt, simd, n) = (v.at.d.h, v.at.d.b, v.at.run.tokens, v.at.simd, v.at.d.n);
     let (m, a, nq) = v.states();
     let width = v.mix_width();
     // the coefficients, 32 a mix: the 4 messages' and the inputs' of a token
@@ -273,81 +280,75 @@ pub fn mix(
     let coefs = &*coefs;
     // all threads read the inputs and the messages of controllers
     let kept = if v.looped { To::Memory } else { To::Cache };
-    {
-        let sums = Sums::new(scratch, v.at.threads, nt * 8);
-        let (msgs, mixed) = (Out::new(&mut *msgs), Out::new(&mut *mixed));
-        v.at.each(|t, r| {
-            // SAFETY: the thread's own sums; and of msgs and mixed, it reaches its own channels alone
-            let mine = unsafe { sums.mine(t) };
-            for tok in 0..nt {
-                let (coefs, mine) = (&coefs[tok * 7 * 32..], &mut mine[tok * 8..tok * 8 + 8]);
-                let mut list: [&[f32]; 25] = [&[]; 25];
-                if v.looped {
-                    for j in 0..v.bank.n {
-                        list[j] = part(arena, (v.bank.ids[j] as usize * b + tok) * h, &r);
-                    }
-                    list[m - 1] = part(pass_out, (v.pass * b + tok) * h, &r);
-                    for q in 0..4 {
-                        // SAFETY: as above
-                        let to = unsafe { msgs.part((q * b + tok) * h + r.start, r.len()) };
-                        mine[3 + q] = math::combine(simd, &list[..m], &coefs[q * 32..], To::Memory, to);
-                    }
+    let mut total = [0f32; 8 * 96];
+    let of = (by_channels(msgs, h), by_channels(mixed, h));
+    summed(v.at.grid, Sums::new(scratch, v.at.threads, nt * 8), &mut total, of, |_, sums, (mut msgs, mut mixed)| {
+        let r = msgs.columns();
+        for (tok, sums) in sums.chunks_exact_mut(8).enumerate() {
+            let coefs = &coefs[tok * 7 * 32..];
+            let mut list: [&[f32]; 25] = [&[]; 25];
+            if v.looped {
+                for j in 0..v.bank.n {
+                    list[j] = part(arena, (v.bank.ids[j] as usize * b + tok) * h, &r);
                 }
-                if nq == 0 {
-                    mine[0] = math::sum_sq(simd, part(x, tok * h, &r));
-                    continue;
-                }
-                for j in 0..v.blocks.n {
-                    list[j] = part(arena, (v.blocks.ids[j] as usize * b + tok) * h, &r);
-                }
-                list[a - 1] = part(x, tok * h, &r);
-                for q in 0..nq {
-                    // SAFETY: as above
-                    let to = unsafe { mixed.part((q * b + tok) * h + r.start, r.len()) };
-                    mine[q] = math::combine(simd, &list[..a], &coefs[(4 + q) * 32..], kept, to);
+                list[m - 1] = part(pass_out, (v.pass * b + tok) * h, &r);
+                for q in 0..4 {
+                    sums[3 + q] = math::combine(simd, &list[..m], &coefs[q * 32..], To::Memory, mine(&mut msgs, q * b + tok));
                 }
             }
-            math::fence(simd);
-        })?;
-        let mut total = [0f32; 8 * 96];
-        sums.total(&mut total[..nt * 8]);
-        for tok in 0..nt {
-            out[tok * MIX_PARTS..tok * MIX_PARTS + 8].copy_from_slice(&total[tok * 8..tok * 8 + 8]);
+            if nq == 0 {
+                sums[0] = math::sum_sq(simd, part(x, tok * h, &r));
+                continue;
+            }
+            for j in 0..v.blocks.n {
+                list[j] = part(arena, (v.blocks.ids[j] as usize * b + tok) * h, &r);
+            }
+            list[a - 1] = part(x, tok * h, &r);
+            for q in 0..nq {
+                sums[q] = math::combine(simd, &list[..a], &coefs[(4 + q) * 32..], kept, mine(&mut mixed, q * b + tok));
+            }
         }
+        math::fence(simd);
+    })?;
+    for (out, total) in out.chunks_exact_mut(MIX_PARTS).zip(total.chunks_exact(8)).take(nt) {
+        out[..8].copy_from_slice(total);
     }
     if !v.looped {
         return Ok(());
     }
     // the controllers' down products, of the input and of the message
-    let (lp, out) = (v.lp(), Out::new(out));
+    let (lp, mut rest) = (v.lp(), Rows::new(&mut out[..nt * MIX_PARTS], MIX_PARTS).split_at_column(8).1);
     let of: [Product; 6] = std::array::from_fn(|i| {
         let (c, part) = (i / 2, i % 2);
         let x: &[f32] = if part == 0 { &mixed[cur_of(&v, c) * b * h..] } else { &msgs[MSG[c] * b * h..] };
-        Product { m: lp.down[c][part], x, xw: h, y: out.from(8 + i * GATES), yr: Ring::plain(MIX_PARTS) }
+        let (y, after) = std::mem::replace(&mut rest, Rows::new(&mut [], 0)).split_at_column(8 + (i + 1) * GATES);
+        rest = after;
+        Product { m: lp.down[c][part].but(0), x, xw: h, y, ring: Ring::PLAIN }
     });
-    products(v.at.grid, simd, nt, &of)
+    products(v.at.grid, simd, nt, of)
 }
 
 /// The elements `r` of those from `from` on.
 #[inline]
-fn part<'a>(of: &'a [f32], from: usize, r: &std::ops::Range<usize>) -> &'a [f32] {
+fn part<'a>(of: &'a [f32], from: usize, r: &Range<usize>) -> &'a [f32] {
     &of[from + r.start..from + r.end]
 }
 
 /// Which of the mixed vectors controller `c`'s input is, or the c-th of the attention's inputs with no controllers.
-fn cur_of(v: &Visit, c: usize) -> usize {
+fn cur_of(v: &At, c: usize) -> usize {
     if v.l.swa || v.l.attn_q.is_empty() { 0 } else { c }
 }
 
 /// 1 / sqrt(ss / n + eps), the factor of an rms norm.
-fn norm_of(v: &Visit, ss: f32) -> f32 {
+fn norm_of(v: &At, ss: f32) -> f32 {
     1.0 / (ss / v.at.d.n as f32 + v.at.hp.eps).sqrt()
 }
 
 /// The outputs of the q, k and v controllers, and the partial sums of their squares.
 #[allow(clippy::too_many_arguments)]
-pub fn control(v: Visit, s0: &[f32], s1: &[f32], msgs: &[f32], mixed: &[f32], ctl: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
-    let nt = v.at.ctl.tokens();
+pub fn control(env: &[Env], v: Visit, s0: &[f32], s1: &[f32], msgs: &[f32], mixed: &[f32], ctl: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let nt = v.at.run.tokens;
     let (gates, scratch) = scratch.split_at_mut(nt * 3 * GATES);
     for tok in 0..nt {
         let s = |i: usize| s0[tok * MIX_PARTS + i] + s1[tok * MIX_PARTS + i];
@@ -359,12 +360,8 @@ pub fn control(v: Visit, s0: &[f32], s1: &[f32], msgs: &[f32], mixed: &[f32], ct
         }
     }
     let b = v.at.d.b * v.at.d.h;
-    let of: [Controller; 3] = std::array::from_fn(|c| Controller {
-        w: v.lp().out[c],
-        cur: &mixed[cur_of(&v, c) * b..],
-        msg: &msgs[MSG[c] * b..],
-    });
-    controllers(&v, &of, gates, ctl, scratch, &mut out[..nt * CONTROL_SUMS])
+    let of: [Controller; 3] = std::array::from_fn(|c| Controller { w: &v.lp().out[c], cur: &mixed[cur_of(&v, c) * b..], msg: &msgs[MSG[c] * b..] });
+    controllers(&v, &of, gates, ctl, scratch, out)
 }
 
 /// A controller's output weights at the place's channels, and its input and its message there.
@@ -376,32 +373,28 @@ struct Controller<'a> {
 
 /// The outputs of the controllers, one after another at `to`, each for all tokens, by `gates` [token][controller], and the
 /// partial sums of their squares [token][CONTROL_SUMS].
-fn controllers(v: &Visit, of: &[Controller], gates: &[f32], to: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
-    let (h, b, nt, simd) = (v.at.d.h, v.at.d.b, v.at.ctl.tokens(), v.at.simd);
-    let sums = Sums::new(scratch, v.at.threads, nt * CONTROL_SUMS);
-    let (blocks, to, next) = (h / CTRL, Out::new(to), Count::default());
-    launch(v.at.grid, |at| {
-        // SAFETY: the thread's own
-        let mine = unsafe { sums.mine(at.thread() as usize) };
-        while let Some(i) = next.take(of.len() * blocks) {
+fn controllers(v: &At, of: &[Controller], gates: &[f32], to: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
+    let (h, b, nt, simd) = (v.at.d.h, v.at.d.b, v.at.run.tokens, v.at.simd);
+    let blocks = h / CTRL;
+    // an item is a block of channels of a controller's, of all tokens
+    let items = Items::new(of.len() * blocks, Rows::new(&mut to[..of.len() * b * h], h).by_tiles(b, CTRL));
+    summed(v.at.grid, Sums::new(scratch, v.at.threads, nt * CONTROL_SUMS), out, (), |_, sums, ()| {
+        for (i, mut to) in &items {
             let (c, k) = (i / blocks, i % blocks);
             let (it, w) = (&of[c], &of[c].w[k * CTRL_BLOCK..(k + 1) * CTRL_BLOCK]);
             for tok in 0..nt {
                 let r = tok * h + k * CTRL..tok * h + (k + 1) * CTRL;
                 let gate = &gates[(tok * of.len() + c) * GATES..][..GATES];
-                // SAFETY: the block of the controller and token is this item's alone
-                let to = unsafe { to.part(c * b * h + r.start, CTRL) };
+                let to = mine(&mut to, c * b + tok);
                 math::ctrl_out(simd, w, gate, &it.cur[r.clone()], &it.msg[r], to);
-                mine[tok * CONTROL_SUMS + c] += math::sum_sq(simd, to);
+                sums[tok * CONTROL_SUMS + c] += math::sum_sq(simd, to);
             }
         }
-    })?;
-    sums.total(out);
-    Ok(())
+    })
 }
 
 /// Which of the attention's inputs the place takes: one of all three, or the q's and the k's or v's.
-fn taken(v: &Visit) -> ([usize; 2], usize) {
+fn taken(v: &At) -> ([usize; 2], usize) {
     ([0, 1 + v.at.p], if v.l.swa && !v.looped { 1 } else { 2 })
 }
 
@@ -409,25 +402,24 @@ fn taken(v: &Visit) -> ([usize; 2], usize) {
 /// `shared` too, if that has room. `s0` and `s1` have the partial sums of the inputs' squares, `width` apart, and `a0` and
 /// `a1` the inputs' halves.
 #[allow(clippy::too_many_arguments)]
-pub fn inputs(v: Visit, width: usize, s0: &[f32], s1: &[f32], a0: &[f32], a1: &[f32], ins: &mut [f32], shared: &mut [f32]) -> Looped {
-    let (h, n, b, nt, simd) = (v.at.d.h, v.at.d.n, v.at.d.b, v.at.ctl.tokens(), v.at.simd);
+pub fn inputs(env: &[Env], v: Visit, width: usize, s0: &[f32], s1: &[f32], a0: &[f32], a1: &[f32], ins: &mut [f32], shared: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let (h, b, nt, simd) = (v.at.d.h, v.at.d.b, v.at.run.tokens, v.at.simd);
     let (kinds, count) = taken(&v);
     let source = |j: usize| if v.looped { j } else { cur_of(&v, j) };
-    let (to, also) = (Out::new(ins), Out::new(shared));
-    v.at.each(|_, r| {
+    // the halves of a vector are two rows, of which a thread has the same channels
+    launch_parts(v.at.grid, (by_channels(ins, h), by_channels(shared, h)), |_, (mut to, mut also)| {
+        let r = to.columns();
         for (i, &j) in kinds[..count].iter().enumerate() {
-            let norm = v.l.in_norms[if v.l.swa { 0 } else { j }];
+            let norm = &v.l.in_norms[if v.l.swa { 0 } else { j }];
             for tok in 0..nt {
                 let f = norm_of(&v, s0[tok * width + source(j)] + s1[tok * width + source(j)]);
                 for (half, a) in [a0, a1].into_iter().enumerate() {
                     let from = part(a, (source(j) * b + tok) * h, &r);
                     let w = part(norm, half * h, &r);
-                    // SAFETY: the thread's own channels of the half
-                    let to = unsafe { to.part((i * b + tok) * n + half * h + r.start, r.len()) };
-                    math::scaled_nt(simd, from, f, w, to);
-                    if i + tok == 0 && also.len() > 0 {
-                        // SAFETY: as above
-                        math::scaled_nt(simd, from, f, w, unsafe { also.part(half * h + r.start, r.len()) });
+                    math::scaled_nt(simd, from, f, w, mine(&mut to, 2 * (i * b + tok) + half));
+                    if let (0, Some(also)) = (i + tok, also.row_mut(half)) {
+                        math::scaled_nt(simd, from, f, w, also);
                     }
                 }
             }
@@ -439,20 +431,19 @@ pub fn inputs(v: Visit, width: usize, s0: &[f32], s1: &[f32], a0: &[f32], a1: &[
 /// The projections of the attention's inputs: q, the output gate, the relative states and the sinks of the place's heads
 /// into `g`, and K at place 0 or V at place 1 into their convolution's ring. Where the GPU makes a share, of `g` the
 /// queries of the first heads alone.
-pub fn project(v: Visit, ins: &[f32], g: &mut [f32], ring: &mut [f32]) -> Looped {
-    let (n, d, nt) = (v.at.d.n, v.at.d, v.at.ctl.tokens());
+pub fn project(env: &[Env], v: Visit, ins: &[f32], g: &mut [f32], ring: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let (n, d, nt) = (v.at.d.n, v.at.d, v.at.run.tokens);
     let (_, count) = taken(&v);
     let share = v.at.gpu();
-    let m = if share.on { v.l.g.but(v.l.g.rows() - (d.hq - share.heads * DIM)) } else { v.l.g };
-    products(
-        v.at.grid,
-        v.at.simd,
-        nt,
-        &[
-            Product { m, x: ins, xw: n, y: Out::new(g), yr: Ring::plain(d.gw) },
-            Product { m: v.l.kv, x: &ins[(count - 1) * d.b * n..], xw: n, y: Out::new(ring), yr: v.at.inputs(d.kw) },
-        ],
-    )
+    let m = v.l.g.but(if share.on { v.l.g.rows() - (d.hq - share.heads * DIM) } else { 0 });
+    let kv = v.l.kv.but(0);
+    let (g, kv_of) = (at_columns(g, d.gw, 0..m.rows()), at_columns(ring, d.kw, 0..kv.rows()));
+    let of = [
+        Product { m, x: ins, xw: n, y: g, ring: Ring::PLAIN },
+        Product { m: kv, x: &ins[(count - 1) * d.b * n..], xw: n, y: kv_of, ring: v.at.inputs() },
+    ];
+    products(v.at.grid, v.at.simd, nt, of)
 }
 
 /// The place that has the K and V rows of position `pos`, and which of the rows of a slot there it is.
@@ -461,53 +452,73 @@ fn kv_row(pos: usize) -> (usize, usize) {
     (c % 2, c / 2 * KC + pos % KC)
 }
 
+/// The position of the K and V row `row` of a slot at place `p`.
+fn kv_pos(p: usize, row: usize) -> usize {
+    (row / KC * 2 + p) * KC + row % KC
+}
+
+/// The rows of a slot at place `p` that the positions `pos` have: they are one after another.
+fn kv_rows(p: usize, pos: Range<usize>) -> Range<usize> {
+    let mut rows = pos.filter_map(|pos| Some(kv_row(pos)).filter(|(at, _)| *at == p)).map(|(_, row)| row);
+    rows.next().map_or(0..0, |first| first..rows.last().unwrap_or(first) + 1)
+}
+
 /// The clips of the place's queries and relative states, as the scoring takes them, the queries times its scale; and the
 /// short convolution, the clip or norm, and the f16 rows of K at place 0, of V at place 1, which go to the two places.
 /// `early` has what the GPU made for the place: the last heads' queries, and the relative states.
 #[allow(clippy::too_many_arguments)]
-pub fn heads(v: Visit, g: &[f32], early: &[f32], ring: &[f32], qs: &mut [f32], rs: &mut [f32], kv0: &mut [u16], kv1: &mut [u16]) -> Looped {
-    let (d, hp, nt, simd, pos0) = (v.at.d, v.at.hp, v.at.ctl.tokens(), v.at.simd, v.at.ctl.pos());
-    let (qs, rs, kv) = (Out::new(qs), Out::new(rs), [Out::new(kv0), Out::new(kv1)]);
+pub fn heads(env: &[Env], v: Visit, g: &[f32], early: &[f32], ring: &[f32], qs: &mut [f32], rs: &mut [f32], kv0: &mut [u16], kv1: &mut [u16]) -> Looped {
+    let v = v.at(env);
+    let (d, hp, nt, simd, pos0) = (v.at.d, &v.at.hp, v.at.run.tokens, v.at.simd, v.at.run.pos);
     let taps = !v.l.swa;
     let cscale = 1.0 / (((if taps { 2 } else { 1 }) * hp.n_conv + 1) as f32).sqrt();
     let scale = 1.0 / (DIM as f32).sqrt();
-    let each = d.hh + KV_HEADS;
     let share = v.at.gpu();
-    items(v.at.grid, nt * each, |i| {
-        let (tok, i) = (i / each, i % each);
-        if i < d.hh {
+    // the heads of the tokens, and the KV heads of the tokens whose rows are at each place
+    let of_heads = (Rows::new(&mut qs[..nt * d.hq], DIM).by_rows(1), Rows::new(&mut rs[..nt * d.hr], N_REL).by_rows(1));
+    let of_heads = Items::new(nt * d.hh, of_heads);
+    let mut p = 0;
+    let of_rows = [kv0, kv1].map(|kv| {
+        let rows = kv_rows(p, pos0..pos0 + nt);
+        let to = Rows::new(&mut kv[rows.start * ROW..rows.end * ROW], ROW).by_tiles(1, DIM);
+        let of = (p, rows.start, Items::new(rows.len() * KV_HEADS, to));
+        p += 1;
+        of
+    });
+    launch(v.at.grid, |_| {
+        for (i, (mut q, mut r)) in &of_heads {
+            let (tok, head) = (i / d.hh, i % d.hh);
             let post = if v.l.swa { 1.0 } else { hp.tau(pos0 + tok) };
             let g = &g[tok * d.gw..(tok + 1) * d.gw];
-            // SAFETY: the head of the token is this item's alone
-            let (q, r) = unsafe { (qs.part(tok * d.hq + i * DIM, DIM), rs.part(tok * d.hr + i * N_REL, N_REL)) };
             // the first heads' queries are here, and those after them the GPU's
-            let of_q = match i.checked_sub(d.hh - share.heads) {
-                None => &g[i * DIM..(i + 1) * DIM],
+            let of_q = match head.checked_sub(d.hh - share.heads) {
+                None => &g[head * DIM..(head + 1) * DIM],
                 Some(i) => &early[i * DIM..(i + 1) * DIM],
             };
             let of_r = if share.on { &early[share.heads * DIM..] } else { &g[2 * d.hq..] };
-            clip(simd, of_q, &v.l.q_clip[i * DIM..(i + 1) * DIM], hp.qk_clip, post * scale, q);
-            clip(simd, &of_r[i * N_REL..][..N_REL], &v.l.rel_clip[i * N_REL..(i + 1) * N_REL], hp.rel_clip, post, r);
-            return;
+            clip(simd, of_q, &v.l.q_clip[head * DIM..(head + 1) * DIM], hp.qk_clip, post * scale, mine(&mut q, i));
+            clip(simd, &of_r[head * N_REL..][..N_REL], &v.l.rel_clip[head * N_REL..(head + 1) * N_REL], hp.rel_clip, post, mine(&mut r, i));
         }
-        let i = i - d.hh;
-        let c = i * DIM..(i + 1) * DIM;
-        let row = |j: usize| &ring[v.at.ring(tok + j, d.kw)];
-        let w: [&[f32]; 4] = std::array::from_fn(|j| part(v.l.kv_conv, j * d.kv, &c));
-        let (h, x) = ([&row(0)[c.clone()], &row(1)[c.clone()], &row(2)[c.clone()]], row(3));
-        let mut o = [0f32; DIM];
-        let t: Option<&[f32; 4]> = if taps { x[d.kv + 4 * i..].first_chunk() } else { None };
-        math::conv(simd, h, &x[c.clone()], w, t, cscale, &mut o);
-        let ss = math::sum_sq(simd, &o);
-        let f = match v.at.p {
-            0 => (hp.qk_clip / (ss.sqrt() + 1e-6)).clamp(0.0, 1.0),
-            _ => 1.0 / (ss / DIM as f32 + hp.eps).sqrt(),
-        };
-        math::scale(simd, &mut o, f);
-        let (place, r) = kv_row(pos0 + tok);
-        // SAFETY: the KV head of the token's row is this item's alone
-        let to = unsafe { kv[place].part(r * ROW + c.start, DIM) };
-        math::to_f16(simd, &o, to);
+        for (p, first, items) in &of_rows {
+            for (i, mut to) in items {
+                let (row, head) = (i / KV_HEADS, i % KV_HEADS);
+                let tok = kv_pos(*p, first + row) - pos0;
+                let c = head * DIM..(head + 1) * DIM;
+                let of = |j: usize| &ring[v.at.ring(tok + j) * d.kw..][..d.kw];
+                let w: [&[f32]; 4] = std::array::from_fn(|j| part(&v.l.kv_conv, j * d.kv, &c));
+                let (h, x) = ([&of(0)[c.clone()], &of(1)[c.clone()], &of(2)[c.clone()]], of(3));
+                let mut o = [0f32; DIM];
+                let t: Option<&[f32; 4]> = if taps { x[d.kv + 4 * head..].first_chunk() } else { None };
+                math::conv(simd, h, &x[c.clone()], w, t, cscale, &mut o);
+                let ss = math::sum_sq(simd, &o);
+                let f = match v.at.p {
+                    0 => (hp.qk_clip / (ss.sqrt() + 1e-6)).clamp(0.0, 1.0),
+                    _ => 1.0 / (ss / DIM as f32 + hp.eps).sqrt(),
+                };
+                math::scale(simd, &mut o, f);
+                math::to_f16(simd, &o, to.row_mut(row).expect("a KV row"));
+            }
+        }
     })
 }
 
@@ -526,36 +537,34 @@ pub const QUERY: usize = (HEADS * DIM + N_REL * HEADS + HEADS).next_multiple_of(
 /// for place 1.
 #[allow(clippy::too_many_arguments)]
 pub fn attend(
-    v: Visit, q0: &[f32], q1: &[f32], r0: &[f32], r1: &[f32], g0: &[f32], g1: &[f32], early: &[f32], kr: &[u16], vr: &[u16], all: &mut [f32],
-    parts: &mut [Partial], out: &mut [Partial],
+    env: &[Env], v: Visit, q0: &[f32], q1: &[f32], r0: &[f32], r1: &[f32], g0: &[f32], g1: &[f32], early: &[f32], kr: &[u16], vr: &[u16],
+    all: &mut [f32], parts: &mut [Partial], out: &mut [Partial],
 ) -> Looped {
-    let (d, hp, nt, pos0, simd) = (v.at.d, v.at.hp, v.at.ctl.tokens(), v.at.ctl.pos(), v.at.simd);
+    let v = v.at(env);
+    let (d, hp, nt, pos0, simd) = (v.at.d, &v.at.hp, v.at.run.tokens, v.at.run.pos, v.at.simd);
     let (hh, share) = (d.hh, v.at.gpu());
     {
-        // the queries of the two places' heads, gathered
-        let to = Out::new(&mut *all);
-        split(v.at.grid, HEADS, 1, |t, heads| {
+        // the queries of the two places' heads, gathered; the relative weights and the sinks by the first thread
+        let (queries, rest) = Rows::new(&mut *all, QUERY).split_at_column(HEADS * DIM);
+        launch_parts(v.at.grid, (queries.by_columns(DIM), rest.by_rows(usize::MAX)), |_, (mut queries, mut rest)| {
+            let mine = queries.columns();
             for tok in 0..nt {
-                for head in heads.clone() {
+                for (head, to) in (mine.start / DIM..).zip(queries.row_mut(tok).unwrap_or_default().chunks_exact_mut(DIM)) {
                     let q = if head < hh { q0 } else { q1 };
-                    // SAFETY: the head of the token is this thread's alone
-                    let to = unsafe { to.part(tok * QUERY + head * DIM, DIM) };
                     math::copy_nt(simd, &q[tok * d.hq + head % hh * DIM..][..DIM], to);
                 }
-                if t == 0 {
-                    // SAFETY: they are the first thread's alone
-                    let (rt, sinks) = unsafe { to.part(tok * QUERY + HEADS * DIM, (N_REL + 1) * HEADS) }.split_at_mut(N_REL * HEADS);
-                    for head in 0..HEADS {
-                        let (r, g) = if head < hh { (r0, g0) } else { (r1, g1) };
-                        let r = &r[tok * d.hr + head % hh * N_REL..][..N_REL];
-                        for (k, r) in r.iter().enumerate() {
-                            rt[k * HEADS + head] = *r;
-                        }
-                        sinks[head] = match share.on {
-                            true => early[head / hh * share.early(&d) + share.heads * DIM + d.hr + head % hh],
-                            false => g[tok * d.gw + 2 * d.hq + d.hr + head % hh],
-                        };
+                let Some(rest) = rest.row_mut(tok) else { continue };
+                let (rt, sinks) = rest.split_at_mut(N_REL * HEADS);
+                for head in 0..HEADS {
+                    let (r, g) = if head < hh { (r0, g0) } else { (r1, g1) };
+                    let r = &r[tok * d.hr + head % hh * N_REL..][..N_REL];
+                    for (k, r) in r.iter().enumerate() {
+                        rt[k * HEADS + head] = *r;
                     }
+                    sinks[head] = match share.on {
+                        true => early[head / hh * share.early(&d) + share.heads * DIM + d.hr + head % hh],
+                        false => g[tok * d.gw + 2 * d.hq + d.hr + head % hh],
+                    };
                 }
             }
             math::fence(simd);
@@ -567,26 +576,24 @@ pub fn attend(
     let scored = |tok: usize| {
         let q = &all[tok * QUERY..(tok + 1) * QUERY];
         let (qs, rest) = q.split_at(HEADS * DIM);
-        Scored { qs, rt: &rest[..N_REL * HEADS], sink: &rest[N_REL * HEADS..], proj: v.l.rel_proj, extent, pos: pos0 + tok }
+        Scored { qs, rt: &rest[..N_REL * HEADS], sink: &rest[N_REL * HEADS..], proj: &v.l.rel_proj, extent, pos: pos0 + tok }
     };
     let width = ATT_BATCH * HEADS;
-    let parts = Out::new(parts);
-    assert!(out.len() >= nt * HEADS);
-    let out = Out::new(out);
+    let parts = &mut parts[..v.at.threads * width];
     for sub in (0..nt).step_by(ATT_BATCH) {
         let tn = (nt - sub).min(ATT_BATCH);
         // the chunks of the rows that the tokens attend to, every other of which is here
         let (first, last) = ((pos0 + sub + 1).saturating_sub(window), pos0 + sub + tn - 1);
         let c0 = first / KC + usize::from(first / KC % 2 != v.at.p);
         let chunks = if c0 > last / KC { 0 } else { (last / KC - c0) / 2 + 1 };
-        let next = Count::default();
-        launch(v.at.grid, |at| {
-            // SAFETY: the thread's own partials
-            let mine = unsafe { parts.part(at.thread() as usize * width, tn * HEADS) };
+        let segments = Items::new(chunks * (KC / SEG), ());
+        launch_parts(v.at.grid, Rows::new(&mut *parts, width).by_rows(1), |at, mut mine| {
+            let mine = &mut mine.row_mut(at.thread() as usize).expect("the thread's row")[..tn * HEADS];
             mine.fill(Partial::EMPTY);
-            while let Some(i) = next.take(chunks * (KC / SEG)) {
+            for (i, ()) in &segments {
                 let c = c0 + 2 * (i / (KC / SEG));
                 let (p0, p1) = (c * KC + i % (KC / SEG) * SEG, c * KC + (i % (KC / SEG) + 1) * SEG);
+                assert!(kr.len().min(vr.len()) >= (c / 2 + 1) * KC * ROW, "chunk {c} of the KV rows");
                 // what the chunk's rows are at from, as if all rows were there
                 let from = |rows: &[u16]| rows.as_ptr().wrapping_add(c / 2 * KC * ROW).wrapping_sub(c * KC * ROW);
                 for (k, mine) in mine.chunks_exact_mut(HEADS).enumerate() {
@@ -601,15 +608,15 @@ pub fn attend(
             }
         })?;
         // the threads' partials of each head, merged
-        split(v.at.grid, tn * HEADS, 1, |_, r| {
-            for i in r {
+        let parts = &*parts;
+        let out = &mut out[sub * HEADS..][..tn * HEADS];
+        launch_parts(v.at.grid, Rows::new(out, 1).by_rows(1), |_, mut out| {
+            for i in out.rows() {
                 let mut total = Partial::EMPTY;
-                for t in 0..v.at.threads {
-                    // SAFETY: the loop that writes them has ended
-                    total.merge(&unsafe { parts.part(t * width + i, 1) }[0]);
+                for of_thread in parts.chunks_exact(width) {
+                    total.merge(&of_thread[i]);
                 }
-                // SAFETY: the head of the token is this thread's alone, and inside `out`, which has all of them
-                unsafe { out.set(sub * HEADS + i, total) };
+                out.row_mut(i).expect("a head")[0] = total;
             }
         })?;
     }
@@ -618,17 +625,16 @@ pub fn attend(
 
 /// The attention's outputs of the place's heads, times their gates, into `att`: from the two places' partials. `gates` has
 /// the gates that the GPU made for the place.
-pub fn gate(v: Visit, p0: &[Partial], p1: &[Partial], g: &[f32], gates: &[f32], att: &mut [f32]) -> Looped {
-    let (d, nt, share) = (v.at.d, v.at.ctl.tokens(), v.at.gpu());
-    let att = Out::new(att);
-    split(v.at.grid, nt * d.hh, 1, |_, r| {
-        for i in r {
+pub fn gate(env: &[Env], v: Visit, p0: &[Partial], p1: &[Partial], g: &[f32], gates: &[f32], att: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let (d, nt, share) = (v.at.d, v.at.run.tokens, v.at.gpu());
+    launch_parts(v.at.grid, Rows::new(&mut att[..nt * d.hq], DIM).by_rows(1), |_, mut att| {
+        for i in att.rows() {
             let (tok, head) = (i / d.hh, i % d.hh);
             let at = tok * HEADS + v.at.p * d.hh + head;
             let mut total = p0[at];
             total.merge(&p1[at]);
-            // SAFETY: the head of the token is this thread's alone
-            let to = unsafe { att.part(tok * d.hq + head * DIM, DIM) };
+            let to = mine(&mut att, i);
             finish_head(&total, to);
             let of = if share.on { gates } else { &g[tok * d.gw + d.hq..] };
             math::mul_sigmoid(v.at.simd, to, &of[head * DIM..][..DIM]);
@@ -638,18 +644,18 @@ pub fn gate(v: Visit, p0: &[Partial], p1: &[Partial], g: &[f32], gates: &[f32], 
 
 /// The attention's outputs of all heads, gathered, into `all`, and those of the first token into `shared` too, if that has
 /// room.
-pub fn gather(v: Visit, a0: &[f32], a1: &[f32], all: &mut [f32], shared: &mut [f32]) -> Looped {
-    let (d, nt) = (v.at.d, v.at.ctl.tokens());
-    let (to, also) = (Out::new(all), Out::new(shared));
-    split(v.at.grid, d.hq, 16, |_, r| {
+pub fn gather(env: &[Env], v: Visit, a0: &[f32], a1: &[f32], all: &mut [f32], shared: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let (d, nt) = (v.at.d, v.at.run.tokens);
+    // the halves of the outputs are two rows
+    launch_parts(v.at.grid, (by_channels(all, d.hq), by_channels(shared, d.hq)), |_, (mut to, mut also)| {
+        let r = to.columns();
         for tok in 0..nt {
             for (half, a) in [a0, a1].into_iter().enumerate() {
-                // SAFETY: the thread's own floats of the half
-                let to = unsafe { to.part(tok * d.nh + half * d.hq + r.start, r.len()) };
-                math::copy_nt(v.at.simd, part(a, tok * d.hq, &r), to);
-                if tok == 0 && also.len() > 0 {
-                    // SAFETY: as above
-                    math::copy_nt(v.at.simd, part(a, 0, &r), unsafe { also.part(half * d.hq + r.start, r.len()) });
+                let from = part(a, tok * d.hq, &r);
+                math::copy_nt(v.at.simd, from, mine(&mut to, 2 * tok + half));
+                if let (0, Some(also)) = (tok, also.row_mut(half)) {
+                    math::copy_nt(v.at.simd, from, also);
                 }
             }
         }
@@ -659,29 +665,16 @@ pub fn gather(v: Visit, a0: &[f32], a1: &[f32], all: &mut [f32], shared: &mut [f
 
 /// The attention's output projection at the place's channels, into the ring of the convolution after it; but for the
 /// last, which the GPU makes.
-pub fn output(v: Visit, all: &[f32], ring: &mut [f32]) -> Looped {
-    let (d, nt) = (v.at.d, v.at.ctl.tokens());
+pub fn output(env: &[Env], v: Visit, all: &[f32], ring: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let (d, nt) = (v.at.d, v.at.run.tokens);
     let m = v.l.wo.but(v.at.gpu().output);
-    products(v.at.grid, v.at.simd, nt, &[Product { m, x: all, xw: d.nh, y: Out::new(ring), yr: v.at.inputs(d.h) }])
-}
-
-/// The rows of a convolution's ring that token `tok` reads, at the channels `r`: the 3 before it, and its own.
-fn conv_rows<'a>(v: &Visit, ring: &'a [f32], tok: usize, r: &std::ops::Range<usize>) -> ([&'a [f32]; 3], &'a [f32]) {
-    let row = |j: usize| part(ring, v.at.ring(tok + j, v.at.d.h).start, r);
-    ([row(0), row(1), row(2)], row(3))
-}
-
-/// The outputs of the attention that the GPU made, at the place's last channels, come to the row of the ring that the
-/// token's are in: those of the channels `r`.
-fn take(v: &Visit, ring: &Out<f32>, from: &[f32], r: &std::ops::Range<usize>) {
-    let first = v.at.d.h - v.at.gpu().output;
-    let (a, b) = (r.start.max(first), r.end.max(first));
-    // SAFETY: the thread's own channels
-    unsafe { ring.part(v.at.ring(3, v.at.d.h).start + a, b - a) }.copy_from_slice(&from[a - first..b - first]);
+    let y = at_columns(ring, d.h, 0..m.rows());
+    products(v.at.grid, v.at.simd, nt, [Product { m, x: all, xw: d.nh, y, ring: v.at.inputs() }])
 }
 
 /// The weights of a convolution of the place's channels, at the channels `r`.
-fn conv_weights<'a>(v: &Visit, w: &'a [f32], r: &std::ops::Range<usize>) -> [&'a [f32]; 4] {
+fn conv_weights<'a>(v: &At, w: &'a [f32], r: &Range<usize>) -> [&'a [f32]; 4] {
     let h = v.at.d.h;
     std::array::from_fn(|j| part(w, j * h, r))
 }
@@ -689,49 +682,48 @@ fn conv_weights<'a>(v: &Visit, w: &'a [f32], r: &std::ops::Range<usize>) -> [&'a
 /// The short convolution after the attention, and the residual: the residual stream, and the partial sums of the mix that
 /// the experts' input is. `of_gpu` has the last channels of the convolution's input, where the GPU makes them.
 #[allow(clippy::too_many_arguments)]
-pub fn post(v: Visit, ring: &mut [f32], of_gpu: &[f32], inp: &[f32], arena: &[f32], x: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
-    let (h, b, nt, simd) = (v.at.d.h, v.at.d.b, v.at.ctl.tokens(), v.at.simd);
+pub fn post(
+    env: &[Env], v: Visit, ring: &mut [f32], of_gpu: &[f32], inp: &[f32], arena: &[f32], x: &mut [f32], scratch: &mut [f32], out: &mut [f32],
+) -> Looped {
+    let v = v.at(env);
+    let (h, b, nt, simd) = (v.at.d.h, v.at.d.b, v.at.run.tokens, v.at.simd);
     let scale = 1.0 / ((v.at.hp.n_conv + 1) as f32).sqrt();
     let width = 2 * (v.after.n + 1);
     assert!(width <= FFN_SUMS);
-    let sums = Sums::new(scratch, v.at.threads, nt * width);
-    let (x, ring) = (Out::new(x), Out::new(ring));
-    let takes = v.at.gpu().output > 0;
-    v.at.each(|t, r| {
-        // SAFETY: the thread's own sums and channels
-        let mine = unsafe { sums.mine(t) };
-        let w = conv_weights(&v, v.l.post_conv, &r);
+    // the first of the channels that the GPU has made, if it has, for the row of the ring that the token's are in
+    let of_gpu_from = h - v.at.gpu().output;
+    let of = (by_channels(ring, h), by_channels(x, h));
+    summed(v.at.grid, Sums::new(scratch, v.at.threads, nt * width), out, of, |_, sums, (mut ring, mut x)| {
+        let r = x.columns();
+        let w = conv_weights(&v, &v.l.post_conv, &r);
         let q = [&v.l.ffn_q[r.clone()]];
-        if takes {
-            take(&v, &ring, of_gpu, &r);
+        let first = r.start.max(of_gpu_from);
+        if first < r.end {
+            mine(&mut ring, v.at.ring(3))[first - r.start..].copy_from_slice(&of_gpu[first - of_gpu_from..r.end - of_gpu_from]);
         }
-        for (tok, mine) in mine.chunks_exact_mut(width).enumerate() {
-            let row = |j: usize| -> &[f32] {
-                // SAFETY: the thread's own channels, which nothing writes now
-                unsafe { ring.part(v.at.ring(tok + j, h).start + r.start, r.len()) }
-            };
-            let (hist, a) = ([row(0), row(1), row(2)], row(3));
-            // SAFETY: as above
-            let x = unsafe { x.part(tok * h + r.start, r.len()) };
+        for (tok, sums) in sums.chunks_exact_mut(width).enumerate() {
+            let [h0, h1, h2, a] = std::array::from_fn(|j| held(&ring, v.at.ring(tok + j)));
+            let x = mine(&mut x, tok);
             match v.starts {
-                None => math::conv_add(simd, hist, a, w, scale, Some(part(inp, tok * h, &r)), x),
-                Some(_) => math::conv(simd, hist, a, w, None, scale, x),
+                None => math::conv_add(simd, [h0, h1, h2], a, w, scale, Some(part(inp, tok * h, &r)), x),
+                Some(_) => math::conv(simd, [h0, h1, h2], a, w, None, scale, x),
             }
             for j in 0..v.after.n {
-                math::dots(simd, part(arena, (v.after.ids[j] as usize * b + tok) * h, &r), &q, &mut mine[2 * j..2 * j + 2]);
+                math::dots(simd, part(arena, (v.after.ids[j] as usize * b + tok) * h, &r), &q, &mut sums[2 * j..2 * j + 2]);
             }
-            math::dots(simd, x, &q, &mut mine[2 * v.after.n..]);
+            math::dots(simd, x, &q, &mut sums[2 * v.after.n..]);
         }
-    })?;
-    sums.total(&mut out[..nt * width]);
-    Ok(())
+    })
 }
 
 /// The mix that the experts' input is, and the partial sums that come of it: of its squares and its message's, and, of a
 /// visit that has controllers, of the controller's down products.
 #[allow(clippy::too_many_arguments)]
-pub fn ffn_mix(v: Visit, s0: &[f32], s1: &[f32], arena: &[f32], x: &[f32], msgs: &[f32], ffm: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
-    let (h, b, nt, simd, n) = (v.at.d.h, v.at.d.b, v.at.ctl.tokens(), v.at.simd, v.at.d.n);
+pub fn ffn_mix(
+    env: &[Env], v: Visit, s0: &[f32], s1: &[f32], arena: &[f32], x: &[f32], msgs: &[f32], ffm: &mut [f32], scratch: &mut [f32], out: &mut [f32],
+) -> Looped {
+    let v = v.at(env);
+    let (h, b, nt, simd, n) = (v.at.d.h, v.at.d.b, v.at.run.tokens, v.at.simd, v.at.d.n);
     let (states, width) = (v.after.n + 1, 2 * (v.after.n + 1));
     let (coefs, scratch) = scratch.split_at_mut(nt * 32);
     for tok in 0..nt {
@@ -741,48 +733,42 @@ pub fn ffn_mix(v: Visit, s0: &[f32], s1: &[f32], arena: &[f32], x: &[f32], msgs:
     let coefs = &*coefs;
     // all threads read the input of a controller
     let kept = if v.looped { To::Memory } else { To::Cache };
-    {
-        let sums = Sums::new(scratch, v.at.threads, nt * 2);
-        let to = Out::new(&mut *ffm);
-        v.at.each(|t, r| {
-            // SAFETY: the thread's own sums and channels
-            let mine = unsafe { sums.mine(t) };
-            for (tok, mine) in mine.chunks_exact_mut(2).enumerate() {
-                let mut list: [&[f32]; 25] = [&[]; 25];
-                for j in 0..v.after.n {
-                    list[j] = part(arena, (v.after.ids[j] as usize * b + tok) * h, &r);
-                }
-                list[states - 1] = part(x, tok * h, &r);
-                // SAFETY: as above
-                let to = unsafe { to.part(tok * h + r.start, r.len()) };
-                mine[0] = math::combine(simd, &list[..states], &coefs[tok * 32..], kept, to);
-                if v.looped {
-                    mine[1] = math::sum_sq(simd, part(msgs, (MSG[3] * b + tok) * h, &r));
-                }
+    let mut total = [0f32; 2 * 96];
+    summed(v.at.grid, Sums::new(scratch, v.at.threads, nt * 2), &mut total, by_channels(ffm, h), |_, sums, mut to| {
+        let r = to.columns();
+        for (tok, sums) in sums.chunks_exact_mut(2).enumerate() {
+            let mut list: [&[f32]; 25] = [&[]; 25];
+            for j in 0..v.after.n {
+                list[j] = part(arena, (v.after.ids[j] as usize * b + tok) * h, &r);
             }
-            math::fence(simd);
-        })?;
-        let mut total = [0f32; 2 * 96];
-        sums.total(&mut total[..nt * 2]);
-        for tok in 0..nt {
-            out[tok * FFN_PARTS..tok * FFN_PARTS + 2].copy_from_slice(&total[tok * 2..tok * 2 + 2]);
+            list[states - 1] = part(x, tok * h, &r);
+            sums[0] = math::combine(simd, &list[..states], &coefs[tok * 32..], kept, mine(&mut to, tok));
+            if v.looped {
+                sums[1] = math::sum_sq(simd, part(msgs, (MSG[3] * b + tok) * h, &r));
+            }
         }
+        math::fence(simd);
+    })?;
+    for (out, total) in out.chunks_exact_mut(FFN_PARTS).zip(total.chunks_exact(2)).take(nt) {
+        out[..2].copy_from_slice(total);
     }
     if !v.looped {
         return Ok(());
     }
-    let (down, out) = (&v.lp().down[3], Out::new(out));
+    let down = &v.lp().down[3];
+    let (of_input, of_message) = Rows::new(&mut out[..nt * FFN_PARTS], FFN_PARTS).split_at_column(8).1.split_at_column(8 + GATES);
     let of = [
-        Product { m: down[0], x: ffm, xw: h, y: out.from(8), yr: Ring::plain(FFN_PARTS) },
-        Product { m: down[1], x: &msgs[MSG[3] * b * h..], xw: h, y: out.from(8 + GATES), yr: Ring::plain(FFN_PARTS) },
+        Product { m: down[0].but(0), x: ffm, xw: h, y: of_input, ring: Ring::PLAIN },
+        Product { m: down[1].but(0), x: &msgs[MSG[3] * b * h..], xw: h, y: of_message, ring: Ring::PLAIN },
     ];
-    products(v.at.grid, simd, nt, &of)
+    products(v.at.grid, simd, nt, of)
 }
 
 /// The output of the controller of the experts' input, and the partial sums of its squares.
 #[allow(clippy::too_many_arguments)]
-pub fn ffn_control(v: Visit, s0: &[f32], s1: &[f32], ffm: &[f32], msgs: &[f32], ffc: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
-    let nt = v.at.ctl.tokens();
+pub fn ffn_control(env: &[Env], v: Visit, s0: &[f32], s1: &[f32], ffm: &[f32], msgs: &[f32], ffc: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let nt = v.at.run.tokens;
     let (gates, scratch) = scratch.split_at_mut(nt * GATES);
     for (tok, gates) in gates.chunks_exact_mut(GATES).enumerate() {
         let s = |i: usize| s0[tok * FFN_PARTS + i] + s1[tok * FFN_PARTS + i];
@@ -791,39 +777,50 @@ pub fn ffn_control(v: Visit, s0: &[f32], s1: &[f32], ffm: &[f32], msgs: &[f32], 
             *to = s(8 + g) * fc + s(8 + GATES + g) * fm;
         }
     }
-    let of = [Controller { w: v.lp().out[3], cur: ffm, msg: &msgs[MSG[3] * v.at.d.b * v.at.d.h..] }];
-    controllers(&v, &of, gates, ffc, scratch, &mut out[..nt * CONTROL_SUMS])
+    let of = [Controller { w: &v.lp().out[3], cur: ffm, msg: &msgs[MSG[3] * v.at.d.b * v.at.d.h..] }];
+    controllers(&v, &of, gates, ffc, scratch, out)
+}
+
+/// Values of a group of a row of the experts', whose order in the layout is another (see `g4`).
+const GROUP: usize = 128;
+
+/// A group of an expert's input, past the caches, and `ordered` in the order of the rows, where that is another.
+fn group(simd: Simd, g4: bool, x: &[f32; GROUP], to: &mut [f32]) {
+    let mut ordered = [0f32; GROUP];
+    if g4 {
+        g4::order_x(x, &mut ordered);
+    }
+    math::copy_nt(simd, if g4 { &ordered } else { x }, to);
 }
 
 /// The experts' input, normalized, whole, into `xn`, and in the order of their rows into `xo`, where that is another; and
 /// the place's half of the router's logits. `s0` and `s1` have the partial sums of the input's squares, `width` apart, and
 /// `a0` and `a1` its halves.
 #[allow(clippy::too_many_arguments)]
-pub fn moe_input(v: Visit, width: usize, s0: &[f32], s1: &[f32], a0: &[f32], a1: &[f32], xn: &mut [f32], xo: &mut [f32], rl: &mut [f32]) -> Looped {
-    const G: usize = 128;
-    let (h, n, nt, simd) = (v.at.d.h, v.at.d.n, v.at.ctl.tokens(), v.at.simd);
-    {
-        let (xn, xo) = (Out::new(&mut *xn), Out::new(xo));
-        let groups = n / G;
-        split(v.at.grid, nt * groups, 1, |_, r| {
-            for i in r {
-                let (tok, c) = (i / groups, i % groups * G);
-                let f = norm_of(&v, s0[tok * width] + s1[tok * width]);
-                let a = if c < h { &a0[tok * h + c..] } else { &a1[tok * h + c - h..] };
-                // SAFETY: the group of the token is this thread's alone
-                let (to, ordered) = unsafe { (xn.part(tok * n + c, G), xo.part(tok * n + c, G)) };
-                let (mut y, mut o) = ([0f32; G], [0f32; G]);
-                math::scaled(simd, &a[..G], f, &v.l.ffn_norm[c..c + G], &mut y);
-                math::copy_nt(simd, &y, to);
-                if v.l.gate_up.g4 {
-                    g4::order_x(&y, &mut o);
-                    math::copy_nt(simd, &o, ordered);
-                }
+pub fn moe_input(
+    env: &[Env], v: Visit, width: usize, s0: &[f32], s1: &[f32], a0: &[f32], a1: &[f32], xn: &mut [f32], xo: &mut [f32], rl: &mut [f32],
+) -> Looped {
+    let v = v.at(env);
+    let (h, n, nt, simd) = (v.at.d.h, v.at.d.n, v.at.run.tokens, v.at.simd);
+    let groups = n / GROUP;
+    let of = (Rows::new(&mut xn[..nt * n], GROUP).by_rows(1), Rows::new(&mut xo[..nt * n], GROUP).by_rows(1));
+    launch_parts(v.at.grid, of, |_, (mut xn, mut xo)| {
+        for i in xn.rows() {
+            let (tok, c) = (i / groups, i % groups * GROUP);
+            let f = norm_of(&v, s0[tok * width] + s1[tok * width]);
+            let a = if c < h { &a0[tok * h + c..] } else { &a1[tok * h + c - h..] };
+            let mut y = [0f32; GROUP];
+            math::scaled(simd, &a[..GROUP], f, &v.l.ffn_norm[c..c + GROUP], &mut y);
+            group(simd, false, &y, mine(&mut xn, i));
+            if v.l.gate_up.g4 {
+                group(simd, true, &y, mine(&mut xo, i));
             }
-            math::fence(simd);
-        })?;
-    }
-    products(v.at.grid, simd, nt, &[Product { m: v.l.router, x: xn, xw: n, y: Out::new(rl), yr: Ring::plain(v.l.router.rows()) }])
+        }
+        math::fence(simd);
+    })?;
+    let m = v.l.router.but(0);
+    let y = Rows::new(rl, v.l.router.rows());
+    products(v.at.grid, simd, nt, [Product { m, x: xn, xw: n, y, ring: Ring::PLAIN }])
 }
 
 /// The 8 experts with the largest sigmoid(logit) + bias, a tie to the lower index, and their weights: the sigmoids over
@@ -894,7 +891,7 @@ fn pairs(route: &[u32], nt: usize, experts: usize) -> Pairs {
 /// The dots of rows r0..r0 + rows of `m` with one vector, in the order of its rows: out [rows].
 fn dots_of_one(simd: Simd, w: &Experts, m: &Mat, r0: usize, rows: usize, x: &[f32], out: &mut [f32]) {
     if w.g4 {
-        g4_rows(simd, m, r0, rows, &[x.as_ptr()], &[x], out);
+        g4_rows(simd, m, r0, rows, &[x], out);
     } else {
         for (j, o) in out[..rows].iter_mut().enumerate() {
             *o = crate::cpu::dot_row(m, r0 + j, x);
@@ -903,11 +900,13 @@ fn dots_of_one(simd: Simd, w: &Experts, m: &Mat, r0: usize, rows: usize, x: &[f3
 }
 
 /// The dots of rows r0..r0 + rows of `m` with up to 4 vectors in the layout's order: out [rows][vectors].
-fn g4_rows(_: Simd, m: &Mat, r0: usize, rows: usize, xp: &[*const f32], xs: &[&[f32]], out: &mut [f32]) {
+fn g4_rows(_: Simd, m: &Mat, r0: usize, rows: usize, xs: &[&[f32]], out: &mut [f32]) {
     let (qw, sw) = (m.k / 2, m.k / 16);
-    assert!(m.q.len() >= (r0 + rows) * qw && m.s.len() >= (r0 + rows) * sw && out.len() >= rows * xp.len() && xs.iter().all(|x| x.len() >= m.k));
+    assert!(m.q.len() >= (r0 + rows) * qw && m.s.len() >= (r0 + rows) * sw && out.len() >= rows * xs.len());
+    assert!(xs.len() <= 4 && xs.iter().all(|x| x.len() >= m.k));
+    let xp: [*const f32; 4] = std::array::from_fn(|t| xs.get(t).map_or(std::ptr::null(), |x| x.as_ptr()));
     // SAFETY: the slices hold what the rows need (checked), and each vector k floats; Simd proves the features
-    unsafe { g4::rows(m.k, m.q.as_ptr().add(r0 * qw), m.s.as_ptr().add(r0 * sw), rows, xp, &mut out[..rows * xp.len()]) };
+    unsafe { g4::rows(m.k, m.q.as_ptr().add(r0 * qw), m.s.as_ptr().add(r0 * sw), rows, &xp[..xs.len()], &mut out[..rows * xs.len()]) };
 }
 
 /// The dots of rows r0..r0 + rows of `m` with `np` vectors, x(s) the s-th in the order of its rows: out [rows][np].
@@ -923,236 +922,220 @@ fn dots_of_many<'a>(simd: Simd, w: &Experts, m: &Mat, r0: usize, rows: usize, x:
         for (s, to) in xs[..nb].iter_mut().enumerate() {
             *to = x(at + s);
         }
-        let xp = xs.map(|x| x.as_ptr());
-        g4_rows(simd, m, r0, rows, &xp[..nb], &xs[..nb], &mut tmp);
+        g4_rows(simd, m, r0, rows, &xs[..nb], &mut tmp);
         for j in 0..rows {
             out[j * np + at..][..nb].copy_from_slice(&tmp[j * nb..(j + 1) * nb]);
         }
     }
 }
 
-/// Where value `i` of an expert's activations goes in the order of the rows of `down`.
-#[inline]
-fn act_pos(down: &Experts, i: usize) -> usize {
-    if down.g4 { g4::x_pos(i) } else { i }
-}
-
-/// The route of each token, and the activations of its experts that the place's rows of gate_up give, at their places in
-/// the order of down's rows: `act` [pair][n_ff], of one token a pair an expert.
-pub fn gate_up(v: Visit, rl0: &[f32], rl1: &[f32], xn: &[f32], xo: &[f32], route_to: &mut [u32], act: &mut [f32]) -> Looped {
-    let (hp, nt, simd, n, nff) = (v.at.hp, v.at.ctl.tokens(), v.at.simd, v.at.d.n, v.at.hp.n_ff_exp);
+/// The route of each token, and the activations of its experts that the place's rows of gate_up give: `act`
+/// [pair][n_ff], of one token a pair an expert.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_up(env: &[Env], v: Visit, rl0: &[f32], rl1: &[f32], xn: &[f32], xo: &[f32], route_to: &mut [u32], act: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let (hp, nt, simd, n, nff) = (&v.at.hp, v.at.run.tokens, v.at.simd, v.at.d.n, v.at.hp.n_ff_exp);
     let half = v.l.router.rows();
     for (tok, r) in route_to.chunks_exact_mut(ROUTE).enumerate().take(nt) {
         let (ids, bits) = r.split_at_mut(8);
         let mut wts = [0f32; 8];
-        route(simd, [&rl0[tok * half..(tok + 1) * half], &rl1[tok * half..(tok + 1) * half]], v.l.router_bias, hp.w_scale, ids, &mut wts);
+        route(simd, [&rl0[tok * half..(tok + 1) * half], &rl1[tok * half..(tok + 1) * half]], &v.l.router_bias, hp.w_scale, ids, &mut wts);
         for (b, w) in bits.iter_mut().zip(wts) {
             *b = w.to_bits();
         }
     }
-    let (gu, dn) = (&v.l.gate_up, &v.l.down);
+    let gu = &v.l.gate_up;
     let x = if gu.g4 { xo } else { xn };
-    let act = Out::new(act);
+    // the activations that the place's rows make: two make one
+    let of_place = gu.first / 2..(gu.first + gu.rows) / 2;
     if nt == 1 {
         let ids = &route_to[..8];
         let chunks = gu.rows.div_ceil(GU_CHUNK);
-        return items(v.at.grid, 8 * chunks, |i| {
-            let (k, r0) = (i / chunks, i % chunks * GU_CHUNK);
-            let e = ids[k] as usize;
-            let rows = GU_CHUNK.min(gu.rows - r0);
-            let (mut h, mut a) = ([0f32; GU_CHUNK], [0f32; GU_CHUNK / 2]);
-            dots_of_one(simd, gu, &gu.of(e), r0, rows, &x[..n], &mut h);
-            math::scale(simd, &mut h, gu.factor[e]);
-            math::situ(simd, &h[..rows], hp.situ_beta, hp.situ_lb, &mut a[..rows / 2]);
-            for (j, a) in a[..rows / 2].iter().enumerate() {
-                // SAFETY: the pair of rows is this item's alone, and its place is inside the expert's activations
-                unsafe { act.set(k * nff + act_pos(dn, (gu.first + r0) / 2 + j), *a) };
+        let items = Items::new(8 * chunks, at_columns(&mut act[..8 * nff], nff, of_place).by_tiles(1, GU_CHUNK / 2));
+        return launch(v.at.grid, |_| {
+            for (i, mut a) in &items {
+                let (k, r0) = (i / chunks, i % chunks * GU_CHUNK);
+                let e = ids[k] as usize;
+                let a = mine(&mut a, k);
+                let mut h = [0f32; GU_CHUNK];
+                dots_of_one(simd, gu, &gu.of(e), r0, 2 * a.len(), &x[..n], &mut h);
+                math::scale(simd, &mut h, gu.factor[e]);
+                math::situ(simd, &h[..2 * a.len()], hp.situ_beta, hp.situ_lb, a);
             }
         });
     }
     let p = pairs(route_to, nt, hp.n_expert);
-    let chunks = gu.rows.div_ceil(GU_BATCH);
-    items(v.at.grid, p.used.len() * chunks, |i| {
-        let ((e, p0, np), r0) = (p.used[i / chunks], i % chunks * GU_BATCH);
-        let rows = GU_BATCH.min(gu.rows - r0);
-        let mut out = [0f32; GU_BATCH * 96];
-        dots_of_many(simd, gu, &gu.of(e), r0, rows, |s| &x[p.of[p0 + s].0 * n..][..n], np, &mut out);
-        for s in 0..np {
-            let (mut h, mut a) = ([0f32; GU_BATCH], [0f32; GU_BATCH / 2]);
-            for j in 0..rows {
-                h[j] = out[j * np + s] * gu.factor[e];
-            }
-            math::situ(simd, &h[..rows], hp.situ_beta, hp.situ_lb, &mut a[..rows / 2]);
-            for (j, a) in a[..rows / 2].iter().enumerate() {
-                // SAFETY: as above
-                unsafe { act.set((p0 + s) * nff + act_pos(dn, (gu.first + r0) / 2 + j), *a) };
+    let mut rest = &mut act[..8 * nt * nff];
+    let experts: Vec<_> = p.used.iter().map(|&(e, p0, np)| {
+        let (act, after) = std::mem::take(&mut rest).split_at_mut(np * nff);
+        rest = after;
+        let act = at_columns(act, nff, of_place.clone()).by_columns(GU_BATCH / 2);
+        (e, &p.of[p0..p0 + np], Items::new(gu.rows.div_ceil(GU_BATCH), act))
+    }).collect();
+    launch(v.at.grid, |_| {
+        for (e, pairs, items) in &experts {
+            let (f, np) = (gu.factor[*e], pairs.len());
+            for (i, mut a) in items {
+                let (r0, rows) = (i * GU_BATCH, 2 * a.columns().len());
+                let mut out = [0f32; GU_BATCH * 96];
+                dots_of_many(simd, gu, &gu.of(*e), r0, rows, |s| &x[pairs[s].0 * n..][..n], np, &mut out);
+                for s in 0..np {
+                    let mut h = [0f32; GU_BATCH];
+                    for j in 0..rows {
+                        h[j] = out[j * np + s] * f;
+                    }
+                    math::situ(simd, &h[..rows], hp.situ_beta, hp.situ_lb, mine(&mut a, s));
+                }
             }
         }
     })
 }
 
 /// The experts' outputs at the place's channels, into the ring of the convolution after them, from the two places'
-/// activations, which `all` takes whole.
-pub fn down(v: Visit, a0: &[f32], a1: &[f32], route: &[u32], all: &mut [f32], ring: &mut [f32]) -> Looped {
-    const G: usize = 128;
-    let (hp, nt, simd, nff) = (v.at.hp, v.at.ctl.tokens(), v.at.simd, v.at.hp.n_ff_exp);
+/// activations, which `all` takes whole, in the order of the rows.
+pub fn down(env: &[Env], v: Visit, a0: &[f32], a1: &[f32], route: &[u32], all: &mut [f32], ring: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let (hp, nt, simd, nff) = (&v.at.hp, v.at.run.tokens, v.at.simd, v.at.hp.n_ff_exp);
     let dn = &v.l.down;
-    let (groups, half) = (nff / G, nff / 2);
-    {
-        let to = Out::new(&mut *all);
-        split(v.at.grid, 8 * nt * groups, 1, |_, r| {
-            for i in r {
-                let (c, at) = (i % groups * G, i * G);
-                // SAFETY: the group of the pair is this thread's alone
-                let to = unsafe { to.part(at, G) };
-                // the values of the group that place 0 has
-                let mine = half.saturating_sub(c).min(G);
-                if mine == 0 || mine == G {
-                    math::copy_nt(simd, &if mine > 0 { a0 } else { a1 }[at..at + G], to);
-                    continue;
-                }
-                let mut y = [0f32; G];
-                y.copy_from_slice(&a0[at..at + G]);
-                if dn.g4 {
-                    // 8 blocks of 16 are the 8 lanes of 16 vectors
-                    for (o, a) in y.chunks_exact_mut(8).zip(a1[at..at + G].chunks_exact(8)) {
-                        o[mine / 16..].copy_from_slice(&a[mine / 16..]);
-                    }
-                } else {
-                    y[mine..].copy_from_slice(&a1[at + mine..at + G]);
-                }
-                math::copy_nt(simd, &y, to);
-            }
-            math::fence(simd);
-        })?;
-    }
-    let all = &*all;
-    let (ring, rows_to) = (Out::new(ring), v.at.inputs(v.at.d.h));
-    assert!((0..nt).all(|t| rows_to.at(t) + dn.rows <= ring.len()));
+    let (groups, half) = (nff / GROUP, nff / 2);
+    launch_parts(v.at.grid, Rows::new(&mut all[..8 * nt * nff], GROUP).by_rows(1), |_, mut to| {
+        for i in to.rows() {
+            let (c, at) = (i % groups * GROUP, i * GROUP);
+            // the values of the group that place 0 has, and those that place 1 has
+            let of_0 = half.saturating_sub(c).min(GROUP);
+            let mut y = [0f32; GROUP];
+            y[..of_0].copy_from_slice(&a0[at..at + of_0]);
+            y[of_0..].copy_from_slice(&a1[at + of_0..at + GROUP]);
+            group(simd, dn.g4, &y, mine(&mut to, i));
+        }
+        math::fence(simd);
+    })?;
+    let (all, to, h) = (&*all, v.at.inputs(), v.at.d.h);
     if nt == 1 {
         let mats: [Mat; 8] = std::array::from_fn(|k| dn.of(route[k] as usize));
         let fs: [f32; 8] = std::array::from_fn(|k| dn.factor[route[k] as usize] * f32::from_bits(route[8 + k]));
-        return items(v.at.grid, dn.rows.div_ceil(DN_CHUNK), |i| {
-            let r0 = i * DN_CHUNK;
-            let rows = DN_CHUNK.min(dn.rows - r0);
-            let (mut acc, mut h) = ([0f32; DN_CHUNK], [0f32; DN_CHUNK]);
-            for k in 0..8 {
-                dots_of_one(simd, dn, &mats[k], r0, rows, &all[k * nff..(k + 1) * nff], &mut h);
-                for (a, h) in acc[..rows].iter_mut().zip(&h) {
-                    *a += fs[k] * h;
+        let items = Items::new(dn.rows.div_ceil(DN_CHUNK), Rows::new(ring, h).by_columns(DN_CHUNK));
+        return launch(v.at.grid, |_| {
+            for (i, mut y) in &items {
+                let y = mine(&mut y, to.at(0));
+                y.fill(0.0);
+                let mut h = [0f32; DN_CHUNK];
+                for k in 0..8 {
+                    dots_of_one(simd, dn, &mats[k], i * DN_CHUNK, y.len(), &all[k * nff..(k + 1) * nff], &mut h);
+                    for (y, h) in y.iter_mut().zip(&h) {
+                        *y += fs[k] * h;
+                    }
                 }
             }
-            // SAFETY: the rows are this item's alone
-            unsafe { ring.part(rows_to.at(0) + r0, rows) }.copy_from_slice(&acc[..rows]);
         });
     }
     let p = pairs(route, nt, hp.n_expert);
-    items(v.at.grid, dn.rows.div_ceil(DN_BATCH), |i| {
-        let r0 = i * DN_BATCH;
-        let rows = DN_BATCH.min(dn.rows - r0);
-        let (mut acc, mut out) = ([0f32; DN_BATCH * 96], [0f32; DN_BATCH * 96]);
-        for &(e, p0, np) in &p.used {
-            dots_of_many(simd, dn, &dn.of(e), r0, rows, |s| &all[(p0 + s) * nff..][..nff], np, &mut out);
-            for (s, &(tok, w)) in p.of[p0..p0 + np].iter().enumerate() {
-                let f = dn.factor[e] * w;
-                for j in 0..rows {
-                    acc[j * nt + tok] += f * out[j * np + s];
+    let items = Items::new(dn.rows.div_ceil(DN_BATCH), Rows::new(ring, h).by_columns(DN_BATCH));
+    launch(v.at.grid, |_| {
+        for (i, mut y) in &items {
+            let (r0, rows) = (i * DN_BATCH, y.columns().len());
+            let (mut acc, mut out) = ([0f32; DN_BATCH * 96], [0f32; DN_BATCH * 96]);
+            for &(e, p0, np) in &p.used {
+                dots_of_many(simd, dn, &dn.of(e), r0, rows, |s| &all[(p0 + s) * nff..][..nff], np, &mut out);
+                for (s, &(tok, w)) in p.of[p0..p0 + np].iter().enumerate() {
+                    let f = dn.factor[e] * w;
+                    for j in 0..rows {
+                        acc[j * nt + tok] += f * out[j * np + s];
+                    }
                 }
             }
-        }
-        for tok in 0..nt {
-            for j in 0..rows {
-                // SAFETY: as above, and inside the ring, as is checked
-                unsafe { ring.set(rows_to.at(tok) + r0 + j, acc[j * nt + tok]) };
+            for tok in 0..nt {
+                for (j, y) in mine(&mut y, to.at(tok)).iter_mut().enumerate() {
+                    *y = acc[j * nt + tok];
+                }
             }
         }
     })
 }
 
 /// The short convolution after the experts, onto the residual stream.
-pub fn ffn_post(v: Visit, ring: &[f32], x: &mut [f32]) -> Looped {
-    let (h, nt, simd) = (v.at.d.h, v.at.ctl.tokens(), v.at.simd);
+pub fn ffn_post(env: &[Env], v: Visit, ring: &[f32], x: &mut [f32]) -> Looped {
+    let v = v.at(env);
+    let (h, nt, simd) = (v.at.d.h, v.at.run.tokens, v.at.simd);
     let scale = 1.0 / ((v.at.hp.n_conv + 1) as f32).sqrt();
-    let x = Out::new(x);
-    v.at.each(|_, r| {
-        let w = conv_weights(&v, v.l.ffn_conv, &r);
+    launch_parts(v.at.grid, by_channels(x, h), |_, mut x| {
+        let r = x.columns();
+        let w = conv_weights(&v, &v.l.ffn_conv, &r);
         for tok in 0..nt {
-            let (hist, m) = conv_rows(&v, ring, tok, &r);
-            // SAFETY: the thread's own channels
-            let x = unsafe { x.part(tok * h + r.start, r.len()) };
-            math::conv_add(simd, hist, m, w, scale, None, x);
+            let [h0, h1, h2, m] = std::array::from_fn(|j| part(ring, v.at.ring(tok + j) * h, &r));
+            math::conv_add(simd, [h0, h1, h2], m, w, scale, None, mine(&mut x, tok));
         }
     })
 }
 
 /// The tokens' embeddings, normalized, at the place's channels.
-pub fn embed(at: Here, emb: &[f32], x: &mut [f32]) -> Looped {
+pub fn embed(env: &[Env], emb: &[f32], x: &mut [f32]) -> Looped {
+    let at = &env[0];
     // BF16 weights under 1e-38 are subnormal, and an FMA with one takes a microcode assist
     launch(at.grid, |_| crate::team::flush_denormals())?;
-    let (d, nt) = (at.d, at.ctl.tokens());
+    let (d, nt) = (at.d, at.run.tokens);
     let mut f = [0f32; 96];
     for (tok, f) in f[..nt].iter_mut().enumerate() {
         *f = 1.0 / (math::sum_sq(at.simd, &emb[tok * d.n..(tok + 1) * d.n]) / d.n as f32 + at.hp.eps).sqrt();
     }
-    let x = Out::new(x);
-    at.each(|_, r| {
+    launch_parts(at.grid, by_channels(x, d.h), |_, mut x| {
+        let r = x.columns();
         for (tok, f) in f[..nt].iter().enumerate() {
-            let from = tok * d.n + at.p * d.h;
-            // SAFETY: the thread's own channels
-            let to = unsafe { x.part(tok * d.h + r.start, r.len()) };
-            math::scaled(at.simd, part(emb, from, &r), *f, &at.w.tok_norm[r.clone()], to);
+            let from = part(emb, tok * d.n + at.p * d.h, &r);
+            math::scaled(at.simd, from, *f, &at.w.tok_norm[r.clone()], mine(&mut x, tok));
         }
     })
 }
 
 /// The loop's core begins: its first pass keeps the residual stream, and each other keeps that as the output of the pass
 /// before, and goes back to the first one's.
-pub fn turn(at: Here, pass: usize, x: &mut [f32], prelude: &mut [f32], pass_out: &mut [f32]) -> Looped {
-    let (h, b, nt) = (at.d.h, at.d.b, at.ctl.tokens());
-    let (x, prelude, pass_out) = (Out::new(x), Out::new(prelude), Out::new(pass_out));
-    at.each(|_, r| {
+pub fn turn(env: &[Env], pass: usize, x: &mut [f32], prelude: &mut [f32], pass_out: &mut [f32]) -> Looped {
+    let at = &env[0];
+    let (h, b, nt) = (at.d.h, at.d.b, at.run.tokens);
+    let of = (by_channels(x, h), by_channels(prelude, h), by_channels(pass_out, h));
+    launch_parts(at.grid, of, |_, (mut x, mut kept, mut pass_out)| {
         for tok in 0..nt {
-            // SAFETY: the thread's own channels
-            let (x, kept) = unsafe { (x.part(tok * h + r.start, r.len()), prelude.part(tok * h + r.start, r.len())) };
-            if pass == 0 {
-                kept.copy_from_slice(x);
-            } else {
-                // SAFETY: as above
-                unsafe { pass_out.part(((pass - 1) * b + tok) * h + r.start, r.len()) }.copy_from_slice(x);
-                x.copy_from_slice(kept);
+            let x = mine(&mut x, tok);
+            match pass.checked_sub(1) {
+                None => mine(&mut kept, tok).copy_from_slice(x),
+                Some(before) => {
+                    mine(&mut pass_out, before * b + tok).copy_from_slice(x);
+                    x.copy_from_slice(held(&kept, tok));
+                }
             }
         }
     })
 }
 
 /// The partial sums of the mix that the output is.
-pub fn final_sums(at: Here, blocks: Blocks, x: &[f32], arena: &[f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
-    let (h, b, (first, count)) = (at.d.h, at.d.b, at.ctl.wanted());
+pub fn final_sums(env: &[Env], blocks: Blocks, x: &[f32], arena: &[f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
+    let at = &env[0];
+    let (h, b, (first, count)) = (at.d.h, at.d.b, at.run.wanted());
     if count == 0 {
         return Ok(());
     }
     let width = 2 * (blocks.n + 1);
-    let sums = Sums::new(scratch, at.threads, count * width);
-    at.each(|t, r| {
-        // SAFETY: the thread's own
-        let mine = unsafe { sums.mine(t) };
+    // a thread has the same channels as where it writes some
+    let channels = by_channels::<f32>(&mut [], h);
+    summed(at.grid, Sums::new(scratch, at.threads, count * width), out, channels, |_, sums, channels| {
+        let r = channels.columns();
         let q = [&at.w.out_q[r.clone()]];
-        for (i, mine) in mine.chunks_exact_mut(width).enumerate() {
-            let tok = first + i;
+        for (tok, sums) in (first..).zip(sums.chunks_exact_mut(width)) {
             for j in 0..blocks.n {
-                math::dots(at.simd, part(arena, (blocks.ids[j] as usize * b + tok) * h, &r), &q, &mut mine[2 * j..2 * j + 2]);
+                math::dots(at.simd, part(arena, (blocks.ids[j] as usize * b + tok) * h, &r), &q, &mut sums[2 * j..2 * j + 2]);
             }
-            math::dots(at.simd, part(x, tok * h, &r), &q, &mut mine[2 * blocks.n..]);
+            math::dots(at.simd, part(x, tok * h, &r), &q, &mut sums[2 * blocks.n..]);
         }
-    })?;
-    sums.total(&mut out[..count * width]);
-    Ok(())
+    })
 }
 
 /// The mix that the output is, and the partial sums of its squares.
 #[allow(clippy::too_many_arguments)]
-pub fn final_mix(at: Here, blocks: Blocks, s0: &[f32], s1: &[f32], x: &[f32], arena: &[f32], to: &mut [f32], scratch: &mut [f32], out: &mut [f32]) -> Looped {
-    let (h, b, n, (first, count)) = (at.d.h, at.d.b, at.d.n, at.ctl.wanted());
+pub fn final_mix(
+    env: &[Env], blocks: Blocks, s0: &[f32], s1: &[f32], x: &[f32], arena: &[f32], to: &mut [f32], scratch: &mut [f32], out: &mut [f32],
+) -> Looped {
+    let at = &env[0];
+    let (h, b, n, (first, count)) = (at.d.h, at.d.b, at.d.n, at.run.wanted());
     if count == 0 {
         return Ok(());
     }
@@ -1163,47 +1146,39 @@ pub fn final_mix(at: Here, blocks: Blocks, s0: &[f32], s1: &[f32], x: &[f32], ar
         mix_weights(n, |j| (s(2 * j), s(2 * j + 1)), &mut coefs[i * 32..i * 32 + states]);
     }
     let coefs = &*coefs;
-    let sums = Sums::new(scratch, at.threads, count);
-    let to = Out::new(to);
-    at.each(|t, r| {
-        // SAFETY: the thread's own sums and channels
-        let mine = unsafe { sums.mine(t) };
-        for (i, mine) in mine.iter_mut().enumerate() {
+    summed(at.grid, Sums::new(scratch, at.threads, count), out, by_channels(to, h), |_, sums, mut to| {
+        let r = to.columns();
+        for (i, sum) in sums.iter_mut().enumerate() {
             let tok = first + i;
             let mut list: [&[f32]; 25] = [&[]; 25];
             for j in 0..blocks.n {
                 list[j] = part(arena, (blocks.ids[j] as usize * b + tok) * h, &r);
             }
             list[states - 1] = part(x, tok * h, &r);
-            // SAFETY: as above
-            let to = unsafe { to.part(i * h + r.start, r.len()) };
-            *mine = math::combine(at.simd, &list[..states], &coefs[i * 32..], To::Cache, to);
+            *sum = math::combine(at.simd, &list[..states], &coefs[i * 32..], To::Cache, mine(&mut to, i));
         }
-    })?;
-    sums.total(&mut out[..count]);
-    Ok(())
+    })
 }
 
 /// The input of the unembedding, normalized, whole, of each wanted token into `all`, and the first's into `shared` too, if
 /// that has room.
 #[allow(clippy::too_many_arguments)]
-pub fn final_in(at: Here, s0: &[f32], s1: &[f32], a0: &[f32], a1: &[f32], all: &mut [f32], shared: &mut [f32]) -> Looped {
-    let (h, n, (_, count)) = (at.d.h, at.d.n, at.ctl.wanted());
+pub fn final_in(env: &[Env], s0: &[f32], s1: &[f32], a0: &[f32], a1: &[f32], all: &mut [f32], shared: &mut [f32]) -> Looped {
+    let at = &env[0];
+    let (h, n, (_, count)) = (at.d.h, at.d.n, at.run.wanted());
     if count == 0 {
         return Ok(());
     }
-    let (to, also) = (Out::new(all), Out::new(shared));
-    at.each(|_, r| {
+    // the halves of a token's are two rows
+    launch_parts(at.grid, (by_channels(all, h), by_channels(shared, h)), |_, (mut to, mut also)| {
+        let r = to.columns();
         for i in 0..count {
             let f = 1.0 / ((s0[i] + s1[i]) / n as f32 + at.hp.eps).sqrt();
             for (half, a) in [a0, a1].into_iter().enumerate() {
-                let w = part(at.w.out_norm, half * h, &r);
-                // SAFETY: the thread's own channels of the half
-                let to = unsafe { to.part(i * n + half * h + r.start, r.len()) };
-                math::scaled_nt(at.simd, part(a, i * h, &r), f, w, to);
-                if i == 0 && also.len() > 0 {
-                    // SAFETY: as above
-                    math::scaled_nt(at.simd, part(a, 0, &r), f, w, unsafe { also.part(half * h + r.start, r.len()) });
+                let (from, w) = (part(a, i * h, &r), part(&at.w.out_norm, half * h, &r));
+                math::scaled_nt(at.simd, from, f, w, mine(&mut to, 2 * i + half));
+                if let (0, Some(also)) = (i, also.row_mut(half)) {
+                    math::scaled_nt(at.simd, from, f, w, also);
                 }
             }
         }
@@ -1216,34 +1191,41 @@ const CAP: usize = 4096;
 
 /// The logits of the wanted tokens that the place's rows of the unembedding give, capped; but for the last, which the GPU
 /// makes.
-pub fn unembed(at: Here, all: &[f32], logits: &mut [f32]) -> Looped {
-    let (n, width, (_, count)) = (at.d.n, at.d.vocab, at.ctl.wanted());
+pub fn unembed(env: &[Env], all: &[f32], logits: &mut [f32]) -> Looped {
+    let at = &env[0];
+    let (n, width, (_, count)) = (at.d.n, at.d.vocab, at.run.wanted());
     if count == 0 {
         return Ok(());
     }
     let m = at.w.unembed.but(at.gpu().vocab);
-    products(at.grid, at.simd, count, &[Product { m, x: all, xw: n, y: Out::new(&mut *logits), yr: Ring::plain(width) }])?;
+    // a token's a row
+    let logits = &mut logits[..count * width];
+    let y = at_columns(&mut *logits, width, 0..m.rows());
+    products(at.grid, at.simd, count, [Product { m, x: all, xw: n, y, ring: Ring::PLAIN }])?;
     let chunks = m.rows().div_ceil(CAP);
-    let logits = Out::new(logits);
-    items(at.grid, count * chunks, |i| {
-        let (t, from) = (i / chunks, i % chunks * CAP);
-        // SAFETY: the chunk of the token's is this item's alone
-        math::softcap(at.simd, unsafe { logits.part(t * width + from, CAP.min(m.rows() - from)) }, at.hp.softcap);
+    let items = Items::new(count * chunks, at_columns(logits, width, 0..m.rows()).by_tiles(1, CAP));
+    launch(at.grid, |_| {
+        for (i, mut logits) in &items {
+            math::softcap(at.simd, mine(&mut logits, i / chunks), at.hp.softcap);
+        }
     })
 }
 
 /// The logits that the GPU made for the place, capped, to their place after the others.
-pub fn cap(at: Here, of_gpu: &[f32], logits: &mut [f32]) -> Looped {
-    let (of, (_, count)) = (at.gpu().vocab, at.ctl.wanted());
+pub fn cap(env: &[Env], of_gpu: &[f32], logits: &mut [f32]) -> Looped {
+    let at = &env[0];
+    let (of, (_, count)) = (at.gpu().vocab, at.run.wanted());
     if count == 0 || of == 0 {
         return Ok(());
     }
-    let logits = Out::new(&mut logits[at.w.unembed.rows() - of..][..of]);
-    items(at.grid, of.div_ceil(CAP), |i| {
-        let r = i * CAP..((i + 1) * CAP).min(of);
-        // SAFETY: the chunk is this item's alone
-        let to = unsafe { logits.part(r.start, r.len()) };
-        to.copy_from_slice(&of_gpu[r]);
-        math::softcap(at.simd, to, at.hp.softcap);
+    let logits = &mut logits[at.w.unembed.rows() - of..][..of];
+    let items = Items::new(of.div_ceil(CAP), Rows::new(logits, of).by_columns(CAP));
+    launch(at.grid, |_| {
+        for (_, mut logits) in &items {
+            let r = logits.columns();
+            let to = mine(&mut logits, 0);
+            to.copy_from_slice(&of_gpu[r]);
+            math::softcap(at.simd, to, at.hp.softcap);
+        }
     })
 }

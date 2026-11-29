@@ -11,6 +11,7 @@ kernite-macros = "0.8.0"
 kernite-cuda = "0.8.0"
 kernite-cpu = "0.8.0"
 kernite-graph = { path = "../../../../../../kgen/.claude/worktrees/scheduler/crates/graph" }
+kernite-graph-engine = { path = "../../../../../../kgen/.claude/worktrees/scheduler/crates/graph-engine" }
 memmap2 = "0.9"
 fancy-regex = "0.14"
 libc = "0.2"

@@ -1,14 +1,12 @@
 //! What a GPU makes of a run of one token, beside the two places: the products of some rows of the dense matrices, of
 //! which it has copies in its own memory. The places make the others, and all of them where a run is of more tokens.
 
-use std::cell::Cell;
-
 use kernite_cuda::{Buffer, Cuda, Error, Grid, Memory as _, Part, Unified};
 
-use super::steps::Ctl;
-use super::weights::{Loader, dense_rows, vocab_rows};
-use super::{Dims, Result};
-use crate::checkpoint::Dtype;
+use super::steps::Env;
+use super::weights::{TensorRows, dense_rows, vocab_rows};
+use super::{Dims, Result, text};
+use crate::checkpoint::{Checkpoint, Dtype};
 use crate::cpu_attn::DIM;
 use crate::hp::Hp;
 
@@ -128,8 +126,8 @@ pub mod kernels {
     }
 
     /// As `gemv`, of an x that is in the host's memory, at `from`. Block 0 brings it to the GPU's, at `x`, where the others
-    /// and the kernels after this one find it, and then writes `turn` at x[256 S], which the others wait for: it is
-    /// another than the launch's before.
+    /// and the kernels after this one find it, and then writes `turn` after the longest there is, which the others wait
+    /// for: it is another than the launch's before.
     #[instances(9, 12)]
     #[reqntid(256)]
     pub unsafe extern "ptx-kernel" fn gemv_from<const S: usize>(from: *const f32, turn: u32, w: *const u16, x: *mut f32, y: *mut f32, rows: u32) {
@@ -142,7 +140,7 @@ pub mod kernels {
         mov.u32(t, tid.x);
         setp.eq.u32(brings, b, 0);
         setp.eq.u32(first, t, 0);
-        add.u64(flag, x, 1024 * S);
+        add.u64(flag, x, 1024 * 12);
         if !brings {
             bra(others);
         }
@@ -175,8 +173,8 @@ pub mod kernels {
     }
 }
 
-/// Memory that the host and the GPU both reach.
-pub type Pinned = Unified<'static, f32>;
+/// The floats of the GPU's memory that a vector of the host's comes to: those of the longest, and the launch's number.
+pub const X: usize = 256 * 12 + 1;
 
 /// How much of a run of one token the GPU makes, and the two places make the rest. It makes none of a run of more.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -227,104 +225,121 @@ impl Share {
 }
 
 /// Rows of a BF16 matrix, `k` values each, in the GPU's memory.
-pub struct Matrix {
+struct Matrix {
     w: Buffer<u16>,
     rows: usize,
     k: usize,
 }
 
-/// The GPU's rows of a layer's matrices, place 0's and then place 1's.
-pub struct GpuLayer {
-    /// Of the projections of the q input: the last heads' queries, the relative states and the sinks; and the gates.
-    pub early: Matrix,
-    pub gates: Matrix,
-    pub output: Matrix,
+/// A matrix of a layer's, of which the GPU has rows, place 0's and then place 1's; or the unembedding.
+#[derive(Clone, Copy)]
+pub enum Of {
+    /// Of the projections of the q input: the last heads' queries, the relative states and the sinks.
+    Early(usize),
+    Gates(usize),
+    Output(usize),
+    Unembed,
 }
 
-/// The weights that the GPU has.
-pub struct GpuWeights {
-    pub layers: Vec<GpuLayer>,
-    pub unembed: Matrix,
+/// What a call at the GPU needs besides vectors: the kernels, and the weights that the GPU has.
+pub struct Card {
+    kernels: kernels::Kernels,
+    /// The early, the gates' and the output matrix of each layer, and the unembedding's.
+    layers: Vec<[Matrix; 3]>,
+    unembed: Matrix,
+    /// The number of the last launch that brought a vector.
+    turn: u32,
 }
 
-impl GpuWeights {
-    /// The weights that the GPU of `cuda` takes for `share`, of the checkpoint that the loaders read, place 0's and place
-    /// 1's.
-    pub fn load(cuda: &Cuda, of: [&Loader; 2], share: &Share) -> Result<GpuWeights> {
-        let (hp, d) = (of[0].hp, of[0].d);
+impl Card {
+    /// What the GPU of `cuda` takes for `share`, of the checkpoint `ck`.
+    pub fn new(cuda: &Cuda, ck: &Checkpoint, hp: &Hp, d: &Dims, share: &Share) -> Result<Card> {
+        if !(d.n == 9 * 256 && d.nh == 12 * 256) {
+            return Err(format!("the GPU's kernels have no such sizes: {d:?}"));
+        }
+        // some is left for the display
+        let weights = bytes(d, hp.n_phys, share);
+        let (needed, (free, _)) = (weights + (64 << 20), cuda.memory().map_err(text)?);
+        if needed + (128 << 20) > free {
+            return Err(format!("the GPU's share is {} MiB, and it has {} free", needed >> 20, free >> 20));
+        }
+        let began = std::time::Instant::now();
         // rows of tensors [total][k], one under the other
-        let matrix = |parts: &[(String, usize, std::ops::Range<usize>)], k: usize| -> Result<Matrix> {
+        let matrix = |parts: &[TensorRows], k: usize| -> Result<Matrix> {
             let mut w: Vec<u16> = vec![];
             for (name, total, range) in parts {
-                let b = of[0].ck.get(name, Dtype::BF16, &[*total, k])?;
+                let b = ck.get(name, Dtype::BF16, &[*total, k])?;
                 w.extend(b[range.start * k * 2..range.end * k * 2].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
             }
-            Ok(Matrix { rows: w.len() / k, w: cuda.upload(&w).map_err(|e| e.to_string())?, k })
+            Ok(Matrix { rows: w.len() / k, w: cuda.upload(&w).map_err(text)?, k })
         };
         let layers = (0..hp.n_phys).map(|i| {
             let (mut early, mut gates, mut output) = (vec![], vec![], vec![]);
-            for of in of {
-                let [(q, qn, qr), gate, rel, sink] = dense_rows(hp, i, of.p);
+            for p in 0..2 {
+                let [(q, qn, qr), gate, rel, sink] = dense_rows(hp, i, p);
                 early.extend([(q, qn, qr.end - share.heads * DIM..qr.end), rel, sink]);
                 gates.push(gate);
-                let end = (of.p + 1) * d.h;
+                let end = (p + 1) * d.h;
                 output.push((format!("model.llm.layers.{i}.attn.wo_ud.weight"), d.n, end - share.output..end));
             }
-            Ok(GpuLayer { early: matrix(&early, d.n)?, gates: matrix(&gates, d.n)?, output: matrix(&output, d.nh)? })
+            Ok([matrix(&early, d.n)?, matrix(&gates, d.n)?, matrix(&output, d.nh)?])
         });
         let layers = layers.collect::<Result<_>>()?;
         let vocab = [0, 1].map(|p| {
             let end = vocab_rows(hp, p).end;
             ("model.llm.unembed.weight".to_string(), hp.n_vocab_padded, end - share.vocab..end)
         });
-        Ok(GpuWeights { layers, unembed: matrix(&vocab, d.n)? })
+        let unembed = matrix(&vocab, d.n)?;
+        eprintln!("{} MiB of weights on the GPU, in {:.1} s", weights >> 20, began.elapsed().as_secs_f64());
+        Ok(Card { kernels: kernels::Kernels::load(cuda).map_err(text)?, layers, unembed, turn: 0 })
     }
 
-    /// The bytes that they are.
-    pub fn bytes(d: &Dims, layers: usize, share: &Share) -> usize {
-        let rows = 2 * (share.early(d) + share.gates(d)) * d.n + 2 * share.output * d.nh;
-        2 * (layers * rows + 2 * share.vocab * d.n)
-    }
-}
-
-/// The GPU, and what a call there needs besides memory.
-#[derive(Clone, Copy)]
-pub struct At<'e> {
-    pub kernels: &'e kernels::Kernels,
-    pub ctl: &'e Ctl,
-    /// The number of the last launch that brought a vector.
-    pub turn: &'e Cell<u32>,
-}
-
-impl At<'_> {
-    /// Whether the run is one that the GPU makes a share of.
-    fn is_on(&self) -> bool {
-        self.ctl.tokens() == 1
-    }
-}
-
-/// y = m x, where x comes from the host's memory `from`, and is left on the GPU for the calls after this one.
-pub fn product_from(at: At, m: &Matrix, from: &Part<&Pinned>, x: &mut Part<&mut Buffer<f32>>, y: &mut Part<&mut Pinned>) -> std::result::Result<(), Error> {
-    if !at.is_on() || m.rows == 0 {
-        return Ok(());
-    }
-    at.turn.set(at.turn.get().wrapping_add(1));
-    let grid = Grid::new(m.rows.div_ceil(32) as u32, 256);
-    let (from, turn, w, x, y, rows) = (from.ptr(), at.turn.get(), m.w.ptr(), x.ptr(), y.ptr(), m.rows as u32);
-    // SAFETY: the matrix has `rows` rows of `k` values, as `GpuWeights::load` made it, and the graph's calls give k floats
-    // of the host's, k + 1 of the GPU's, and a y of as many as there are rows, which nothing else reaches until the call
-    // has ended. `turn` is another than the launch's before.
-    unsafe {
-        match m.k / 256 {
-            9 => at.kernels.gemv_from::<9>(grid, from, turn, w, x, y, rows),
-            _ => at.kernels.gemv_from::<12>(grid, from, turn, w, x, y, rows),
+    fn matrix(&self, of: Of) -> &Matrix {
+        match of {
+            Of::Early(i) => &self.layers[i][0],
+            Of::Gates(i) => &self.layers[i][1],
+            Of::Output(i) => &self.layers[i][2],
+            Of::Unembed => &self.unembed,
         }
     }
 }
 
-/// y = m x.
-pub fn product(at: At, m: &Matrix, x: &Part<&Buffer<f32>>, y: &mut Part<&mut Pinned>) -> std::result::Result<(), Error> {
-    if !at.is_on() || m.rows == 0 {
+/// The bytes of the weights that the GPU takes for `share`, of `layers` layers.
+fn bytes(d: &Dims, layers: usize, share: &Share) -> usize {
+    let rows = 2 * (share.early(d) + share.gates(d)) * d.n + 2 * share.output * d.nh;
+    2 * (layers * rows + 2 * share.vocab * d.n)
+}
+
+/// y = m x, where m is the matrix `of` of the card, and x comes from the host's memory `from`, and is left on the GPU for
+/// the calls after this one. In a run of several tokens the GPU does nothing.
+pub fn product_from(
+    env: &[Env], card: &mut [Card], of: Of, from: &Part<&Unified<'static, f32>>, x: &mut Part<&mut Buffer<f32>>, y: &mut Part<&mut Unified<'static, f32>>,
+) -> std::result::Result<(), Error> {
+    card[0].turn = card[0].turn.wrapping_add(1);
+    let (card, turn) = (&card[0], card[0].turn);
+    let m = card.matrix(of);
+    if env[0].run.tokens != 1 || m.rows == 0 {
+        return Ok(());
+    }
+    let grid = Grid::new(m.rows.div_ceil(32) as u32, 256);
+    let (from, w, x, y, rows) = (from.ptr(), m.w.ptr(), x.ptr(), y.ptr(), m.rows as u32);
+    // SAFETY: the matrix has `rows` rows of `k` values, as `Card::new` made it, and the graph's calls give k floats of the
+    // host's, X of the GPU's, and a y of as many as there are rows, which nothing else reaches until the call has ended.
+    // `turn` is another than the launch's before.
+    unsafe {
+        match m.k / 256 {
+            9 => card.kernels.gemv_from::<9>(grid, from, turn, w, x, y, rows),
+            _ => card.kernels.gemv_from::<12>(grid, from, turn, w, x, y, rows),
+        }
+    }
+}
+
+/// y = m x, where m is the matrix `of` of the card.
+pub fn product(
+    env: &[Env], card: &[Card], of: Of, x: &Part<&Buffer<f32>>, y: &mut Part<&mut Unified<'static, f32>>,
+) -> std::result::Result<(), Error> {
+    let m = card[0].matrix(of);
+    if env[0].run.tokens != 1 || m.rows == 0 {
         return Ok(());
     }
     let grid = Grid::new(m.rows.div_ceil(32) as u32, 256);
@@ -332,13 +347,8 @@ pub fn product(at: At, m: &Matrix, x: &Part<&Buffer<f32>>, y: &mut Part<&mut Pin
     // SAFETY: as in `product_from`
     unsafe {
         match m.k / 256 {
-            9 => at.kernels.gemv::<9>(grid, w, x, y, rows),
-            _ => at.kernels.gemv::<12>(grid, w, x, y, rows),
+            9 => card[0].kernels.gemv::<9>(grid, w, x, y, rows),
+            _ => card[0].kernels.gemv::<12>(grid, w, x, y, rows),
         }
     }
-}
-
-/// Whether the kernels take the engine's sizes.
-pub fn takes(d: &Dims) -> bool {
-    d.n == 9 * 256 && d.nh == 12 * 256
 }

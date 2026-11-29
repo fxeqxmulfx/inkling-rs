@@ -20,7 +20,7 @@ use std::sync::Arc;
 use ik_engine::checkpoint::Checkpoint;
 use ik_engine::cpu_engine::{CpuEngine, CpuOptions};
 use ik_engine::engine::{Engine, Options, threads_from_env};
-use ik_engine::graph_engine::{self, GraphEngine, GraphOptions, Share};
+use ik_engine::graph_engine::{GraphEngine, GraphOptions, Share};
 use ik_engine::hp::Hp;
 use ik_engine::model::Model;
 use ik_engine::server;
@@ -110,7 +110,7 @@ fn main() -> Result<(), String> {
         "cpu" => run(&mut cpu()?),
         "graph" => {
             let share: Share = arg(&a, "--gpu-share").as_deref().unwrap_or("off").parse()?;
-            graph_engine::with(path, GraphOptions { n_ctx, per_node: cores(), gpu: share, ..GraphOptions::default() }, |e| run(e))?
+            run(&mut GraphEngine::new(path, GraphOptions { n_ctx, per_node: cores(), gpu: share, ..GraphOptions::default() })?)
         }
         "auto" => match gpu() {
             Ok(mut e) => run(&mut e),
@@ -155,7 +155,7 @@ impl Loaded for CpuEngine {
     }
 }
 
-impl Loaded for GraphEngine<'_, '_, '_> {
+impl Loaded for GraphEngine {
     fn ck(&self) -> &Checkpoint {
         self.checkpoint_ref()
     }

@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use ik_engine::graph_engine::{GraphEngine, GraphOptions, Share, Want, with};
+use ik_engine::graph_engine::{GraphEngine, GraphOptions, Share, Want};
 use ik_engine::model::Model;
 
 const USAGE: &str = "usage: ik-graph gen|ppl|cmp|check|rollback|ref <checkpoint dir> ..";
@@ -115,7 +115,7 @@ fn cmp(e: &mut GraphEngine, ids: &[u32], batches: &[usize], base: Option<Vec<Vec
             .collect::<Result<_, String>>()?,
     };
     for &b in batches {
-        e.reset();
+        e.reset()?;
         let (mut worst, mut sum, mut kls, mut flips) = ((0f32, 0), 0f64, 0f64, 0);
         for (i, chunk) in ids.chunks(b).enumerate() {
             e.forward(chunk, Want::All)?;
@@ -144,7 +144,7 @@ fn check(e: &mut GraphEngine, refs: usize) -> Result<(), String> {
     let mut fresh = |toks: &[u32]| -> Result<Vec<Vec<f32>>, String> {
         (0..refs)
             .map(|r| {
-                e.reset();
+                e.reset()?;
                 let one = if r % 2 == 0 { 0 } else { 1 + r / 2 };
                 let (mut l, _) = e.feed_progress(&toks[..toks.len() - one], &mut |_, _| {})?;
                 for &t in &toks[toks.len() - one..] {
@@ -155,7 +155,7 @@ fn check(e: &mut GraphEngine, refs: usize) -> Result<(), String> {
             .collect()
     };
     let want = [fresh(&ids[..90])?, fresh(&ids[..100])?, fresh(&p3)?, fresh(&p4)?, fresh(&p5)?, fresh(&ids[120..160])?];
-    e.reset();
+    e.reset()?;
     let mut bad = 0;
     let mut report = |what: &str, l: &[f32], w: &[Vec<f32>]| {
         let to: Vec<f32> = w.iter().map(|r| max_diff(l, r)).collect();
@@ -206,7 +206,7 @@ fn rollback(e: &mut GraphEngine) -> Result<(), String> {
     let ids = ids_of(e, "/usr/share/common-licenses/GPL-3", 200)?;
     let p3 = [&ids[..90], &ids[150..170]].concat();
     for prompt in 0..4 {
-        e.reset();
+        e.reset()?;
         e.feed_progress(&p3, &mut |_, _| {})?;
         let direct = e.extend(&ids[20..30], &mut |_| {})?;
         let mut again = vec![];
@@ -239,40 +239,37 @@ fn main() -> Result<(), String> {
     let path = Path::new(a.get(2).ok_or(USAGE)?);
     let n_arg = |i: usize, d: usize| -> usize { a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d) };
     let list = |i: usize| -> Vec<usize> { a.get(i).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or(vec![1, 2, 8, 32]) };
-    let t = Instant::now();
-    let loaded = |e: &GraphEngine| println!("loaded in {:.1} s, {} threads", t.elapsed().as_secs_f64(), e.threads());
     let gpu: Share = std::env::var("IK_GPU").as_deref().unwrap_or("off").parse()?;
-    let opt = |n_ctx: usize, batch: usize| GraphOptions { n_ctx, per_node, batch, gpu };
+    let engine = |n_ctx: usize, batch: usize| -> Result<GraphEngine, String> {
+        let t = Instant::now();
+        let e = GraphEngine::new(path, GraphOptions { n_ctx, per_node, batch, gpu })?;
+        println!("loaded in {:.1} s, {} threads", t.elapsed().as_secs_f64(), e.threads());
+        Ok(e)
+    };
     match mode {
-        "gen" => with(path, opt(8192, 64), |e| {
-            loaded(e);
+        "gen" => {
             let prompt = a.get(3).filter(|s| !s.is_empty()).map_or(PROMPT, String::as_str);
-            gen_(e, prompt, n_arg(4, 128), n_arg(5, 64))
-        })?,
+            gen_(&mut engine(8192, 64)?, prompt, n_arg(4, 128), n_arg(5, 64))
+        }
         "ppl" => {
             let (n, skip, batch) = (n_arg(4, 1024), n_arg(5, 64), n_arg(6, 1).max(1));
-            with(path, opt(n + 8, batch), |e| {
-                loaded(e);
-                ppl(e, &a[3], n, skip, batch)
-            })?
+            ppl(&mut engine(n + 8, batch)?, &a[3], n, skip, batch)
         }
         "cmp" => {
             let (n, batches) = (n_arg(4, 64), list(5));
-            with(path, opt(n + 8, *batches.iter().max().unwrap()), |e| {
-                let ids = ids_of(e, &a[3], n)?;
-                cmp(e, &ids, &batches, None)
-            })?
+            let mut e = engine(n + 8, *batches.iter().max().unwrap())?;
+            let ids = ids_of(&e, &a[3], n)?;
+            cmp(&mut e, &ids, &batches, None)
         }
         "ref" => {
             let (n, batches) = (n_arg(4, 64), list(6));
-            with(path, opt(n + 8, *batches.iter().max().unwrap()), |e| {
-                let ids = ids_of(e, &a[3], n)?;
-                let base = logits_of(&a[5], e.hp.n_vocab)?;
-                cmp(e, &ids, &batches, Some(base))
-            })?
+            let mut e = engine(n + 8, *batches.iter().max().unwrap())?;
+            let ids = ids_of(&e, &a[3], n)?;
+            let base = logits_of(&a[5], e.hp.n_vocab)?;
+            cmp(&mut e, &ids, &batches, Some(base))
         }
-        "check" => with(path, opt(512, 16), |e| check(e, n_arg(3, 10)))?,
-        "rollback" => with(path, opt(512, 16), rollback)?,
+        "check" => check(&mut engine(512, 16)?, n_arg(3, 10)),
+        "rollback" => rollback(&mut engine(512, 16)?),
         _ => Err(USAGE.into()),
     }
 }
