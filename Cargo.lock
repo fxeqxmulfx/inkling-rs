@@ -100,8 +100,8 @@ dependencies = [
  "ik-kernels",
  "kernite-cpu",
  "kernite-cuda",
+ "kernite-graph",
  "kernite-macros",
- "kernite-scheduler",
  "libc",
  "memmap2",
  "rayon",
@@ -159,6 +159,14 @@ name = "kernite-cuda"
 version = "0.8.0"
 
 [[package]]
+name = "kernite-graph"
+version = "0.8.0"
+dependencies = [
+ "kernite-cpu",
+ "kernite-cuda",
+]
+
+[[package]]
 name = "kernite-lang"
 version = "0.8.0"
 
@@ -177,14 +185,6 @@ dependencies = [
  "kernite-compile",
  "kernite-core",
  "kernite-lang",
-]
-
-[[package]]
-name = "kernite-scheduler"
-version = "0.8.0"
-dependencies = [
- "kernite-cpu",
- "kernite-cuda",
 ]
 
 [[package]]

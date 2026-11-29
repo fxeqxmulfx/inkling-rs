@@ -6,7 +6,7 @@
 //! [--frequency-penalty 0.0] [--repeat-last-n 64] [--tools]`
 //! `--engine cpu` runs the model on the CPU's cores (the checkpoint in host memory); auto uses the GPU where the GPU engine
 //! runs, and the CPU otherwise (--slots: the GPU's expert cache; --draft: the CPU engine loads the draft model, which the server does not use yet).
-//! `--engine graph` is the CPU engine as a graph of calls (kernite-scheduler), of which a GPU makes `--gpu-share`:
+//! `--engine graph` is the CPU engine as a graph of calls (kernite-graph), of which a GPU makes `--gpu-share`:
 //! 2,448,44032, the heads, channels and logits that it makes for each socket, is best on a GTX 1050 of 2 GB.
 //! The sampling flags set the defaults; a request's own temperature, top_k, ... take precedence.
 //! OpenAI-compatible: /v1/chat/completions, /v1/completions, /v1/models, /health; /props as llama-server answers it, and

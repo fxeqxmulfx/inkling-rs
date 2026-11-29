@@ -1,4 +1,4 @@
-//! The CPU engine as a graph of calls (kernite-scheduler): the two sockets are its places, each with its cores and the
+//! The CPU engine as a graph of calls (kernite-graph): the two sockets are its places, each with its cores and the
 //! memory on its node, and a run of the graph is a step of the model. The math is cpu_engine.rs's.
 //!
 //! A step is a batch of tokens at positions pos.., processed layer visit by layer visit. Each place has half of the
@@ -16,7 +16,7 @@ use std::time::Duration;
 use kernite_cpu::Grid;
 use kernite_cuda::{Buffer, Cuda};
 use kernite_macros::calls;
-use kernite_scheduler::{Cpu, CpuPlace, Gpu, Graph, Hosted, Mem, Memory, QueuePlace, Timing, graph};
+use kernite_graph::{Cpu, CpuPlace, Gpu, Graph, Hosted, Mem, Memory, QueuePlace, Timing, graph};
 
 use crate::checkpoint::{Checkpoint, Dtype};
 use crate::cpu_attn::{HEADS, Partial, ROW};
