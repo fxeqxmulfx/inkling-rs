@@ -494,7 +494,7 @@ fn prepare(tok: &Tokenizer, ch: &ChatIn, rendered: &[u32], seqs: &compact::Seque
 }
 
 /// The scheduler: owns the engine, runs the jobs in order, and keeps the cached sequence for the next prompt.
-pub fn scheduler(mut eng: Box<dyn Model>, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
+pub fn scheduler(eng: &mut dyn Model, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
     let end_sampling = tok.token_id(chat::END_SAMPLING);
     let end_message = tok.token_id(chat::END_MESSAGE);
     let eot = tok.token_id("<|endoftext|>");

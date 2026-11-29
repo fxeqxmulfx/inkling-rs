@@ -105,6 +105,20 @@ fn main() -> Result<(), String> {
             show(&e.prof, "decode");
             prof_seen.parts.clear();
         }
+        "logits" => {
+            // the logits of a text's first tokens, one at a time, written to a file: `logits <dir> <text file> <n> <out>`
+            let n = n_arg(4, 64);
+            let mut e = CpuEngine::new(path, CpuOptions { n_ctx: n + 8, per_node, batch: 1 })?;
+            let tok = e.tokenizer()?;
+            let text = std::fs::read_to_string(&a[3]).map_err(|x| x.to_string())?;
+            let ids = &tok.encode(&text, false)[..n];
+            let mut out: Vec<u8> = vec![];
+            for &t in ids {
+                e.forward(&[t], Want::All)?;
+                out.extend(e.logits(0).iter().flat_map(|v| v.to_le_bytes()));
+            }
+            std::fs::write(&a[5], out).map_err(|e| e.to_string())?;
+        }
         "xdump" => {
             // the engine's states over a generated sequence, for experiments in numpy: `xdump <dir> <out dir> [n]`
             let n = n_arg(4, 400);

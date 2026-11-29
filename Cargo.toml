@@ -17,3 +17,9 @@ lto = "thin"
 
 [profile.dev]
 opt-level = 1
+
+# The scheduler and what it needs of kernite, from the branch that they are on: not published yet.
+[patch.crates-io]
+kernite-macros = { path = "../../../../kgen/.claude/worktrees/scheduler/crates/macros" }
+kernite-cuda = { path = "../../../../kgen/.claude/worktrees/scheduler/crates/cuda" }
+kernite-cpu = { path = "../../../../kgen/.claude/worktrees/scheduler/crates/cpu" }

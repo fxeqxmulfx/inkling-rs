@@ -34,6 +34,12 @@ fn cpu_list(s: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Another CPU of the core of `cpu`, if it has one.
+pub fn sibling(cpu: usize) -> Option<usize> {
+    let list = read(&format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"))?;
+    cpu_list(&list).into_iter().find(|c| *c != cpu)
+}
+
 impl Topology {
     /// The machine's: nodes with CPUs the process may run on, and of each core the lowest-numbered of them.
     pub fn detect() -> Topology {

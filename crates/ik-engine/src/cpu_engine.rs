@@ -1473,7 +1473,7 @@ impl CpuEngine {
 }
 
 /// The attention output of one head from its partial: the sink's logit 0 joins the softmax.
-fn finish_head(pa: &Partial, out: &mut [f32]) {
+pub(crate) fn finish_head(pa: &Partial, out: &mut [f32]) {
     let mm = pa.m.max(0.0);
     let l = (-mm).exp() + pa.l * (pa.m - mm).exp();
     let f = if pa.l > 0.0 { (pa.m - mm).exp() / l } else { 0.0 };

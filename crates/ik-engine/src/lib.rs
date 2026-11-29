@@ -16,6 +16,7 @@ pub mod dense;
 pub mod cuda;
 pub mod engine;
 pub mod g4;
+pub mod graph_engine;
 pub mod experts;
 pub mod hp;
 pub mod kernels;

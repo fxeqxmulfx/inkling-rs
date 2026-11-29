@@ -10,6 +10,7 @@ ik-kernels = { path = "../ik-kernels" }
 kernite-macros = "0.8.0"
 kernite-cuda = "0.8.0"
 kernite-cpu = "0.8.0"
+kernite-scheduler = { path = "../../../../../../kgen/.claude/worktrees/scheduler/crates/scheduler" }
 memmap2 = "0.9"
 fancy-regex = "0.14"
 libc = "0.2"

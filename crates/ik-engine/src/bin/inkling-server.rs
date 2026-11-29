@@ -1,11 +1,13 @@
-//! The Inkling-2-Mini server: `inkling-server <checkpoint dir> [--host 127.0.0.1] [--port 8080] [--ctx 16384] [--engine auto|gpu|cpu]
-//! [--slots N] [--draft] [--ui DIR]
+//! The Inkling-2-Mini server: `inkling-server <checkpoint dir> [--host 127.0.0.1] [--port 8080] [--ctx 16384]
+//! [--engine auto|gpu|cpu|graph] [--slots N] [--draft] [--gpu-share off] [--ui DIR]
 //! [--compact-reserve min(16384, ctx/8)] [--compact-keep 20000] [--compact-max 8] [--no-compact]
 //! [--reasoning-summary off|inline|only] [--summary-every 1024]
 //! [--temp 1.0] [--top-k 40] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--presence-penalty 0.0]
 //! [--frequency-penalty 0.0] [--repeat-last-n 64] [--tools]`
 //! `--engine cpu` runs the model on the CPU's cores (the checkpoint in host memory); auto uses the GPU where the GPU engine
 //! runs, and the CPU otherwise (--slots: the GPU's expert cache; --draft: the CPU engine loads the draft model, which the server does not use yet).
+//! `--engine graph` is the CPU engine as a graph of calls (kernite-scheduler), of which a GPU makes `--gpu-share`:
+//! 2,448,44032, the heads, channels and logits that it makes for each socket, is best on a GTX 1050 of 2 GB.
 //! The sampling flags set the defaults; a request's own temperature, top_k, ... take precedence.
 //! OpenAI-compatible: /v1/chat/completions, /v1/completions, /v1/models, /health; /props as llama-server answers it, and
 //! with --ui the files of a browser UI at / (the llama.cpp chat UI: tools/fetch-ui.sh). --tools gives that UI's model
@@ -18,6 +20,7 @@ use std::sync::Arc;
 use ik_engine::checkpoint::Checkpoint;
 use ik_engine::cpu_engine::{CpuEngine, CpuOptions};
 use ik_engine::engine::{Engine, Options, threads_from_env};
+use ik_engine::graph_engine::{self, GraphEngine, GraphOptions, Share};
 use ik_engine::hp::Hp;
 use ik_engine::model::Model;
 use ik_engine::server;
@@ -69,90 +72,111 @@ fn main() -> Result<(), String> {
         return Err(format!("--ui {}: no index.html there", d.display()));
     }
     let t0 = std::time::Instant::now();
-    // the engine: the GPU's, or the CPU's; with auto, the GPU's if it runs here
-    let want = arg(&a, "--engine").unwrap_or("auto".into());
-    let (eng, ck_tok): (Loaded, _) = {
-        let gpu = || Engine::new(std::path::Path::new(&model), Options { n_ctx, cache_slots: slots, threads: threads_from_env(), graph: true, upload_budget: 4 });
-        let cpu = || cpu_engine(std::path::Path::new(&model), n_ctx, a.iter().any(|x| x == "--draft"));
-        let eng = match want.as_str() {
-            "gpu" => Loaded::Gpu(gpu()?),
-            "cpu" => Loaded::Cpu(cpu()?),
-            "auto" => match gpu() {
-                Ok(e) => Loaded::Gpu(e),
-                Err(e) => {
-                    eprintln!("the GPU engine does not run here ({}); the CPU engine does", e.lines().next().unwrap_or(""));
-                    Loaded::Cpu(cpu()?)
-                }
-            },
-            w => return Err(format!("--engine {w}: auto, gpu or cpu")),
-        };
-        let tok = Arc::new(eng.checkpoint().tokenizer()?);
-        (eng, tok)
-    };
-    let (tok, name) = (ck_tok, eng.checkpoint().name());
-    eprintln!("{name}: loaded in {:.1}s {}, context {n_ctx}", t0.elapsed().as_secs_f64(), eng.describe());
-    eprintln!("sampling unless a request says otherwise: temp {} top-k {} top-p {} min-p {} repeat-penalty {} presence-penalty {} frequency-penalty {} (last {})", sampling.temperature, sampling.top_k, sampling.top_p, sampling.min_p, sampling.repeat_penalty, sampling.presence_penalty, sampling.frequency_penalty, sampling.repeat_last_n);
     let tools = a.iter().any(|x| x == "--tools");
-    if tools {
-        eprintln!("tools on: the chat UI's model may read, search and write files and run programs as this user (the UI asks first); only callers on this machine");
-    }
-    let site = server::Site { tools, ..site(eng.checkpoint(), eng.hp(), &model, &name, n_ctx, ui.clone(), compaction, notes, sampling) };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let addr = format!("{host}:{port}");
-    let tok2 = tok.clone();
-    std::thread::Builder::new()
-        .name("ik-http".into())
-        .spawn(move || {
-            // this thread and those of the connections inherit the CPU that the CPU engine pinned its leader to
-            ik_engine::numa::unpin();
-            if let Err(e) = server::serve(&addr, tx, tok2, name, site) {
-                eprintln!("server: {e}");
-                std::process::exit(1);
-            }
-        })
-        .map_err(|e| e.to_string())?;
-    eprintln!("listening on http://{host}:{port}{}", if ui.is_some() { " (open it in a browser to chat)" } else { "" });
-    // the scheduler runs on this thread, where the CUDA context is current
-    let model: Box<dyn Model> = match eng {
-        Loaded::Gpu(e) => Box::new(e),
-        Loaded::Cpu(e) => Box::new(e),
-    };
-    server::scheduler(model, tok, rx);
-    Ok(())
-}
-
-/// An engine that was loaded, and which.
-enum Loaded {
-    Gpu(Engine),
-    Cpu(CpuEngine),
-}
-
-impl Loaded {
-    fn checkpoint(&self) -> &Checkpoint {
-        match self {
-            Loaded::Gpu(e) => &e.ck,
-            Loaded::Cpu(e) => e.checkpoint_ref(),
+    // serves the model by an engine
+    let run = |eng: &mut dyn Loaded| -> Result<(), String> {
+        let (tok, name) = (Arc::new(eng.ck().tokenizer()?), eng.ck().name());
+        eprintln!("{name}: loaded in {:.1}s {}, context {n_ctx}", t0.elapsed().as_secs_f64(), eng.describe());
+        eprintln!("sampling unless a request says otherwise: temp {} top-k {} top-p {} min-p {} repeat-penalty {} presence-penalty {} frequency-penalty {} (last {})", sampling.temperature, sampling.top_k, sampling.top_p, sampling.min_p, sampling.repeat_penalty, sampling.presence_penalty, sampling.frequency_penalty, sampling.repeat_last_n);
+        if tools {
+            eprintln!("tools on: the chat UI's model may read, search and write files and run programs as this user (the UI asks first); only callers on this machine");
         }
+        let site = server::Site { tools, ..site(eng.ck(), eng.hp(), &model, &name, n_ctx, ui.clone(), compaction.clone(), notes.clone(), sampling.clone()) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let addr = format!("{host}:{port}");
+        let tok2 = tok.clone();
+        std::thread::Builder::new()
+            .name("ik-http".into())
+            .spawn(move || {
+                // this thread and those of the connections inherit the CPU that the CPU engine pinned its leader to
+                ik_engine::numa::unpin();
+                if let Err(e) = server::serve(&addr, tx, tok2, name, site) {
+                    eprintln!("server: {e}");
+                    std::process::exit(1);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        eprintln!("listening on http://{host}:{port}{}", if ui.is_some() { " (open it in a browser to chat)" } else { "" });
+        // the scheduler runs on this thread, where the CUDA context is current
+        server::scheduler(eng, tok, rx);
+        Ok(())
+    };
+    // the engine: the GPU's, or the CPU's; with auto, the GPU's if it runs here
+    let path = std::path::Path::new(&model);
+    let gpu = || Engine::new(path, Options { n_ctx, cache_slots: slots, threads: threads_from_env(), graph: true, upload_budget: 4 });
+    let cpu = || cpu_engine(path, n_ctx, a.iter().any(|x| x == "--draft"));
+    match arg(&a, "--engine").as_deref().unwrap_or("auto") {
+        "gpu" => run(&mut gpu()?),
+        "cpu" => run(&mut cpu()?),
+        "graph" => {
+            let share: Share = arg(&a, "--gpu-share").as_deref().unwrap_or("off").parse()?;
+            graph_engine::with(path, GraphOptions { n_ctx, per_node: cores(), gpu: share, ..GraphOptions::default() }, |e| run(e))?
+        }
+        "auto" => match gpu() {
+            Ok(mut e) => run(&mut e),
+            Err(e) => {
+                eprintln!("the GPU engine does not run here ({}); the CPU engine does", e.lines().next().unwrap_or(""));
+                run(&mut cpu()?)
+            }
+        },
+        w => Err(format!("--engine {w}: auto, gpu, cpu or graph")),
+    }
+}
+
+/// An engine that was loaded.
+trait Loaded: Model {
+    fn ck(&self) -> &Checkpoint;
+    fn hp(&self) -> &Hp;
+    /// The engine, for the log.
+    fn describe(&self) -> String;
+}
+
+impl Loaded for Engine {
+    fn ck(&self) -> &Checkpoint {
+        &self.ck
     }
     fn hp(&self) -> &Hp {
-        match self {
-            Loaded::Gpu(e) => &e.hp,
-            Loaded::Cpu(e) => &e.hp,
-        }
+        &self.hp
     }
-    /// The engine, for the log.
     fn describe(&self) -> String {
-        match self {
-            Loaded::Gpu(e) => format!("on {}, {} expert cache slots (fewer as the context fills)", e.ctx.name, e.cache.n_slots()),
-            Loaded::Cpu(e) => format!("on the CPU, {} threads{}", e.threads(), if e.has_draft() { ", with the draft model" } else { "" }),
-        }
+        format!("on {}, {} expert cache slots (fewer as the context fills)", self.ctx.name, self.cache.n_slots())
     }
+}
+
+impl Loaded for CpuEngine {
+    fn ck(&self) -> &Checkpoint {
+        self.checkpoint_ref()
+    }
+    fn hp(&self) -> &Hp {
+        &self.hp
+    }
+    fn describe(&self) -> String {
+        format!("on the CPU, {} threads{}", self.threads(), if self.has_draft() { ", with the draft model" } else { "" })
+    }
+}
+
+impl Loaded for GraphEngine<'_, '_, '_> {
+    fn ck(&self) -> &Checkpoint {
+        self.checkpoint_ref()
+    }
+    fn hp(&self) -> &Hp {
+        &self.hp
+    }
+    fn describe(&self) -> String {
+        let gpu = self.gpu();
+        let share = if gpu.on { format!(", and a GPU with {} heads, {} channels and {} logits of each socket's", gpu.heads, gpu.output, gpu.vocab) } else { String::new() };
+        format!("as a graph, on {} threads of the CPU{share}", self.threads())
+    }
+}
+
+/// Threads of each socket, if IK_CORES says how many.
+fn cores() -> Option<usize> {
+    std::env::var("IK_CORES").ok().and_then(|v| v.parse().ok())
 }
 
 /// The CPU engine, with the draft model of speculative decoding if the checkpoint has one and it is wanted.
 fn cpu_engine(path: &std::path::Path, n_ctx: usize, draft: bool) -> Result<CpuEngine, String> {
-    let per_node = std::env::var("IK_CORES").ok().and_then(|v| v.parse().ok());
-    let mut e = CpuEngine::new(path, CpuOptions { n_ctx, per_node, batch: 64 })?;
+    let mut e = CpuEngine::new(path, CpuOptions { n_ctx, per_node: cores(), batch: 64 })?;
     if draft {
         e.load_draft()?;
     }

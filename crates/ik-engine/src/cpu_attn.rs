@@ -91,6 +91,11 @@ impl Prep {
             rt: (0..N_REL * HEADS).map(|i| qy.r[i % HEADS * N_REL + i / HEADS]).collect(),
         }
     }
+
+    /// The query `qy`, of which it is, as the kernels take it.
+    fn scored<'a>(&'a self, qy: &'a Query) -> Scored<'a> {
+        Scored { qs: &self.qs, rt: &self.rt, sink: qy.sink, proj: qy.proj, extent: qy.extent, pos: qy.pos }
+    }
 }
 
 /// `rows` of a query that was prepared: the queries' scaling and transposition are not done again.
@@ -101,10 +106,36 @@ pub unsafe fn rows_prep(qy: &Query, prep: &Prep, k: *const u16, v: *const u16, l
     #[cfg(target_arch = "x86_64")]
     if simd() {
         // SAFETY: as the caller says
-        return unsafe { rows_avx2(qy, prep, k, v, lo, hi, out) };
+        return unsafe { rows_avx2(&prep.scored(qy), k, v, lo, hi, out) };
     }
     // SAFETY: as the caller says
     unsafe { rows_scalar(qy, k, v, lo, hi, out) }
+}
+
+/// One token's queries as kernels::scores takes them.
+pub struct Scored<'a> {
+    /// the queries [24][128] times the scale
+    pub qs: &'a [f32],
+    /// the relative weights by profile, [16][24]
+    pub rt: &'a [f32],
+    /// [24]
+    pub sink: &'a [f32],
+    /// the relative bias profiles, [16][extent] bf16
+    pub proj: &'a [u16],
+    pub extent: usize,
+    /// the token's position: the row at distance d is pos - d
+    pub pos: usize,
+}
+
+/// `rows` of a query as the kernels take it.
+///
+/// # Safety
+/// Rows pos - hi + 1 ..= pos - lo of k and v hold ROW f16 values each, readable.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn rows_scored(_: crate::cpu_math::Simd, s: &Scored, k: *const u16, v: *const u16, lo: usize, hi: usize, out: &mut [Partial; HEADS]) {
+    assert!(lo <= hi && hi <= s.pos + 1 && s.qs.len() >= HEADS * DIM && s.rt.len() >= HEADS * N_REL && s.sink.len() >= HEADS && s.proj.len() >= N_REL * s.extent);
+    // SAFETY: the CPU has AVX2, FMA and F16C (Simd); the rows as the caller says
+    unsafe { rows_avx2(s, k, v, lo, hi, out) }
 }
 
 /// Rows scored at a time: their scores, then one rescale of each head's sums, then their values.
@@ -123,7 +154,7 @@ pub unsafe fn rows(qy: &Query, k: *const u16, v: *const u16, lo: usize, hi: usiz
     #[cfg(target_arch = "x86_64")]
     if simd() {
         // SAFETY: the CPU has AVX2, FMA and F16C; the rows as the caller says
-        return unsafe { rows_avx2(qy, &Prep::new(qy), k, v, lo, hi, out) };
+        return unsafe { rows_avx2(&Prep::new(qy).scored(qy), k, v, lo, hi, out) };
     }
     // SAFETY: as the caller says
     unsafe { rows_scalar(qy, k, v, lo, hi, out) }
@@ -211,10 +242,10 @@ struct Block {
 /// # Safety
 /// The CPU has AVX2, FMA and F16C; rows pos - hi + 1 ..= pos - lo of k and v hold ROW f16 values each, readable.
 #[cfg(target_arch = "x86_64")]
-unsafe fn rows_avx2(qy: &Query, prep: &Prep, k: *const u16, v: *const u16, lo: usize, hi: usize, out: &mut [Partial; HEADS]) {
+unsafe fn rows_avx2(qy: &Scored, k: *const u16, v: *const u16, lo: usize, hi: usize, out: &mut [Partial; HEADS]) {
     let a = Scoring {
-        qs: prep.qs.as_ptr(),
-        rt: prep.rt.as_ptr(),
+        qs: qy.qs.as_ptr(),
+        rt: qy.rt.as_ptr(),
         sink: qy.sink.as_ptr(),
         proj: qy.proj.as_ptr(),
         extent: qy.extent,
