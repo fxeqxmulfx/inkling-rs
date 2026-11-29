@@ -34,7 +34,7 @@ use gpu::{Card, Of};
 pub use gpu::Share;
 use steps::{Blocks, Env, Run, Visit};
 pub use steps::Want;
-use weights::{Loader, vocab_rows};
+use weights::{Loader, Weights, vocab_rows};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -318,8 +318,8 @@ impl Writer<'_> {
     fn step(&mut self, n_ctx: usize) {
         let (hp, d, c) = (self.hp, self.d, self.c);
         for p in 0..2 {
-            let m = &mut *self.m;
-            calls! { self.g => c[p]: steps::embed(&m.env[p][..], &m.emb[..], &mut m.x[p][..]); }
+            let (g, m) = (&mut *self.g, &mut *self.m);
+            calls! { g => c[p]: steps::embed(&m.env[p][..], &m.emb[..], &mut m.x[p][..]); }
         }
         // the blocks of the residual streams, by their numbers
         let (mut blocks, mut prelude, mut bank): (Vec<usize>, Vec<usize>, Vec<usize>) = (vec![], vec![], vec![]);
@@ -328,8 +328,8 @@ impl Writer<'_> {
         for st in hp.schedule() {
             if st.ip == hp.loop_start {
                 for p in 0..2 {
-                    let m = &mut *self.m;
-                    calls! { self.g => c[p]: steps::turn(&m.env[p][..], st.pass, &mut m.x[p][..], &mut m.prelude[p][..], &mut m.pass_out[p][..]); }
+                    let (g, m) = (&mut *self.g, &mut *self.m);
+                    calls! { g => c[p]: steps::turn(&m.env[p][..], st.pass, &mut m.x[p][..], &mut m.prelude[p][..], &mut m.pass_out[p][..]); }
                 }
                 if st.pass == 0 {
                     prelude = blocks.clone();
@@ -366,10 +366,10 @@ impl Writer<'_> {
     /// Writes the calls of a layer's visit.
     fn visit(&mut self, v: Visit, of: Parts) {
         let (d, share, c) = (self.d, self.share, self.c);
+        let (g, m) = (&mut *self.g, &mut *self.m);
         let both = [0, 1];
         for p in both {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::mix_sums(
                     &m.env[p][..], v, &m.x[p][..], &m.pass_out[p][..], &mut m.arena[p][..], &mut m.inp[p][..], &mut m.scratch[p][..],
                     &mut m.mix_sums[p][..]
@@ -377,8 +377,7 @@ impl Writer<'_> {
             }
         }
         for p in both {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::mix(
                     &m.env[p][..], v, &m.mix_sums[0][..], &m.mix_sums[1][..], &m.x[p][..], &m.pass_out[p][..], &m.arena[p][..],
                     &mut m.msgs[p][..], &mut m.mixed[p][..], &mut m.scratch[p][..], &mut m.mix_parts[p][..]
@@ -386,8 +385,7 @@ impl Writer<'_> {
             }
         }
         for p in both.into_iter().filter(|_| v.looped) {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::control(
                     &m.env[p][..], v, &m.mix_parts[0][..], &m.mix_parts[1][..], &m.msgs[p][..], &m.mixed[p][..], &mut m.ctl[p][..],
                     &mut m.scratch[p][..], &mut m.control_sums[p][..]
@@ -396,13 +394,12 @@ impl Writer<'_> {
         }
         {
             // where the attention's inputs are, and the sums of their squares; layer 0's are the stream as it is
-            let m = &mut *self.m;
             let (width, sums, x) = match v.looped {
                 true => (steps::CONTROL_SUMS, &m.control_sums, &m.ctl),
                 false if v.layer == 0 => (steps::MIX_PARTS, &m.mix_parts, &m.x),
                 false => (steps::MIX_PARTS, &m.mix_parts, &m.mixed),
             };
-            calls! { self.g =>
+            calls! { g =>
                 c[0]: steps::inputs(
                     &m.env[0][..], v, width, &sums[0][..], &sums[1][..], &x[0][..], &x[1][..], &mut m.ins[0][..], &mut m.none[..]
                 );
@@ -411,23 +408,21 @@ impl Writer<'_> {
                 );
             }
         }
-        if let Mems { env, shared: s, gpu: Some(gpu), .. } = &mut *self.m {
-            calls! { self.g =>
+        if let Mems { env, shared: s, gpu: Some(gpu), .. } = &mut *m {
+            calls! { g =>
                 gpu.place: gpu::product_from(&env[0][..], &mut gpu.card[..], Of::Early(v.layer), &s.x[..], &mut gpu.x[..], &mut s.early[..]);
                 gpu.place: gpu::product(&env[0][..], &gpu.card[..], Of::Gates(v.layer), &gpu.x[..d.n], &mut s.gates[..]);
             }
         }
         for p in both {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::project(&m.env[p][..], v, &m.ins[p][..], &mut m.g[p][..], &mut m.kv_ring[p][of.kv_ring.clone()]);
             }
         }
         {
             let e = share.early(&d);
-            let m = &mut *self.m;
             let ([k0, k1], [v0, v1]) = (&mut m.k, &mut m.v);
-            calls! { self.g =>
+            calls! { g =>
                 c[0]: steps::heads(
                     &m.env[0][..], v, &m.g[0][..], &m.shared.early[..e], &m.kv_ring[0][of.kv_ring.clone()], &mut m.qs[0][..],
                     &mut m.rs[0][..], &mut k0[of.kv.clone()], &mut k1[of.kv.clone()]
@@ -439,8 +434,7 @@ impl Writer<'_> {
             }
         }
         for p in both {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::attend(
                     &m.env[p][..], v, &m.qs[0][..], &m.qs[1][..], &m.rs[0][..], &m.rs[1][..], &m.g[0][..], &m.g[1][..],
                     &m.shared.early[..], &m.k[p][of.kv.clone()], &m.v[p][of.kv.clone()], &mut m.queries[p][..], &mut m.thread_parts[p][..],
@@ -450,8 +444,7 @@ impl Writer<'_> {
         }
         for p in both {
             let gates = share.gates(&d);
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::gate(
                     &m.env[p][..], v, &m.parts[0][..], &m.parts[1][..], &m.g[p][..], &m.shared.gates[p * gates..(p + 1) * gates],
                     &mut m.att[p][..]
@@ -459,25 +452,22 @@ impl Writer<'_> {
             }
         }
         {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[0]: steps::gather(&m.env[0][..], v, &m.att[0][..], &m.att[1][..], &mut m.woin[0][..], &mut m.none[..]);
                 c[1]: steps::gather(&m.env[1][..], v, &m.att[0][..], &m.att[1][..], &mut m.woin[1][..], &mut m.shared.att[..]);
             }
         }
-        if let Mems { env, shared: s, gpu: Some(gpu), .. } = &mut *self.m {
-            calls! { self.g =>
+        if let Mems { env, shared: s, gpu: Some(gpu), .. } = &mut *m {
+            calls! { g =>
                 gpu.place: gpu::product_from(&env[0][..], &mut gpu.card[..], Of::Output(v.layer), &s.att[..], &mut gpu.x[..], &mut s.output[..]);
             }
         }
         for p in both {
-            let m = &mut *self.m;
-            calls! { self.g => c[p]: steps::output(&m.env[p][..], v, &m.woin[p][..], &mut m.post_ring[p][of.ring.clone()]); }
+            calls! { g => c[p]: steps::output(&m.env[p][..], v, &m.woin[p][..], &mut m.post_ring[p][of.ring.clone()]); }
         }
         for p in both {
             let out = share.output;
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::post(
                     &m.env[p][..], v, &mut m.post_ring[p][of.ring.clone()], &m.shared.output[p * out..(p + 1) * out], &m.inp[p][..],
                     &m.arena[p][..], &mut m.x[p][..], &mut m.scratch[p][..], &mut m.ffn_sums[p][..]
@@ -485,8 +475,7 @@ impl Writer<'_> {
             }
         }
         for p in both {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::ffn_mix(
                     &m.env[p][..], v, &m.ffn_sums[0][..], &m.ffn_sums[1][..], &m.arena[p][..], &m.x[p][..], &m.msgs[p][..],
                     &mut m.ffm[p][..], &mut m.scratch[p][..], &mut m.ffn_parts[p][..]
@@ -494,8 +483,7 @@ impl Writer<'_> {
             }
         }
         for p in both.into_iter().filter(|_| v.looped) {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::ffn_control(
                     &m.env[p][..], v, &m.ffn_parts[0][..], &m.ffn_parts[1][..], &m.ffm[p][..], &m.msgs[p][..], &mut m.ffc[p][..],
                     &mut m.scratch[p][..], &mut m.ffn_control_sums[p][..]
@@ -503,12 +491,11 @@ impl Writer<'_> {
             }
         }
         for p in both {
-            let m = &mut *self.m;
             let (width, sums, x) = match v.looped {
                 true => (steps::CONTROL_SUMS, &m.ffn_control_sums, &m.ffc),
                 false => (steps::FFN_PARTS, &m.ffn_parts, &m.ffm),
             };
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::moe_input(
                     &m.env[p][..], v, width, &sums[0][..], &sums[1][..], &x[0][..], &x[1][..], &mut m.xn[p][..], &mut m.xo[p][..],
                     &mut m.rl[p][..]
@@ -516,39 +503,34 @@ impl Writer<'_> {
             }
         }
         for p in both {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::gate_up(
                     &m.env[p][..], v, &m.rl[0][..], &m.rl[1][..], &m.xn[p][..], &m.xo[p][..], &mut m.route[p][..], &mut m.act[p][..]
                 );
             }
         }
         for p in both {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::down(
                     &m.env[p][..], v, &m.act[0][..], &m.act[1][..], &m.route[p][..], &mut m.acts[p][..], &mut m.ffn_ring[p][of.ring.clone()]
                 );
             }
         }
         for p in both {
-            let m = &mut *self.m;
-            calls! { self.g => c[p]: steps::ffn_post(&m.env[p][..], v, &m.ffn_ring[p][of.ring.clone()], &mut m.x[p][..]); }
+            calls! { g => c[p]: steps::ffn_post(&m.env[p][..], v, &m.ffn_ring[p][of.ring.clone()], &mut m.x[p][..]); }
         }
     }
 
     /// Writes the calls that give the logits, of the residual stream and the streams of `blocks`.
     fn end(&mut self, blocks: Blocks) {
-        let c = self.c;
+        let (c, g, m) = (self.c, &mut *self.g, &mut *self.m);
         for p in 0..2 {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::final_sums(&m.env[p][..], blocks, &m.x[p][..], &m.arena[p][..], &mut m.scratch[p][..], &mut m.final_sums[p][..]);
             }
         }
         for p in 0..2 {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::final_mix(
                     &m.env[p][..], blocks, &m.final_sums[0][..], &m.final_sums[1][..], &m.x[p][..], &m.arena[p][..], &mut m.ffm[p][..],
                     &mut m.scratch[p][..], &mut m.final_squares[p][..]
@@ -556,9 +538,8 @@ impl Writer<'_> {
             }
         }
         {
-            let m = &mut *self.m;
             let sq = &m.final_squares;
-            calls! { self.g =>
+            calls! { g =>
                 c[0]: steps::final_in(
                     &m.env[0][..], &sq[0][..], &sq[1][..], &m.ffm[0][..], &m.ffm[1][..], &mut m.xn[0][..], &mut m.none[..]
                 );
@@ -567,15 +548,14 @@ impl Writer<'_> {
                 );
             }
         }
-        if let Mems { env, shared: s, gpu: Some(gpu), .. } = &mut *self.m {
-            calls! { self.g =>
+        if let Mems { env, shared: s, gpu: Some(gpu), .. } = &mut *m {
+            calls! { g =>
                 gpu.place: gpu::product_from(&env[0][..], &mut gpu.card[..], Of::Unembed, &s.last[..], &mut gpu.x[..], &mut s.logits[..]);
             }
         }
         let of = self.share.vocab;
         for p in 0..2 {
-            let m = &mut *self.m;
-            calls! { self.g =>
+            calls! { g =>
                 c[p]: steps::unembed(&m.env[p][..], &m.xn[p][..], &mut m.logits[p][..]);
                 c[p]: steps::cap(&m.env[p][..], &m.shared.logits[p * of..(p + 1) * of], &mut m.logits[p][..]);
             }
@@ -656,18 +636,17 @@ impl GraphEngine {
         e.graph.run().map_err(text)?;
         e.graph.clear();
         eprintln!("weights loaded in {:.1} s", began.elapsed().as_secs_f64());
-        let mut env = vec![];
-        for (p, w) in loaded.host_mut(&e.graph).map_err(text)?.iter_mut().enumerate() {
-            let w = w.take().ok_or("a place's weights are missing")?;
+        let [w0, w1] = match loaded.host_mut(&e.graph).map_err(text)? {
+            [w0, w1] => [w0.take(), w1.take()],
+            _ => [None, None],
+        };
+        let mut env = |p: usize, w: Option<Weights>| -> Result<Mem<[Env]>> {
+            let w = w.ok_or("a place's weights are missing")?;
             let run = Run { tokens: 1, pos: 0, start: 0, want: Want::None };
             let (grid, threads) = (e.cpus[p].grid(), e.nodes[p].cores.len());
-            env.push(vec![Env { p, grid, threads, simd, hp: hp.clone(), d, w, share, run }]);
-        }
-        let mut place = |env: Vec<Env>| e.graph.memory(env).map_err(text);
-        let env = match <[_; 2]>::try_from(env) {
-            Ok([a, b]) => [place(a)?, place(b)?],
-            Err(_) => return Err("a place is missing".into()),
+            e.graph.memory(vec![Env { p, grid, threads, simd, hp: hp.clone(), d, w, share, run }]).map_err(text)
         };
+        let env = [env(0, w0)?, env(1, w1)?];
         let cuda = match driver {
             Some(cpu) => {
                 kernite_cpu::launch(Grid::on(&[cpu]), |_| ()).map_err(text)?;
