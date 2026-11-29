@@ -151,29 +151,33 @@ pub fn products<const N: usize>(grid: Grid, simd: Simd, nt: usize, of: [Product;
         (p.m, p.x, p.xw, p.ring, columns.start, Items::new(rows.div_ceil(ch), p.y.by_columns(ch)))
     });
     launch(grid, |_| {
+        let mut decoded = None;
         for (m, x, xw, ring, first, items) in &of {
             let x_of = |t: usize| &x[t * xw..t * xw + m.k];
             for (_, mut y) in items {
-                chunk_product(simd, nt, m, x_of, y.columns().start - first, &mut y, ring);
+                let r0 = y.columns().start - first;
+                if nt == 1 || m.k > 4096 {
+                    for t in 0..nt {
+                        for (y, r) in y.row_mut(ring.at(t)).expect("the token's row").iter_mut().zip(r0..) {
+                            *y = dot_bf16(m.row(r), x_of(t));
+                        }
+                    }
+                } else {
+                    let decoded = decoded.get_or_insert_with(|| Decoded([0.0; 3 * 4096]));
+                    chunk_product(simd, nt, m, x_of, r0, &mut y, ring, decoded);
+                }
             }
         }
     })
 }
 
-/// The rows from `r0` on of a product, as many as `y` has columns.
-fn chunk_product<'x>(simd: Simd, nt: usize, m: &Bf16, x_of: impl Fn(usize) -> &'x [f32], r0: usize, y: &mut Rows<f32>, ring: &Ring) {
+/// The rows from `r0` on of a product, as many as `y` has columns, for several tokens: 3 rows are decoded at a time, and
+/// taken with 4 tokens at a time.
+#[allow(clippy::too_many_arguments)]
+fn chunk_product<'x>(
+    simd: Simd, nt: usize, m: &Bf16, x_of: impl Fn(usize) -> &'x [f32], r0: usize, y: &mut Rows<f32>, ring: &Ring, decoded: &mut Decoded,
+) {
     let (k, rows) = (m.k, y.columns().len());
-    if nt == 1 || k > 4096 {
-        for t in 0..nt {
-            for (y, r) in y.row_mut(ring.at(t)).expect("the token's row").iter_mut().zip(r0..) {
-                *y = dot_bf16(m.row(r), x_of(t));
-            }
-        }
-        return;
-    }
-    // rows decoded 3 at a time, taken with the tokens 4 at a time
-    let mut buf = std::mem::MaybeUninit::<Decoded>::uninit();
-    let wp = buf.as_mut_ptr() as *mut f32;
     assert!(nt <= 96 && k.is_multiple_of(8), "{nt} tokens, rows of {k}");
     let mut acc = [Tile([0.0; 96]); 24];
     let acc = &mut acc[..nt.div_ceil(4)];
@@ -184,14 +188,12 @@ fn chunk_product<'x>(simd: Simd, nt: usize, m: &Bf16, x_of: impl Fn(usize) -> &'
     let mut out = [0f32; 3 * 96];
     for j in (0..rows).step_by(3) {
         let g = (rows - j).min(3);
-        for i in 0..g {
-            // SAFETY: the buffer has room for 3 rows of 4096 values, the row k of them
-            let dst = unsafe { std::slice::from_raw_parts_mut(wp.add(4096 * i), k) };
-            simd.bf16_row(m.row(r0 + j + i), dst);
+        for (i, row) in decoded.0.chunks_exact_mut(4096).enumerate().take(g) {
+            simd.bf16_row(m.row(r0 + j + i), &mut row[..k]);
         }
-        // SAFETY: the rows were written above, at a multiple of 32 as Decoded is; the tokens hold k values each, a
-        // multiple of 8; the CPU has AVX2 and FMA (simd)
-        unsafe { rows_dot(wp, g, k / 8, &xs[..nt], acc, &mut out[..g * nt]) };
+        // SAFETY: the rows, at a multiple of 32 as Decoded is, and the tokens hold k values each, a multiple of 8; the CPU
+        // has AVX2 and FMA (simd)
+        unsafe { rows_dot(decoded.0.as_ptr(), g, k / 8, &xs[..nt], acc, &mut out[..g * nt]) };
         for t in 0..nt {
             let y = &mut y.row_mut(ring.at(t)).expect("the token's row")[j..j + g];
             for (i, y) in y.iter_mut().enumerate() {
