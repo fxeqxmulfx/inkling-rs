@@ -262,6 +262,14 @@ pub mod kernels {
         if past {
             ret();
         }
+        // b is ctaid.z - k blocks: that it is not below 0 is a fact the bounds of its rows take.
+        let (taken, z): (u32, u32);
+        mul.lo.u32(taken, k, blocks);
+        mov.u32(z, ctaid.z);
+        setp.gt.u32(past, taken, z);
+        if past {
+            ret();
+        }
         mad.lo.u32(base, b, size, e);
         shl.b32(base, base, 5);
         let acc: [f32; 4];
@@ -523,6 +531,14 @@ pub mod kernels {
         bra(splitting);
         label(split);
         setp.ge.u32(past, k, 8);
+        if past {
+            ret();
+        }
+        // b is ctaid.z - k blocks: that it is not below 0 is a fact the bounds of its rows take.
+        let (taken, z): (u32, u32);
+        mul.lo.u32(taken, k, blocks);
+        mov.u32(z, ctaid.z);
+        setp.gt.u32(past, taken, z);
         if past {
             ret();
         }
