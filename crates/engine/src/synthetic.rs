@@ -174,8 +174,27 @@ fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) 
 impl Synthetic {
     /// The checkpoint of [`hp`] from `seed`.
     pub fn new(seed: u64) -> Synthetic {
+        Synthetic::of(seed, false)
+    }
+
+    /// The checkpoint of [`hp`] from `seed`, its router's bias such that each layer's tokens all take the same 8
+    /// experts. A batch's products round their inputs to BF16 or F16 for the tensor cores, and a random router's near
+    /// ties then take other experts than the reference's, which moves the logits by more than the rounding: the logits
+    /// of batches are the reference's for a router of no near ties.
+    pub fn pinned(seed: u64) -> Synthetic {
+        Synthetic::of(seed, true)
+    }
+
+    fn of(seed: u64, pinned: bool) -> Synthetic {
         let hp = hp();
         let mut w = Weights::random(&hp, seed);
+        if pinned {
+            for (i, l) in w.layers.iter_mut().enumerate() {
+                for (e, b) in l.router_bias.iter_mut().enumerate() {
+                    *b = if (e + 5 * i) % 16 == 0 { 100.0 } else { 0.0 };
+                }
+            }
+        }
         let (mut r, mut t) = (Numbers::new(seed + 1), Tensors::new());
         let (n, kv, core) = (hp.n_embd, hp.kv_dim(), hp.loop_end - hp.loop_start);
         let mut msg = (vec![0.0; 2 * core * n], vec![0.0; 2 * core * n]);
@@ -422,57 +441,80 @@ mod tests {
         out
     }
 
-    /// The engine's logits of a server's operations are the reference's: with the experts on the GPU, on the nodes,
-    /// and on both. It runs where a GPU is.
+    /// The logits of single tokens fed and decoded, after a reset too.
+    fn tokens(d: &mut dyn Decoder) -> Vec<Vec<f32>> {
+        let mut out = vec![d.feed(&[3], &mut |_, _| {}).unwrap().0];
+        out.extend([17, 42, 3, 9, 49].map(|t| d.decode(t).unwrap()));
+        d.reset().unwrap();
+        out.push(d.feed(&[21], &mut |_, _| {}).unwrap().0);
+        out
+    }
+
+    /// The engine's logits are the reference's: of single tokens with a random router, close to the sums' order; of a
+    /// server's operations, batches among them, with a router of no near ties, close to BF16's rounding. With the
+    /// experts on the GPU, on the nodes, and on both. It runs where a GPU is.
     #[test]
     fn the_engine_gives_the_references_logits() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        let s = Synthetic::new(11);
-        let dir = Scratch::new("engine");
-        s.write(&dir.0).unwrap();
-        let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 64));
-        for (nodes, slots) in [(1, None), (2, Some(0)), (2, Some(40))] {
-            let options = Options { ctx: 64, nodes: Some(nodes), slots, ..Options::default() };
-            let got = script(&mut Engine::load(&dir.0, &options).unwrap());
-            for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-                let (worst, most) = apart(got, want);
-                assert!(worst <= 2e-3 * most.max(1.0), "{nodes} nodes, {slots:?} slots, logits {k}: {worst} apart");
+        type Script = fn(&mut dyn Decoder) -> Vec<Vec<f32>>;
+        let cases: [(_, Script, f32); 2] = [(Synthetic::new(11), tokens, 2e-3), (Synthetic::pinned(11), script, 1e-2)];
+        for (s, script, close) in cases {
+            let dir = Scratch::new("engine");
+            s.write(&dir.0).unwrap();
+            let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 64));
+            for (nodes, slots) in [(1, None), (2, Some(0)), (2, Some(40))] {
+                let options = Options { ctx: 64, nodes: Some(nodes), slots, ..Options::default() };
+                let got = script(&mut Engine::load(&dir.0, &options).unwrap());
+                for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+                    let (worst, most) = apart(got, want);
+                    assert!(
+                        worst <= close * most.max(1.0),
+                        "{nodes} nodes, {slots:?} slots, logits {k}: {worst} apart"
+                    );
+                }
             }
         }
     }
 
     /// The caches of full attention grow as a sequence does, past their first granule, with its rows where they were,
     /// and give the memory back to the cache of experts as a shorter one starts, which reads the experts it takes again
-    /// from the checkpoint: the logits are the reference's all the while. The cache of experts leaves free all but a
-    /// little of the GPU's memory, so that the growth takes its slots. It runs where a GPU is.
+    /// from the checkpoint: the logits are the reference's all the while. The cache of experts holds all the experts
+    /// at first, and leaves free less than the growth takes, so that the growth takes some of its slots. It runs where
+    /// a GPU is.
     #[test]
     fn the_caches_grow_with_the_sequence_and_give_back_what_a_shorter_one_does_not_need() {
         let Ok(cuda) = kernite_cuda::Cuda::new() else {
             eprintln!("no GPU: the engine is not run");
             return;
         };
-        let s = Synthetic::new(5);
+        let s = Synthetic::pinned(5);
         let dir = Scratch::new("growth");
         s.write(&dir.0).unwrap();
         let prompt: Vec<u32> = (0..1100).map(|i| (i * 7 % 50) as u32).collect();
-        let script = |d: &mut dyn Decoder| {
-            let mut out = vec![d.feed(&prompt, &mut |_, _| {}).unwrap().0, d.decode(9).unwrap()];
-            out.push(d.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
-            out
-        };
-        let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 4096));
-        let reserve = cuda.memory().unwrap().0.saturating_sub(48 << 20);
-        let options = Options { ctx: 4096, nodes: Some(1), reserve, batch: 512, ..Options::default() };
-        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 4096);
+        let mut want = vec![reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.decode(9).unwrap()];
+        want.push(reference.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
+        // What the engine leaves free with no experts, and with all of them.
+        let options = |slots, reserve| Options { ctx: 4096, nodes: Some(1), reserve, slots, batch: 512 };
+        let free = || cuda.memory().unwrap().0;
+        let left = Engine::load(&dir.0, &options(Some(0), 0)).map(|_engine| free()).unwrap();
+        let all = Engine::load(&dir.0, &options(None, 0)).map(|engine| (left - free(), engine.slots())).unwrap();
+        assert_eq!(all.1, s.hp.n_phys * s.hp.n_expert);
+        let mut engine = Engine::load(&dir.0, &options(None, left - all.0 - (8 << 20))).unwrap();
         let at_load = engine.slots();
-        let got = script(&mut engine);
-        eprintln!("expert slots: {at_load} at load, {} after the short sequence", engine.slots());
+        let mut got = vec![engine.feed(&prompt, &mut |_, _| {}).unwrap().0];
+        let grown = engine.slots();
+        got.push(engine.decode(9).unwrap());
+        got.push(engine.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
+        let (shorter, _) = (engine.slots(), drop(engine));
+        let says = format!("expert slots: {at_load} at load, {grown} as the caches grew, {shorter} after");
+        assert!(at_load == all.1 && grown < at_load && shorter > grown, "{says}");
         for (k, (got, want)) in got.iter().zip(&want).enumerate() {
             let (worst, most) = apart(got, want);
-            assert!(worst <= 2e-3 * most.max(1.0), "logits {k}: {worst} apart");
+            assert!(worst <= 1e-2 * most.max(1.0), "logits {k}: {worst} apart; {says}");
         }
     }
 
