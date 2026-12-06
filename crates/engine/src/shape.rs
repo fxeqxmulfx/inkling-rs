@@ -28,7 +28,7 @@ pub const EXPERT_ROWS: usize = 128;
 pub const STATES: usize = 6;
 /// The most tokens of a branch that a checkpoint comes back from: the caches of a sliding window have as many rows
 /// past the window, so that the branch leaves the window's rows of the checkpoint as they are.
-pub const T_MAX: usize = 1024;
+pub const T_MAX: usize = ik_model::decoder::BRANCH;
 
 /// Whether `hp` is of the shape the kernels are written for; an error says what is not.
 pub fn check(hp: &Hp) -> Result<(), String> {

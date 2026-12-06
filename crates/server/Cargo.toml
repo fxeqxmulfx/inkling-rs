@@ -1,0 +1,22 @@
+[package]
+name = "ik-server"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The Inkling-2-Mini server: the OpenAI API over a decoder, its chat's rendering and parsing, compaction and tools"
+
+# The GPUs the server's engine is built for, as ik-gpu's features say.
+[features]
+default = ["blackwell"]
+ampere = ["ik-engine/ampere"]
+blackwell = ["ik-engine/blackwell"]
+
+[dependencies]
+ik-engine = { path = "../engine", default-features = false }
+ik-model = { path = "../model" }
+rustix = { version = "1", features = ["process", "thread"] }
+fancy-regex = "0.14"
+serde_json = "1"
+
+[lints]
+workspace = true

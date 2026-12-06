@@ -4,6 +4,9 @@
 /// What an engine's calls give: an error's words.
 pub type Result<T> = std::result::Result<T, String>;
 
+/// The tokens of a branch that a decoder comes back from to its checkpoint, at most.
+pub const BRANCH: usize = 1024;
+
 /// A model's sequence of tokens.
 pub trait Decoder {
     /// The tokens of the sequence.
@@ -33,7 +36,7 @@ pub trait Decoder {
     /// Marks the end of the sequence, to come back to after a branch.
     fn checkpoint(&mut self) -> Result<()>;
 
-    /// Goes back to the checkpoint, dropping the branch after it.
+    /// Goes back to the checkpoint, dropping the branch after it, of [`BRANCH`] tokens at most.
     fn back_to_checkpoint(&mut self) -> Result<()>;
 
     /// Starts a new sequence.
