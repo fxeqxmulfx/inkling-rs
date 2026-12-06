@@ -3,26 +3,26 @@
 #[kernite_macros::kernels]
 pub mod kernels {
     /// `y[r]`, the dot product of row `r` of `w` and `x`, for each `r < rows`. A row is `k` BF16 values, in `quads =
-    /// k / 8` runs of 16 bytes, which `w` holds as words, two values each, the first in the low half. A warp has 32
-    /// rows, the `ctaid.y * ntid.y + tid.y`th 32, and each lane a run of each row at a time, so that a warp reads 512
-    /// bytes of a row at once. Then the lanes trade halves of their sums by shuffles until each has its own row's,
-    /// `tid.x`, which it writes. A warp whose rows are not all below `rows` sums none.
+    /// k / 8` runs of 16 bytes, which `w` holds as words, two values each, the first in the low half. A block has 32
+    /// rows, the `ctaid.y`th 32, and whole warps, 16 at most, which share each row: thread `tid.x` sums its runs
+    /// `tid.x` and every `ntid.x` after, a run of each row at a time, so that a warp reads 512 bytes of a row at once,
+    /// and a short matrix has as many warps reading as a tall one. Then the lanes trade halves of their sums by
+    /// shuffles until each has its own row's, `tid.x % 32`; the warps' sums meet in shared memory, and the first warp
+    /// adds them up and writes them. A block whose rows are not all below `rows` sums none.
     pub extern "ptx-kernel" fn gemv(w: *const u32, x: *const f32, y: *mut f32, rows: u32, quads: u32) {
-        let (lane, warp, row): (u32, u32, u32);
-        mov.u32(lane, tid.x);
-        mov.u32(warp, ctaid.y);
-        let (size, t): (u32, u32);
-        mov.u32(size, ntid.y);
-        mov.u32(t, tid.y);
-        mad.lo.u32(warp, warp, size, t);
-        shl.b32(row, warp, 5);
+        let sums: shared<[f32; 512]>;
+        let (t, size, row): (u32, u32, u32);
+        mov.u32(t, tid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(row, ctaid.y);
+        shl.b32(row, row, 5);
         let acc: [f32; 32];
         for r in 0..32 {
             mov.f32(acc[r], 0.0);
         }
         let (q, e, last): (u32, u32, u32);
         let past: pred;
-        mov.u32(q, lane);
+        mov.u32(q, t);
         add.u32(last, row, 31);
         setp.ge.u32(past, last, rows);
         if past {
@@ -56,14 +56,14 @@ pub mod kernels {
                 fma.rn.f32(acc[r], hi, xs[2 * j + 1], acc[r]);
             }
         }
-        add.u32(q, q, 32);
+        add.u32(q, q, size);
         bra(top);
         label(summed);
         // Each round halves the sums a lane has: it keeps the half of its rows whose bit is its own, and adds the
         // other lane's sums of them, which takes the half it gives.
         for half in [16u32, 8, 4, 2, 1] {
             let (bit, mine): (u32, pred);
-            and.b32(bit, lane, half);
+            and.b32(bit, t, half);
             setp.ne.u32(mine, bit, 0);
             for i in 0..half as usize {
                 let (keep, give, got): (f32, f32, f32);
@@ -73,18 +73,48 @@ pub mod kernels {
                 add.rn.f32(acc[i], keep, got);
             }
         }
-        // Only a lane of the first 32 of a row of the block, and a row below `rows`.
-        let (own, at_y): (u32, u64);
-        add.u32(own, row, lane);
-        setp.ge.u32(past, lane, 32);
+        // Each thread's sum of its row at `tid.x` of the shared sums; the first warp adds up each row's.
+        let (base, mine): (u32, u32);
+        mov.u32(base, sums);
+        setp.ge.u32(past, t, 512);
+        if past {
+            bra(stored);
+        }
+        mad.lo.u32(mine, t, 4, base);
+        st.shared.f32([mine], acc[0]);
+        label(stored);
+        bar.sync(0);
+        setp.ge.u32(past, t, 32);
         if past {
             ret();
         }
+        let (total, v): (f32, f32);
+        let (j, at): (u32, u32);
+        mov.f32(total, 0.0);
+        mov.u32(j, t);
+        label(adding);
+        setp.ge.u32(past, j, size);
+        if past {
+            bra(added);
+        }
+        setp.ge.u32(past, j, 512);
+        if past {
+            bra(added);
+        }
+        mad.lo.u32(at, j, 4, base);
+        ld.shared.f32(v, [at]);
+        add.rn.f32(total, total, v);
+        add.u32(j, j, 32);
+        bra(adding);
+        label(added);
+        // Only a row below `rows`.
+        let (own, at_y): (u32, u64);
+        add.u32(own, row, t);
         setp.ge.u32(past, own, rows);
         if past {
             ret();
         }
         mad.wide.u32(at_y, own, 4, y);
-        st.global.f32([at_y], acc[0]);
+        st.global.f32([at_y], total);
     }
 }

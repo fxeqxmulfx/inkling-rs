@@ -136,9 +136,9 @@ fn norms(tokens: usize) -> Grid {
     grid([1, 1, tokens], [256, 1, 1])
 }
 
-/// The grid of a dense product of `rows`: a warp for each 32, 4 to a block.
-fn rows_grid(rows: usize) -> Grid {
-    grid([1, rows.div_ceil(4 * 32), 1], [32, 4, 1])
+/// The grid of a dense product of `rows` by `k`: a block for each 32 rows, of a warp for each 256 of `k`, 16 at most.
+fn rows_grid(rows: usize, k: usize) -> Grid {
+    grid([1, rows.div_ceil(32), 1], [32 * k.div_ceil(256).clamp(1, 16), 1, 1])
 }
 
 /// The rows of a full-attention slot's caches for a sequence of `len` tokens, of `ctx` at most: the sequence's, and the
@@ -523,7 +523,7 @@ fn mix(
 /// `gemm` of more.
 fn product(k: &Kernels, d: &Dense, x: &impl Reads<f32>, y: &mut impl Writes<f32>, tokens: usize) -> Done {
     match tokens {
-        1 => k.dense.gemv(rows_grid(d.rows), &d.w, x, y, d.rows as u32, (d.k / 8) as u32)?,
+        1 => k.dense.gemv(rows_grid(d.rows, d.k), &d.w, x, y, d.rows as u32, (d.k / 8) as u32)?,
         _ => {
             let g = grid([d.rows.div_ceil(64), tokens.div_ceil(32), 1], [4, 8, 1]);
             k.prefill.gemm(g, &d.w, x, y, (d.rows / 4) as u32, (d.k / 2) as u32, tokens as u32)?
@@ -745,7 +745,7 @@ impl Memory {
                 return Ok(());
             }
             let u = &w.unembed;
-            k.dense.gemv(rows_grid(u.rows), &u.w, &x, &mut y, u.rows as u32, (u.k / 8) as u32)?;
+            k.dense.gemv(rows_grid(u.rows, u.k), &u.w, &x, &mut y, u.rows as u32, (u.k / 8) as u32)?;
             Ok(k.vector.softcap(each(u.rows, 1), &mut y, u.rows as u32, cap)?)
         });
         let c = given.cuda.clone();
