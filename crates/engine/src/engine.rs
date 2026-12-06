@@ -200,6 +200,11 @@ impl Engine {
         self.given.cached.iter().map(|c| c.slots).sum()
     }
 
+    /// Of the experts the routing chose since the engine was made, how many, and how many the GPU's cache held.
+    pub fn hits(&self) -> (u64, u64) {
+        self.given.uses.hits()
+    }
+
     /// Makes the caches of full attention `rows` rows each, with the sequence's positions where they were, and the
     /// cache of experts as many slots as the GPU's memory then holds: fewer where the caches take more, and more,
     /// read again from the checkpoint, where they take less.

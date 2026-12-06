@@ -1067,7 +1067,7 @@ impl Memory {
             (m.ids_host.part(..t * USED), access, m.count.part_mut(..)),
             move |(ids, groups, count)| -> Done {
                 let (items, toks, rows) = groups;
-                uses.add(ip, ids);
+                uses.add(ip, ids, &held);
                 count[0] = group(ids, &held, items, toks, rows, &mut pairs)? as u32;
                 Ok(())
             },
@@ -1304,7 +1304,7 @@ impl Memory {
             );
             place.call(g, access, move |(xn, ids, wts, out)| -> Done {
                 if let Some(uses) = &uses {
-                    uses.add(ip, ids);
+                    uses.add(ip, ids, &held);
                 }
                 order(&[xn], &mut ordered);
                 let mut misses = [(0, 0.0); USED];

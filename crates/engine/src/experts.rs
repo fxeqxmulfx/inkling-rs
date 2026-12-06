@@ -6,7 +6,7 @@
 
 use std::cmp::Reverse;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ik_cpu::{Experts, Format, Source};
 use ik_model::checkpoint::{Checkpoint, Dtype};
@@ -291,32 +291,47 @@ fn swaps(held: &[usize], others: &[usize], uses: &[u32; EXPERTS], most: usize) -
     cold.into_iter().zip(hot).take(most).take_while(more).collect()
 }
 
-/// How often the routing chose each expert of each layer, `[layers][128]`, which the nodes count as they are given it.
-pub struct Uses(Vec<[AtomicU32; EXPERTS]>);
+/// How often the routing chose each expert of each layer, `[layers][128]`, which the nodes count as they are given it;
+/// and of all its choices since the engine was made, how many, and how many the GPU's cache held.
+pub struct Uses {
+    counts: Vec<[AtomicU32; EXPERTS]>,
+    chosen: AtomicU64,
+    held: AtomicU64,
+}
 
 impl Uses {
     /// No use of the experts of `layers` layers.
     pub fn new(layers: usize) -> Uses {
-        Uses((0..layers).map(|_| std::array::from_fn(|_| AtomicU32::new(0))).collect())
+        let counts = (0..layers).map(|_| std::array::from_fn(|_| AtomicU32::new(0))).collect();
+        Uses { counts, chosen: AtomicU64::new(0), held: AtomicU64::new(0) }
     }
 
-    /// Counts the choice of experts `ids` of layer `ip`.
-    pub fn add(&self, ip: usize, ids: &[u32]) {
+    /// Counts the choice of experts `ids` of layer `ip`, of which the cache holds those that `held` gives a slot.
+    pub fn add(&self, ip: usize, ids: &[u32], held: &[u32]) {
+        let mut hits = 0;
         for &id in ids {
-            if let Some(count) = self.0.get(ip).and_then(|l| l.get(id as usize)) {
+            if let Some(count) = self.counts.get(ip).and_then(|l| l.get(id as usize)) {
                 count.fetch_add(1, Ordering::Relaxed);
             }
+            hits += u64::from(held.get(id as usize).is_some_and(|&slot| slot != NONE));
         }
+        self.chosen.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.held.fetch_add(hits, Ordering::Relaxed);
     }
 
     /// How often each expert of layer `ip` was chosen.
     pub fn of(&self, ip: usize) -> [u32; EXPERTS] {
-        std::array::from_fn(|e| self.0.get(ip).map_or(0, |l| l[e].load(Ordering::Relaxed)))
+        std::array::from_fn(|e| self.counts.get(ip).map_or(0, |l| l[e].load(Ordering::Relaxed)))
+    }
+
+    /// Of the experts chosen since the engine was made, how many, and how many the cache held.
+    pub fn hits(&self) -> (u64, u64) {
+        (self.chosen.load(Ordering::Relaxed), self.held.load(Ordering::Relaxed))
     }
 
     /// Halves each count, so that the choices of late count more than those of long ago.
     pub fn halve(&self) {
-        for count in self.0.iter().flatten() {
+        for count in self.counts.iter().flatten() {
             count.store(count.load(Ordering::Relaxed) / 2, Ordering::Relaxed);
         }
     }
