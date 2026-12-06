@@ -91,14 +91,8 @@ impl Checkpoint {
         let index = dir.join("model.safetensors.index.json");
         let names: Vec<String> = if index.is_file() {
             let ix = read_json(&index)?;
-            let map = ix["weight_map"]
-                .as_object()
-                .ok_or_else(|| format!("{}: no weight_map", index.display()))?;
-            let mut v: Vec<String> = map
-                .values()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
+            let map = ix["weight_map"].as_object().ok_or_else(|| format!("{}: no weight_map", index.display()))?;
+            let mut v: Vec<String> = map.values().filter_map(Value::as_str).map(str::to_string).collect();
             v.sort();
             v.dedup();
             v
@@ -107,10 +101,7 @@ impl Checkpoint {
         };
         for name in &names {
             if name.contains('/') || name.contains("..") {
-                return Err(format!(
-                    "{}: weight file {name} is not in the checkpoint's directory",
-                    index.display()
-                ));
+                return Err(format!("{}: weight file {name} is not in the checkpoint's directory", index.display()));
             }
         }
         Self::open_files(dir, &names)
@@ -134,36 +125,23 @@ impl Checkpoint {
         for name in names {
             let p = dir.join(name);
             let f = File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let len = f
-                .metadata()
-                .map_err(|e| format!("{}: {e}", p.display()))?
-                .len();
+            let len = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?.len();
             let header = read_header(&f, len).map_err(|e| format!("{}: {e}", p.display()))?;
             parse_header(&header, files.len(), len, &p, &mut tensors)?;
             files.push(f);
         }
-        Ok(Checkpoint {
-            dir,
-            files,
-            tensors,
-            config,
-        })
+        Ok(Checkpoint { dir, files, tensors, config })
     }
 
     pub fn tensor(&self, name: &str) -> Result<&Tensor, String> {
-        self.tensors
-            .get(name)
-            .ok_or_else(|| format!("the checkpoint has no tensor {name}"))
+        self.tensors.get(name).ok_or_else(|| format!("the checkpoint has no tensor {name}"))
     }
 
     /// Tensor `name`, which must be of `dtype` and `shape`.
     pub fn of(&self, name: &str, dtype: Dtype, shape: &[usize]) -> Result<&Tensor, String> {
         let t = self.tensor(name)?;
         if t.dtype != dtype || t.shape != shape {
-            return Err(format!(
-                "{name} is {:?} {:?}, not {dtype:?} {shape:?}",
-                t.dtype, t.shape
-            ));
+            return Err(format!("{name} is {:?} {:?}, not {dtype:?} {shape:?}", t.dtype, t.shape));
         }
         Ok(t)
     }
@@ -172,15 +150,10 @@ impl Checkpoint {
     pub fn read(&self, t: &Tensor, at: usize, out: &mut [u8]) -> Result<(), String> {
         let end = at.checked_add(out.len()).filter(|&end| end <= t.nbytes());
         let Some(_) = end else {
-            return Err(format!(
-                "bytes {at}.. of {} are past the tensor's {}",
-                out.len(),
-                t.nbytes()
-            ));
+            return Err(format!("bytes {at}.. of {} are past the tensor's {}", out.len(), t.nbytes()));
         };
         let file = &self.files[t.file];
-        file.read_exact_at(out, t.start + at as u64)
-            .map_err(|e| format!("reading the checkpoint: {e}"))
+        file.read_exact_at(out, t.start + at as u64).map_err(|e| format!("reading the checkpoint: {e}"))
     }
 
     /// The bytes of tensor `name`, which must be of `dtype` and `shape`.
@@ -194,11 +167,7 @@ impl Checkpoint {
     /// The elements of BF16 tensor `name` of `shape`, as their bits.
     pub fn bf16(&self, name: &str, shape: &[usize]) -> Result<Vec<u16>, String> {
         let b = self.bytes(name, Dtype::BF16, shape)?;
-        Ok(b.as_chunks()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect())
+        Ok(b.as_chunks().0.iter().map(|&c| u16::from_le_bytes(c)).collect())
     }
 
     /// A float tensor's values as f32 (for the host side: tools and checks; the GPU reads the tensors as they are).
@@ -207,24 +176,11 @@ impl Checkpoint {
         let mut b = vec![0; t.nbytes()];
         self.read(t, 0, &mut b)?;
         Ok(match t.dtype {
-            Dtype::F32 => b
-                .as_chunks()
-                .0
-                .iter()
-                .map(|&c| f32::from_le_bytes(c))
-                .collect(),
-            Dtype::BF16 => b
-                .as_chunks()
-                .0
-                .iter()
-                .map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16))
-                .collect(),
-            Dtype::F16 => b
-                .as_chunks()
-                .0
-                .iter()
-                .map(|&c| half::f16::from_le_bytes(c).to_f32())
-                .collect(),
+            Dtype::F32 => b.as_chunks().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
+            Dtype::BF16 => {
+                b.as_chunks().0.iter().map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16)).collect()
+            }
+            Dtype::F16 => b.as_chunks().0.iter().map(|&c| half::f16::from_le_bytes(c).to_f32()).collect(),
             d => return Err(format!("{name} is {d:?}, not a float tensor")),
         })
     }
@@ -233,12 +189,7 @@ impl Checkpoint {
     /// would take as much memory again there.
     pub fn forget(&self, t: &Tensor) {
         // Advice that is not taken changes nothing but the memory the cache holds.
-        let _ = fadvise(
-            &self.files[t.file],
-            t.start,
-            NonZeroU64::new(t.end - t.start),
-            Advice::DontNeed,
-        );
+        let _ = fadvise(&self.files[t.file], t.start, NonZeroU64::new(t.end - t.start), Advice::DontNeed);
     }
 
     /// The text of a file of the checkpoint, such as chat_template.jinja.
@@ -249,25 +200,14 @@ impl Checkpoint {
 
     /// The model's name: the checkpoint directory's.
     pub fn name(&self) -> String {
-        self.dir
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "inkling".into())
+        self.dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "inkling".into())
     }
 
     /// The ids that end a reply: config.json's eos_token_id (a number or a list).
     pub fn eos(&self) -> Vec<u32> {
         match &self.config["eos_token_id"] {
-            Value::Array(a) => a
-                .iter()
-                .filter_map(Value::as_u64)
-                .filter_map(|v| u32::try_from(v).ok())
-                .collect(),
-            v => v
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .into_iter()
-                .collect(),
+            Value::Array(a) => a.iter().filter_map(Value::as_u64).filter_map(|v| u32::try_from(v).ok()).collect(),
+            v => v.as_u64().and_then(|v| u32::try_from(v).ok()).into_iter().collect(),
         }
     }
 
@@ -280,13 +220,9 @@ impl Checkpoint {
 /// The header of a safetensors file of `len` bytes: its first 8 bytes, the length of the JSON after them, and the JSON.
 fn read_header(f: &File, len: u64) -> Result<Vec<u8>, String> {
     let mut n = [0; 8];
-    f.read_exact_at(&mut n, 0)
-        .map_err(|e| format!("too short for a safetensors file: {e}"))?;
+    f.read_exact_at(&mut n, 0).map_err(|e| format!("too short for a safetensors file: {e}"))?;
     let n = u64::from_le_bytes(n);
-    let header = n
-        .checked_add(8)
-        .filter(|&end| end <= len)
-        .and_then(|_| usize::try_from(n).ok());
+    let header = n.checked_add(8).filter(|&end| end <= len).and_then(|_| usize::try_from(n).ok());
     let header = header.ok_or_else(|| format!("header of {n} bytes past the end"))?;
     let mut v = vec![0; 8 + header];
     f.read_exact_at(&mut v, 0).map_err(|e| e.to_string())?;
@@ -295,11 +231,7 @@ fn read_header(f: &File, len: u64) -> Result<Vec<u8>, String> {
 
 /// The directory of a checkpoint that is given by it or by one of its files.
 fn dir_of(path: &Path) -> PathBuf {
-    if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent().map(Path::to_path_buf).unwrap_or_default()
-    }
+    if path.is_dir() { path.to_path_buf() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() }
 }
 
 fn read_json(p: &Path) -> Result<Value, String> {
@@ -318,17 +250,13 @@ fn parse_header(
 ) -> Result<(), String> {
     let bad = |what: String| format!("{}: {what}", p.display());
     let base = m.len() as u64;
-    let h: serde_json::Map<String, Value> = serde_json::from_slice(m.get(8..).unwrap_or_default())
-        .map_err(|e| bad(format!("header: {e}")))?;
+    let h: serde_json::Map<String, Value> =
+        serde_json::from_slice(m.get(8..).unwrap_or_default()).map_err(|e| bad(format!("header: {e}")))?;
     for (name, v) in h {
         if name == "__metadata__" {
             continue;
         }
-        let dtype = Dtype::parse(
-            v["dtype"]
-                .as_str()
-                .ok_or_else(|| bad(format!("{name}: no dtype")))?,
-        );
+        let dtype = Dtype::parse(v["dtype"].as_str().ok_or_else(|| bad(format!("{name}: no dtype")))?);
         let shape: Vec<usize> = v["shape"]
             .as_array()
             .ok_or_else(|| bad(format!("{name}: no shape")))?
@@ -336,10 +264,8 @@ fn parse_header(
             .map(|d| d.as_u64().map(|d| d as usize))
             .collect::<Option<_>>()
             .ok_or_else(|| bad(format!("{name}: bad shape")))?;
-        let off: Vec<u64> = v["data_offsets"]
-            .as_array()
-            .map(|a| a.iter().filter_map(Value::as_u64).collect())
-            .unwrap_or_default();
+        let off: Vec<u64> =
+            v["data_offsets"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
         let [a, b] = off[..] else {
             return Err(bad(format!("{name}: bad data_offsets")));
         };
@@ -354,21 +280,9 @@ fn parse_header(
         if let (Some(sz), Some(numel)) = (dtype.size(), numel)
             && numel.checked_mul(sz).map(|n| n as u64) != Some(b - a)
         {
-            return Err(bad(format!(
-                "{name}: {} bytes for {dtype:?} {shape:?}",
-                b - a
-            )));
+            return Err(bad(format!("{name}: {} bytes for {dtype:?} {shape:?}", b - a)));
         }
-        tensors.insert(
-            name,
-            Tensor {
-                dtype,
-                shape,
-                file,
-                start,
-                end,
-            },
-        );
+        tensors.insert(name, Tensor { dtype, shape, file, start, end });
     }
     Ok(())
 }
@@ -392,10 +306,7 @@ mod tests {
         let mut t = HashMap::new();
         parse_header(&f[..8 + h.len()], 0, f.len() as u64, Path::new("x"), &mut t).unwrap();
         let a = &t["a"];
-        assert_eq!(
-            (a.dtype, a.shape.clone(), a.nbytes()),
-            (Dtype::BF16, vec![2, 3], 12)
-        );
+        assert_eq!((a.dtype, a.shape.clone(), a.nbytes()), (Dtype::BF16, vec![2, 3], 12));
         let bytes = |t: &Tensor| &f[t.start as usize..t.end as usize];
         assert_eq!(bytes(a), &data[..12]);
         assert_eq!(bytes(&t["b"]), &data[12..16]);
@@ -411,14 +322,7 @@ mod tests {
         ] {
             let f = file(h, &[0u8; 12]);
             assert!(
-                parse_header(
-                    &f[..8 + h.len()],
-                    0,
-                    f.len() as u64,
-                    Path::new("x"),
-                    &mut HashMap::new()
-                )
-                .is_err(),
+                parse_header(&f[..8 + h.len()], 0, f.len() as u64, Path::new("x"), &mut HashMap::new()).is_err(),
                 "{h}"
             );
         }
@@ -434,10 +338,7 @@ mod tests {
         std::fs::write(dir.join("model.safetensors"), file(h, &data)).unwrap();
         std::fs::write(dir.join("config.json"), r#"{"eos_token_id": [7, 9]}"#).unwrap();
         let ck = Checkpoint::open(&dir).unwrap();
-        assert_eq!(
-            ck.bytes("a", Dtype::BF16, &[2, 3]).unwrap(),
-            (0..12).collect::<Vec<u8>>()
-        );
+        assert_eq!(ck.bytes("a", Dtype::BF16, &[2, 3]).unwrap(), (0..12).collect::<Vec<u8>>());
         assert!(ck.bytes("a", Dtype::BF16, &[3, 2]).is_err());
         assert_eq!(ck.floats("b").unwrap(), [1.5, -2.0]);
         let mut part = [0; 4];

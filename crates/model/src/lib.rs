@@ -3,6 +3,7 @@
 
 pub mod checkpoint;
 pub mod config;
+pub mod reference;
 pub mod sampler;
 pub mod tokenizer;
 

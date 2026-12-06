@@ -1,0 +1,13 @@
+[package]
+name = "ik-gpu"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "GPU kernels of the Inkling-2-Mini engine, safe kernels of kernite's: a set for Ampere and one for sm_120"
+
+[dependencies]
+kernite-macros.workspace = true
+kernite-cuda.workspace = true
+
+[lints]
+workspace = true

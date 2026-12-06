@@ -37,10 +37,7 @@ pub struct Sampler {
 impl Sampler {
     pub fn new(p: SamplingParams) -> Sampler {
         let seed = if p.seed == 0 {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(1)
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)
         } else {
             p.seed
         };
@@ -62,50 +59,35 @@ impl Sampler {
         let p = &self.p;
         let mut cand: Vec<(u32, f32)> = Vec::with_capacity(256);
         let mut work: Vec<f32>;
-        let src: &[f32] = if p.repeat_penalty != 1.0
-            || p.presence_penalty != 0.0
-            || p.frequency_penalty != 0.0
-            || !banned.is_empty()
-        {
-            work = logits.to_vec();
-            let recent = &history[history.len().saturating_sub(p.repeat_last_n)..];
-            let mut counts = std::collections::HashMap::new();
-            for &t in recent {
-                *counts.entry(t).or_insert(0u32) += 1;
-            }
-            for (&t, &c) in &counts {
-                if let Some(l) = work.get_mut(t as usize) {
-                    *l = if *l > 0.0 {
-                        *l / p.repeat_penalty
-                    } else {
-                        *l * p.repeat_penalty
-                    };
-                    *l -= p.presence_penalty + p.frequency_penalty * c as f32;
+        let src: &[f32] =
+            if p.repeat_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 || !banned.is_empty()
+            {
+                work = logits.to_vec();
+                let recent = &history[history.len().saturating_sub(p.repeat_last_n)..];
+                let mut counts = std::collections::HashMap::new();
+                for &t in recent {
+                    *counts.entry(t).or_insert(0u32) += 1;
                 }
-            }
-            for &b in banned {
-                if let Some(l) = work.get_mut(b as usize) {
-                    *l = f32::NEG_INFINITY;
+                for (&t, &c) in &counts {
+                    if let Some(l) = work.get_mut(t as usize) {
+                        *l = if *l > 0.0 { *l / p.repeat_penalty } else { *l * p.repeat_penalty };
+                        *l -= p.presence_penalty + p.frequency_penalty * c as f32;
+                    }
                 }
-            }
-            &work
-        } else {
-            logits
-        };
+                for &b in banned {
+                    if let Some(l) = work.get_mut(b as usize) {
+                        *l = f32::NEG_INFINITY;
+                    }
+                }
+                &work
+            } else {
+                logits
+            };
         if p.temperature <= 0.0 {
-            return src
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
+            return src.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
         }
         // top-k (0 = all, capped for speed)
-        let k = if p.top_k == 0 {
-            1000
-        } else {
-            p.top_k.min(1000)
-        };
+        let k = if p.top_k == 0 { 1000 } else { p.top_k.min(1000) };
         let mut idx: Vec<u32> = (0..src.len() as u32).collect();
         if k < idx.len() {
             idx.select_nth_unstable_by(k - 1, |&a, &b| src[b as usize].total_cmp(&src[a as usize]));

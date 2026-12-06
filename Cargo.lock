@@ -77,6 +77,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ik-gpu"
+version = "0.1.0"
+dependencies = [
+ "kernite-cuda",
+ "kernite-macros",
+]
+
+[[package]]
 name = "ik-model"
 version = "0.1.0"
 dependencies = [
@@ -91,6 +99,77 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "kernite"
+version = "0.9.0"
+dependencies = [
+ "kernite-build",
+ "kernite-lang",
+ "kernite-ptx",
+ "kernite-x86",
+]
+
+[[package]]
+name = "kernite-build"
+version = "0.9.0"
+dependencies = [
+ "kernite-compile",
+ "kernite-lang",
+]
+
+[[package]]
+name = "kernite-compile"
+version = "0.9.0"
+dependencies = [
+ "kernite-core",
+]
+
+[[package]]
+name = "kernite-core"
+version = "0.9.0"
+
+[[package]]
+name = "kernite-cuda"
+version = "0.9.0"
+dependencies = [
+ "kernite-launch",
+]
+
+[[package]]
+name = "kernite-lang"
+version = "0.9.0"
+
+[[package]]
+name = "kernite-launch"
+version = "0.9.0"
+
+[[package]]
+name = "kernite-macros"
+version = "0.9.0"
+dependencies = [
+ "kernite",
+]
+
+[[package]]
+name = "kernite-ptx"
+version = "0.9.0"
+dependencies = [
+ "kernite-build",
+ "kernite-compile",
+ "kernite-core",
+ "kernite-lang",
+]
+
+[[package]]
+name = "kernite-x86"
+version = "0.9.0"
+dependencies = [
+ "kernite-build",
+ "kernite-compile",
+ "kernite-core",
+ "kernite-lang",
+]
 
 [[package]]
 name = "libc"

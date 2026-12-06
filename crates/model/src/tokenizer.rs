@@ -27,8 +27,7 @@ fn byte_chars() -> [char; 256] {
     let mut res = ['\0'; 256];
     let mut n = 0u32;
     for b in 0..256u32 {
-        let printable =
-            (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+        let printable = (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
         res[b as usize] = if printable {
             char::from_u32(b).unwrap()
         } else {
@@ -43,34 +42,25 @@ impl Tokenizer {
     /// The tokenizer of a Hugging Face tokenizer.json (`json`, its text): the BPE vocabulary and merges, and the added
     /// tokens (special ones are control tokens). `eos`: the ids that end a reply.
     pub fn from_hf(json: &str, eos: &[u32]) -> Result<Tokenizer, String> {
-        let t: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| format!("tokenizer.json: {e}"))?;
+        let t: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("tokenizer.json: {e}"))?;
         let m = &t["model"];
         if m["type"] != "BPE" || m["ignore_merges"] != true || m["byte_fallback"] == true {
-            return Err("tokenizer.json: the model is not a byte-level BPE that ignores merges for whole-word tokens".into());
+            return Err(
+                "tokenizer.json: the model is not a byte-level BPE that ignores merges for whole-word tokens".into()
+            );
         }
         // the pre-tokenizer must split as SPLIT does, then map bytes to chars (ByteLevel without its own regex)
-        let pre = t["pre_tokenizer"]["pretokenizers"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let pre = t["pre_tokenizer"]["pretokenizers"].as_array().map(Vec::as_slice).unwrap_or_default();
         let ok = matches!(pre, [s, b] if s["type"] == "Split" && s["pattern"]["Regex"] == SPLIT && s["behavior"] == "Isolated"
             && b["type"] == "ByteLevel" && b["use_regex"] == false && b["add_prefix_space"] == false);
         if !ok || !t["normalizer"].is_null() {
             return Err("tokenizer.json: the pre-tokenizer is not the inkling2 split".into());
         }
         let vocab = m["vocab"].as_object().ok_or("tokenizer.json: no vocab")?;
-        let added = t["added_tokens"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let added = t["added_tokens"].as_array().map(Vec::as_slice).unwrap_or_default();
         let id = |v: &serde_json::Value| v.as_u64().filter(|&i| i < 1 << 24).map(|i| i as usize);
-        let n = vocab
-            .values()
-            .filter_map(id)
-            .chain(added.iter().filter_map(|a| id(&a["id"])))
-            .max()
-            .map_or(0, |m| m + 1);
+        let n =
+            vocab.values().filter_map(id).chain(added.iter().filter_map(|a| id(&a["id"]))).max().map_or(0, |m| m + 1);
         let (mut pieces, mut types) = (vec![String::new(); n], vec![1; n]);
         for (p, i) in vocab {
             let i = id(i).ok_or_else(|| format!("tokenizer.json: bad id of {p}"))?;
@@ -81,26 +71,13 @@ impl Tokenizer {
                 return Err("tokenizer.json: bad added token".into());
             };
             pieces[i] = p.to_string();
-            types[i] = if a["special"] == true {
-                TYPE_CONTROL
-            } else {
-                TYPE_USER_DEFINED
-            };
+            types[i] = if a["special"] == true { TYPE_CONTROL } else { TYPE_USER_DEFINED };
         }
-        let merges = m["merges"]
-            .as_array()
-            .ok_or("tokenizer.json: no merges")?
-            .iter()
-            .filter_map(|v| match v {
-                serde_json::Value::String(s) => s
-                    .split_once(' ')
-                    .map(|(a, b)| (a.to_string(), b.to_string())),
-                serde_json::Value::Array(p) => Some((
-                    p.first()?.as_str()?.to_string(),
-                    p.get(1)?.as_str()?.to_string(),
-                )),
-                _ => None,
-            });
+        let merges = m["merges"].as_array().ok_or("tokenizer.json: no merges")?.iter().filter_map(|v| match v {
+            serde_json::Value::String(s) => s.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())),
+            serde_json::Value::Array(p) => Some((p.first()?.as_str()?.to_string(), p.get(1)?.as_str()?.to_string())),
+            _ => None,
+        });
         Tokenizer::build(pieces, types, merges, eos.to_vec())
     }
 
@@ -110,27 +87,18 @@ impl Tokenizer {
         merge_list: impl Iterator<Item = (String, String)>,
         eos: Vec<u32>,
     ) -> Result<Tokenizer, String> {
-        let vocab: HashMap<String, u32> = pieces
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| !p.is_empty())
-            .map(|(i, p)| (p.clone(), i as u32))
-            .collect();
+        let vocab: HashMap<String, u32> =
+            pieces.iter().enumerate().filter(|(_, p)| !p.is_empty()).map(|(i, p)| (p.clone(), i as u32)).collect();
         let mut merges = HashMap::new();
         for (rank, (a, b)) in merge_list.enumerate() {
-            let (Some(&ia), Some(&ib), Some(&im)) =
-                (vocab.get(&a), vocab.get(&b), vocab.get(&format!("{a}{b}")))
+            let (Some(&ia), Some(&ib), Some(&im)) = (vocab.get(&a), vocab.get(&b), vocab.get(&format!("{a}{b}")))
             else {
                 continue;
             };
             merges.entry((ia, ib)).or_insert((rank as u32, im));
         }
         let byte_char = byte_chars();
-        let char_byte = byte_char
-            .iter()
-            .enumerate()
-            .map(|(b, &c)| (c, b as u8))
-            .collect();
+        let char_byte = byte_char.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let mut specials: Vec<(String, u32, bool)> = types
             .iter()
             .enumerate()
@@ -262,18 +230,12 @@ impl Tokenizer {
                 }
             }
             Some(&TYPE_USER_DEFINED) => p.as_bytes().to_vec(),
-            _ => p
-                .chars()
-                .map(|c| self.char_byte.get(&c).copied().unwrap_or(b'?'))
-                .collect(),
+            _ => p.chars().map(|c| self.char_byte.get(&c).copied().unwrap_or(b'?')).collect(),
         }
     }
 
     pub fn decode(&self, ids: &[u32], special: bool) -> String {
-        let bytes: Vec<u8> = ids
-            .iter()
-            .flat_map(|&id| self.piece_bytes(id, special))
-            .collect();
+        let bytes: Vec<u8> = ids.iter().flat_map(|&id| self.piece_bytes(id, special)).collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
 }

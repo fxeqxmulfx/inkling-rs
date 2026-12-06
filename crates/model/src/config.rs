@@ -45,29 +45,15 @@ impl Hp {
     /// The hyperparameters of the checkpoint's config.json (its text_config).
     pub fn from_config(c: &serde_json::Value) -> Result<Hp, String> {
         if c["model_type"] != "inkling2_loop" {
-            return Err(format!(
-                "model_type is {}, not inkling2_loop",
-                c["model_type"]
-            ));
+            return Err(format!("model_type is {}, not inkling2_loop", c["model_type"]));
         }
         let t = &c["text_config"];
         let get = |k: &str| -> Result<&serde_json::Value, String> {
-            k.split('.')
-                .try_fold(t, |v, p| v.get(p))
-                .ok_or_else(|| format!("config.json: text_config has no {k}"))
+            k.split('.').try_fold(t, |v, p| v.get(p)).ok_or_else(|| format!("config.json: text_config has no {k}"))
         };
-        let u = |k: &str| {
-            get(k)?
-                .as_u64()
-                .map(|v| v as usize)
-                .ok_or_else(|| format!("config.json: {k} is not a count"))
-        };
-        let f = |k: &str| {
-            get(k)?
-                .as_f64()
-                .map(|v| v as f32)
-                .ok_or_else(|| format!("config.json: {k} is not a number"))
-        };
+        let u =
+            |k: &str| get(k)?.as_u64().map(|v| v as usize).ok_or_else(|| format!("config.json: {k} is not a count"));
+        let f = |k: &str| get(k)?.as_f64().map(|v| v as f32).ok_or_else(|| format!("config.json: {k} is not a number"));
         let flag = |k: &str| get(k).map(|v| *v == true);
         let n_phys = u("num_hidden_layers")?;
         let local: Vec<usize> = get("local_layer_ids")?
@@ -133,9 +119,7 @@ impl Hp {
             || flag("o_bias")?
             || !same
         {
-            return Err(
-                "config.json: a variant of inkling2_loop the engine does not implement".into(),
-            );
+            return Err("config.json: a variant of inkling2_loop the engine does not implement".into());
         }
         Ok(hp)
     }
@@ -145,30 +129,55 @@ impl Hp {
         let core = self.loop_end - self.loop_start;
         let mut v = vec![];
         for ip in 0..self.loop_start {
-            v.push(Step {
-                il: ip,
-                ip,
-                pass: 0,
-            });
+            v.push(Step { il: ip, ip, pass: 0 });
         }
         for pass in 0..self.n_passes {
             for ip in self.loop_start..self.loop_end {
-                let il = if pass == 0 {
-                    ip
-                } else {
-                    self.n_phys + (pass - 1) * core + (ip - self.loop_start)
-                };
+                let il = if pass == 0 { ip } else { self.n_phys + (pass - 1) * core + (ip - self.loop_start) };
                 v.push(Step { il, ip, pass });
             }
         }
         for ip in self.loop_end..self.n_phys {
-            v.push(Step {
-                il: ip,
-                ip,
-                pass: 0,
-            });
+            v.push(Step { il: ip, ip, pass: 0 });
         }
         v
+    }
+
+    /// A model of Inkling-2-Mini's shape at small sizes, for tests: 8 layers, a loop core of 4 of them that runs three
+    /// times, blocks of 2, every third layer of full attention, heads of 8 values.
+    pub fn small() -> Hp {
+        let n_phys = 8;
+        Hp {
+            n_embd: 32,
+            n_head: 6,
+            n_head_kv: 2,
+            head_dim: 8,
+            n_ff_exp: 16,
+            n_expert: 16,
+            n_used: 8,
+            n_phys,
+            loop_start: 2,
+            loop_end: 6,
+            n_passes: 3,
+            gate_rank: 4,
+            block_size: 2,
+            n_rel: 4,
+            rel_extent: 6,
+            n_swa: 5,
+            n_conv: 4,
+            is_swa: (0..n_phys).map(|i| i % 3 != 2).collect(),
+            eps: 1e-6,
+            qk_clip: 4.0,
+            rel_clip: 2.0,
+            log_floor: 4.0,
+            log_alpha: 0.1,
+            situ_beta: 4.0,
+            situ_lb: 25.0,
+            w_scale: 8.0,
+            softcap: 30.0,
+            n_vocab_padded: 48,
+            n_vocab: 40,
+        }
     }
 
     pub fn n_slots(&self) -> usize {
