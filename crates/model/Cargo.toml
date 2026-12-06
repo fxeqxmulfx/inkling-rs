@@ -1,0 +1,15 @@
+[package]
+name = "ik-model"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Inkling-2-Mini as its checkpoint has it: the configuration, the tensors, the tokenizer, and sampling"
+
+[dependencies]
+fancy-regex = "0.14"
+half = "2"
+rustix = { version = "1", features = ["fs"] }
+serde_json = "1"
+
+[lints]
+workspace = true

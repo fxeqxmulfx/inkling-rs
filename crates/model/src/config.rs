@@ -45,17 +45,38 @@ impl Hp {
     /// The hyperparameters of the checkpoint's config.json (its text_config).
     pub fn from_config(c: &serde_json::Value) -> Result<Hp, String> {
         if c["model_type"] != "inkling2_loop" {
-            return Err(format!("model_type is {}, not inkling2_loop", c["model_type"]));
+            return Err(format!(
+                "model_type is {}, not inkling2_loop",
+                c["model_type"]
+            ));
         }
         let t = &c["text_config"];
         let get = |k: &str| -> Result<&serde_json::Value, String> {
-            k.split('.').try_fold(t, |v, p| v.get(p)).ok_or_else(|| format!("config.json: text_config has no {k}"))
+            k.split('.')
+                .try_fold(t, |v, p| v.get(p))
+                .ok_or_else(|| format!("config.json: text_config has no {k}"))
         };
-        let u = |k: &str| get(k)?.as_u64().map(|v| v as usize).ok_or_else(|| format!("config.json: {k} is not a count"));
-        let f = |k: &str| get(k)?.as_f64().map(|v| v as f32).ok_or_else(|| format!("config.json: {k} is not a number"));
+        let u = |k: &str| {
+            get(k)?
+                .as_u64()
+                .map(|v| v as usize)
+                .ok_or_else(|| format!("config.json: {k} is not a count"))
+        };
+        let f = |k: &str| {
+            get(k)?
+                .as_f64()
+                .map(|v| v as f32)
+                .ok_or_else(|| format!("config.json: {k} is not a number"))
+        };
         let flag = |k: &str| get(k).map(|v| *v == true);
         let n_phys = u("num_hidden_layers")?;
-        let local: Vec<usize> = get("local_layer_ids")?.as_array().ok_or("config.json: bad local_layer_ids")?.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect();
+        let local: Vec<usize> = get("local_layer_ids")?
+            .as_array()
+            .ok_or("config.json: bad local_layer_ids")?
+            .iter()
+            .filter_map(|v| v.as_u64())
+            .map(|v| v as usize)
+            .collect();
         let hp = Hp {
             n_embd: u("hidden_size")?,
             n_head: u("num_attention_heads")?,
@@ -88,16 +109,33 @@ impl Hp {
             n_vocab: u("unpadded_vocab_size")?,
         };
         // the attention kernels read the bias profiles in rows of 1024
-        if hp.n_conv != 4 || hp.head_dim != 128 || hp.n_used != 8 || hp.n_rel != 16 || hp.rel_extent != 1024 || hp.n_swa != 1024 || local.iter().any(|&i| i >= n_phys) {
+        if hp.n_conv != 4
+            || hp.head_dim != 128
+            || hp.n_used != 8
+            || hp.n_rel != 16
+            || hp.rel_extent != 1024
+            || hp.n_swa != 1024
+            || local.iter().any(|&i| i >= n_phys)
+        {
             return Err(format!("unexpected shape: {hp:?}"));
         }
         // the variant the engine implements: no shared experts, values RMS-normed without a gain, the router's bias,
         // the residual mixes over normed values, the same attention shape in the sliding-window layers
-        let same = u("swa_head_dim")? == hp.head_dim && u("swa_num_attention_heads")? == hp.n_head && u("swa_num_key_value_heads")? == hp.n_head_kv;
-        if flag("loop_config.is_varloop")? || u("n_shared_experts")? != 0 || !flag("use_value_norm_no_gamma")? || !flag("use_gate_bias")?
-            || !flag("attn_res_normalize_values")? || flag("q_bias")? || flag("o_bias")? || !same
+        let same = u("swa_head_dim")? == hp.head_dim
+            && u("swa_num_attention_heads")? == hp.n_head
+            && u("swa_num_key_value_heads")? == hp.n_head_kv;
+        if flag("loop_config.is_varloop")?
+            || u("n_shared_experts")? != 0
+            || !flag("use_value_norm_no_gamma")?
+            || !flag("use_gate_bias")?
+            || !flag("attn_res_normalize_values")?
+            || flag("q_bias")?
+            || flag("o_bias")?
+            || !same
         {
-            return Err("config.json: a variant of inkling2_loop the engine does not implement".into());
+            return Err(
+                "config.json: a variant of inkling2_loop the engine does not implement".into(),
+            );
         }
         Ok(hp)
     }
@@ -107,16 +145,28 @@ impl Hp {
         let core = self.loop_end - self.loop_start;
         let mut v = vec![];
         for ip in 0..self.loop_start {
-            v.push(Step { il: ip, ip, pass: 0 });
+            v.push(Step {
+                il: ip,
+                ip,
+                pass: 0,
+            });
         }
         for pass in 0..self.n_passes {
             for ip in self.loop_start..self.loop_end {
-                let il = if pass == 0 { ip } else { self.n_phys + (pass - 1) * core + (ip - self.loop_start) };
+                let il = if pass == 0 {
+                    ip
+                } else {
+                    self.n_phys + (pass - 1) * core + (ip - self.loop_start)
+                };
                 v.push(Step { il, ip, pass });
             }
         }
         for ip in self.loop_end..self.n_phys {
-            v.push(Step { il: ip, ip, pass: 0 });
+            v.push(Step {
+                il: ip,
+                ip,
+                pass: 0,
+            });
         }
         v
     }
