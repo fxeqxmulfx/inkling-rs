@@ -1,0 +1,582 @@
+//! The vector math of a step: norms, the residual mixes, and the like. A block of 256 threads has a token's vector, and
+//! each thread the channels `tid.x + 256 j` of it, so that it writes only its own; what a block needs of all channels,
+//! a sum, it trades through shared memory, each thread's in its own word, between barriers. The tokens of a batch are
+//! along `ctaid.z`.
+
+#[kernite_macros::kernels]
+pub mod kernels {
+    /// The sum of `v` over the 32 lanes of the warp, into each lane's `v`.
+    fn warp_sum(v: f32) {
+        let w: f32;
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(w, v, half, 31, 0xffffffff);
+            add.rn.f32(v, v, w);
+        }
+    }
+
+    /// `y = x / sqrt(mean(x²) + eps) w` of the `ctaid.z`th vector of `n` floats of `x` and `y`, of `tokens`, by a block
+    /// of 256.
+    pub extern "ptx-kernel" fn rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: u32, tokens: u32, eps: f32) {
+        let sums: shared<[f32; 256]>;
+        let (t, s, i, e, base, mine): (u32, u32, u32, u32, u32, u32);
+        let (v, ss, f, g): (f32, f32, f32, f32);
+        let (at, at_w): (u64, u64);
+        let past: pred;
+        mov.u32(t, tid.x);
+        mov.u32(s, ntid.x);
+        mov.u32(base, ctaid.z);
+        setp.ge.u32(past, base, tokens);
+        if past {
+            ret();
+        }
+        mul.lo.u32(base, base, n);
+        mov.f32(ss, 0.0);
+        mov.u32(i, t);
+        label(squares);
+        setp.ge.u32(past, i, n);
+        if past {
+            bra(summed);
+        }
+        add.u32(e, base, i);
+        mad.wide.u32(at, e, 4, x);
+        ld.global.nc.f32(v, [at]);
+        fma.rn.f32(ss, v, v, ss);
+        add.u32(i, i, s);
+        bra(squares);
+        label(summed);
+        warp_sum(ss);
+        mov.u32(mine, sums);
+        mad.lo.u32(mine, t, 4, mine);
+        st.shared.f32([mine], ss);
+        bar.sync(0);
+        // The first lane's sum of each of the 8 warps.
+        mov.u32(mine, sums);
+        mov.f32(ss, 0.0);
+        for k in 0..8 {
+            ld.shared.f32(v, [mine + 128 * k]);
+            add.rn.f32(ss, ss, v);
+        }
+        cvt.rn.f32.u32(f, n);
+        div.rn.f32(ss, ss, f);
+        add.rn.f32(ss, ss, eps);
+        sqrt.rn.f32(ss, ss);
+        rcp.rn.f32(f, ss);
+        mov.u32(i, t);
+        label(scaled);
+        setp.ge.u32(past, i, n);
+        if past {
+            bra(done);
+        }
+        add.u32(e, base, i);
+        mad.wide.u32(at, e, 4, x);
+        mad.wide.u32(at_w, i, 4, w);
+        ld.global.nc.f32(v, [at]);
+        ld.global.nc.f32(g, [at_w]);
+        mul.rn.f32(v, v, f);
+        mul.rn.f32(v, v, g);
+        mad.wide.u32(at, e, 4, y);
+        st.global.f32([at], v);
+        add.u32(i, i, s);
+        bra(scaled);
+        label(done);
+    }
+
+    /// The weights of a mix of `S` states, into `c`: each state's score `(x . q) rs / sqrt(n)` from its sums `ss[j] = x .
+    /// x` and `dq[j] = x . q`, `rs` the inverse of the state's rms, then the softmax of the scores, times `rs`.
+    fn mix_weights<const S: usize>(c: [f32; S], ss: [f32; S], dq: [f32; S], n: u32) {
+        let (nf, root, best, sum, e): (f32, f32, f32, f32, f32);
+        cvt.rn.f32.u32(nf, n);
+        sqrt.rn.f32(root, nf);
+        let rs: [f32; S];
+        for j in 0..S {
+            div.rn.f32(rs[j], ss[j], nf);
+            add.rn.f32(rs[j], rs[j], 1e-6);
+            sqrt.rn.f32(rs[j], rs[j]);
+            rcp.rn.f32(rs[j], rs[j]);
+            mul.rn.f32(c[j], dq[j], rs[j]);
+            div.rn.f32(c[j], c[j], root);
+        }
+        mov.f32(best, c[0]);
+        for j in 1..S {
+            max.f32(best, best, c[j]);
+        }
+        mov.f32(sum, 0.0);
+        for j in 0..S {
+            sub.rn.f32(e, c[j], best);
+            mul.rn.f32(e, e, 1.442_695);
+            ex2.approx.f32(c[j], e);
+            add.rn.f32(sum, sum, c[j]);
+        }
+        for j in 0..S {
+            div.rn.f32(c[j], c[j], sum);
+            mul.rn.f32(c[j], c[j], rs[j]);
+        }
+    }
+
+    /// `out`, the mix of the `S` states of `stack` by query `ctaid.y` of `q`, for token `ctaid.z` of `tokens`: state `j`
+    /// of the token is row `j * tokens + ctaid.z` of `stack`, the query's output row `ctaid.y * tokens + ctaid.z` of
+    /// `out`, of `n` floats each.
+    #[instances(1, 2, 3, 4, 5, 6)]
+    pub extern "ptx-kernel" fn mix<const S: usize>(
+        stack: *const f32,
+        q: *const f32,
+        out: *mut f32,
+        n: u32,
+        tokens: u32,
+        queries: u32,
+    ) {
+        let sums: shared<[f32; 3072]>;
+        let (t, s, i, e, token, query, row, base, mine): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let (v, w): (f32, f32);
+        let (at, at_q): (u64, u64);
+        let past: pred;
+        mov.u32(t, tid.x);
+        mov.u32(s, ntid.x);
+        mov.u32(token, ctaid.z);
+        mov.u32(query, ctaid.y);
+        setp.ge.u32(past, token, tokens);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, query, queries);
+        if past {
+            ret();
+        }
+        let (ss, dq, c): ([f32; S], [f32; S], [f32; S]);
+        for j in 0..S {
+            mov.f32(ss[j], 0.0);
+            mov.f32(dq[j], 0.0);
+        }
+        mov.u32(i, t);
+        label(sums_of);
+        setp.ge.u32(past, i, n);
+        if past {
+            bra(summed);
+        }
+        mad.lo.u32(e, query, n, i);
+        mad.wide.u32(at_q, e, 4, q);
+        ld.global.nc.f32(w, [at_q]);
+        for j in 0..S {
+            mad.lo.u32(row, tokens, j as u32, token);
+            mad.lo.u32(e, row, n, i);
+            mad.wide.u32(at, e, 4, stack);
+            ld.global.nc.f32(v, [at]);
+            fma.rn.f32(ss[j], v, v, ss[j]);
+            fma.rn.f32(dq[j], v, w, dq[j]);
+        }
+        add.u32(i, i, s);
+        bra(sums_of);
+        label(summed);
+        // Each thread's sums in words of its own, 256 a sum; then the first lane's of each of the 8 warps.
+        mov.u32(base, sums);
+        mad.lo.u32(mine, t, 4, base);
+        for j in 0..S {
+            warp_sum(ss[j]);
+            warp_sum(dq[j]);
+        }
+        setp.ge.u32(past, t, 256);
+        if past {
+            bra(stored);
+        }
+        for j in 0..S {
+            st.shared.f32([mine + 2048 * j], ss[j]);
+            st.shared.f32([mine + 2048 * j + 1024], dq[j]);
+        }
+        label(stored);
+        bar.sync(0);
+        for j in 0..S {
+            mov.f32(ss[j], 0.0);
+            mov.f32(dq[j], 0.0);
+            for k in 0..8 {
+                ld.shared.f32(v, [base + 2048 * j + 128 * k]);
+                add.rn.f32(ss[j], ss[j], v);
+                ld.shared.f32(v, [base + 2048 * j + 1024 + 128 * k]);
+                add.rn.f32(dq[j], dq[j], v);
+            }
+        }
+        mix_weights::<S>(c, ss, dq, n);
+        mov.u32(i, t);
+        label(mixed);
+        setp.ge.u32(past, i, n);
+        if past {
+            bra(done);
+        }
+        mov.f32(w, 0.0);
+        for j in 0..S {
+            mad.lo.u32(row, tokens, j as u32, token);
+            mad.lo.u32(e, row, n, i);
+            mad.wide.u32(at, e, 4, stack);
+            ld.global.nc.f32(v, [at]);
+            fma.rn.f32(w, c[j], v, w);
+        }
+        mad.lo.u32(row, query, tokens, token);
+        mad.lo.u32(e, row, n, i);
+        mad.wide.u32(at, e, 4, out);
+        st.global.f32([at], w);
+        add.u32(i, i, s);
+        bra(mixed);
+        label(done);
+    }
+
+    /// `tanh(v)`, into `v`: `(1 - e) / (1 + e)` of `e = exp(-2 |v|)`, with the sign of `v`.
+    fn tanh(v: f32) {
+        let (a, e, d): (f32, f32, f32);
+        abs.f32(a, v);
+        mul.rn.f32(a, a, -2.885_39);
+        ex2.approx.f32(e, a);
+        mov.f32(d, 1.0);
+        sub.rn.f32(d, d, e);
+        add.rn.f32(e, e, 1.0);
+        div.rn.f32(d, d, e);
+        copysign.f32(v, v, d);
+    }
+
+    /// A controller of the loop: `out = cur - tanh(f) cur + tanh(g) msg` of each of the `n` channels, where `f` and `g`
+    /// are the channel's rows of `fg`, BF16 [2][n][64], forget's then gain's, times the 64 floats of `gate`, summed in
+    /// order. A thread a channel.
+    pub extern "ptx-kernel" fn control(
+        cur: *const f32,
+        msg: *const f32,
+        gate: *const f32,
+        fg: *const u32,
+        out: *mut f32,
+        n: u32,
+    ) {
+        let (block, size, t, i, e, k): (u32, u32, u32, u32, u32, u32);
+        mov.u32(block, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, block, size, t);
+        let past: pred;
+        setp.ge.u32(past, i, n);
+        if past {
+            ret();
+        }
+        let (at, at_g): (u64, u64);
+        let sum: [f32; 2];
+        for m in 0..2 {
+            mov.f32(sum[m], 0.0);
+            for q in 0..8 {
+                let (w, g): ([u32; 4], [f32; 8]);
+                mad.lo.u32(e, n, m as u32, i);
+                mad.lo.u32(e, e, 8, q as u32);
+                mad.wide.u32(at, e, 16, fg);
+                ld.global.nc.v4.u32((w[0], w[1], w[2], w[3]), [at]);
+                mov.u32(k, q as u32);
+                mad.wide.u32(at_g, k, 32, gate);
+                ld.global.nc.v4.f32((g[0], g[1], g[2], g[3]), [at_g]);
+                ld.global.nc.v4.f32((g[4], g[5], g[6], g[7]), [at_g + 16]);
+                for j in 0..4 {
+                    let (bits, x): (u32, f32);
+                    shl.b32(bits, w[j], 16);
+                    mov.b32(x, bits);
+                    fma.rn.f32(sum[m], x, g[2 * j], sum[m]);
+                    and.b32(bits, w[j], 0xffff_0000);
+                    mov.b32(x, bits);
+                    fma.rn.f32(sum[m], x, g[2 * j + 1], sum[m]);
+                }
+            }
+            tanh(sum[m]);
+        }
+        let (c, v, y): (f32, f32, f32);
+        mad.wide.u32(at, i, 4, cur);
+        ld.global.nc.f32(c, [at]);
+        mad.wide.u32(at, i, 4, msg);
+        ld.global.nc.f32(v, [at]);
+        neg.f32(sum[0], sum[0]);
+        fma.rn.f32(y, sum[0], c, c);
+        fma.rn.f32(y, sum[1], v, y);
+        mad.wide.u32(at, i, 4, out);
+        st.global.f32([at], y);
+    }
+
+    /// The short convolution of an input `x`, with `h` the 3 inputs before it, oldest first, and the weights `w`:
+    /// `(w0 h0 + w1 h1 + w2 h2 + w3 x + x t0 + h2 t1 + h1 t2 + h0 t3 + x) scale`, of the taps `t` (0 where there are
+    /// none), into `y`.
+    fn conv(y: f32, x: f32, h: [f32; 3], w: [f32; 4], t: [f32; 4], scale: f32) {
+        mul.rn.f32(y, w[0], h[0]);
+        fma.rn.f32(y, w[1], h[1], y);
+        fma.rn.f32(y, w[2], h[2], y);
+        fma.rn.f32(y, w[3], x, y);
+        fma.rn.f32(y, x, t[0], y);
+        fma.rn.f32(y, h[2], t[1], y);
+        fma.rn.f32(y, h[1], t[2], y);
+        fma.rn.f32(y, h[0], t[3], y);
+        add.rn.f32(y, y, x);
+        mul.rn.f32(y, y, scale);
+    }
+
+    /// The short convolution of `a`, [n], with its ring of the 3 inputs before, oldest first, and its 4 weights, each
+    /// [n][4], `(w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale`, added to `x` where `add` is 1 and written over it where it is
+    /// 0. `a` joins the ring. A thread a channel.
+    pub extern "ptx-kernel" fn conv_res(
+        a: *const f32,
+        w: *const f32,
+        ring: *mut f32,
+        x: *mut f32,
+        n: u32,
+        scale: f32,
+        add: u32,
+    ) {
+        let (block, size, t, i): (u32, u32, u32, u32);
+        mov.u32(block, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, block, size, t);
+        let past: pred;
+        setp.ge.u32(past, i, n);
+        if past {
+            ret();
+        }
+        let (y, v, old, z): (f32, f32, f32, f32);
+        let (h, wt, taps): ([f32; 3], [f32; 4], [f32; 4]);
+        let at: u64;
+        mad.wide.u32(at, i, 4, a);
+        ld.global.nc.f32(v, [at]);
+        for j in 0..4 {
+            mov.f32(taps[j], 0.0);
+        }
+        mad.wide.u32(at, i, 16, w);
+        ld.global.nc.v4.f32((wt[0], wt[1], wt[2], wt[3]), [at]);
+        mad.wide.u32(at, i, 16, ring);
+        ld.global.v4.f32((h[0], h[1], h[2], z), [at]);
+        conv(y, v, h, wt, taps, scale);
+        st.global.v4.f32([at], (h[1], h[2], v, z));
+        mad.wide.u32(at, i, 4, x);
+        ld.global.f32(old, [at]);
+        let keep: pred;
+        setp.ne.u32(keep, add, 0);
+        if keep {
+            add.rn.f32(y, y, old);
+        }
+        st.global.f32([at], y);
+    }
+
+    /// The K or V of a token, of kv head `ctaid.x` of 8, a thread a channel of its 128: the short convolution of `proj`
+    /// [1024] with its ring and weights, [1024][4], and the head's 4 `taps` [8][4], times `scale`; then the
+    /// head's K clipped to the norm `clip`, where `values` is 0, or its V over its rms, where 1; into row `row` of
+    /// `cache` [.][1024] as f16. The token's input joins the ring.
+    pub extern "ptx-kernel" fn kv_prep(
+        proj: *const f32,
+        taps: *const f32,
+        w: *const f32,
+        ring: *mut f32,
+        cache: *mut u16,
+        row: u32,
+        scale: f32,
+        clip: f32,
+        eps: f32,
+        values: u32,
+    ) {
+        let sums: shared<[f32; 128]>;
+        let (t, g, i, e, base, mine): (u32, u32, u32, u32, u32, u32);
+        let past: pred;
+        let at: u64;
+        mov.u32(t, tid.x);
+        mov.u32(g, ctaid.x);
+        setp.ge.u32(past, g, 8);
+        if past {
+            ret();
+        }
+        mad.lo.u32(i, g, 128, t);
+        let (y, x, sq, v, kf, vf): (f32, f32, f32, f32, f32, f32);
+        let tp: [f32; 4];
+        for j in 0..4 {
+            mad.lo.u32(e, g, 4, j as u32);
+            mad.wide.u32(at, e, 4, taps);
+            ld.global.nc.f32(tp[j], [at]);
+        }
+        // The threads past the head's 128 channels have none: 0.
+        let inside: pred;
+        let (h, wt): ([f32; 3], [f32; 4]);
+        setp.lt.u32(inside, t, 128);
+        mov.f32(x, 0.0);
+        mad.wide.u32(at, i, 4, proj);
+        if inside {
+            ld.global.nc.f32(x, [at]);
+        }
+        let z: f32;
+        for j in 0..4 {
+            mov.f32(wt[j], 0.0);
+        }
+        for j in 0..3 {
+            mov.f32(h[j], 0.0);
+        }
+        mov.f32(z, 0.0);
+        mad.wide.u32(at, i, 16, w);
+        if inside {
+            ld.global.nc.v4.f32((wt[0], wt[1], wt[2], wt[3]), [at]);
+        }
+        mad.wide.u32(at, i, 16, ring);
+        if inside {
+            ld.global.v4.f32((h[0], h[1], h[2], z), [at]);
+        }
+        conv(y, x, h, wt, tp, scale);
+        mul.rn.f32(sq, y, y);
+        warp_sum(sq);
+        mov.u32(base, sums);
+        mad.lo.u32(mine, t, 4, base);
+        setp.ge.u32(past, t, 128);
+        if past {
+            bra(stored);
+        }
+        st.shared.f32([mine], sq);
+        label(stored);
+        bar.sync(0);
+        mov.f32(sq, 0.0);
+        for k in 0..4 {
+            ld.shared.f32(v, [base + 128 * k]);
+            add.rn.f32(sq, sq, v);
+        }
+        // K: clip / (|k| + 1e-6), at most 1; V: 1 / sqrt(mean(v²) + eps).
+        sqrt.rn.f32(kf, sq);
+        add.rn.f32(kf, kf, 1e-6);
+        div.rn.f32(kf, clip, kf);
+        min.f32(kf, kf, 1.0);
+        max.f32(kf, kf, 0.0);
+        mul.rn.f32(vf, sq, 0.007_812_5);
+        add.rn.f32(vf, vf, eps);
+        sqrt.rn.f32(vf, vf);
+        rcp.rn.f32(vf, vf);
+        let norm: pred;
+        setp.ne.u32(norm, values, 0);
+        selp.f32(kf, vf, kf, norm);
+        mul.rn.f32(y, y, kf);
+        setp.ge.u32(past, t, 128);
+        if past {
+            ret();
+        }
+        let half: f16;
+        cvt.rn.f16.f32(half, y);
+        mad.lo.u32(e, row, 1024, i);
+        mad.wide.u32(at, e, 2, cache);
+        st.global.b16([at], half);
+        mad.wide.u32(at, i, 16, ring);
+        st.global.v4.f32([at], (h[1], h[2], x, z));
+    }
+
+    /// Rows of 128 floats of `x` times the same of `s`, each clipped to the norm `thr`, times `post`, into `y`: the
+    /// queries of the heads. A block of 128 has a row, `ctaid.x` of `rows`.
+    pub extern "ptx-kernel" fn clip_q(x: *const f32, s: *const f32, y: *mut f32, rows: u32, thr: f32, post: f32) {
+        let sums: shared<[f32; 128]>;
+        let (t, r, i, base, mine): (u32, u32, u32, u32, u32);
+        let past: pred;
+        let at: u64;
+        mov.u32(t, tid.x);
+        mov.u32(r, ctaid.x);
+        setp.ge.u32(past, r, rows);
+        if past {
+            ret();
+        }
+        mad.lo.u32(i, r, 128, t);
+        let (v, sc, sq, f, w): (f32, f32, f32, f32, f32);
+        let inside: pred;
+        setp.lt.u32(inside, t, 128);
+        mov.f32(v, 0.0);
+        mov.f32(sc, 0.0);
+        mad.wide.u32(at, i, 4, x);
+        if inside {
+            ld.global.nc.f32(v, [at]);
+        }
+        mad.wide.u32(at, i, 4, s);
+        if inside {
+            ld.global.nc.f32(sc, [at]);
+        }
+        mul.rn.f32(v, v, sc);
+        mul.rn.f32(sq, v, v);
+        warp_sum(sq);
+        mov.u32(base, sums);
+        mad.lo.u32(mine, t, 4, base);
+        setp.ge.u32(past, t, 128);
+        if past {
+            bra(stored);
+        }
+        st.shared.f32([mine], sq);
+        label(stored);
+        bar.sync(0);
+        mov.f32(sq, 0.0);
+        for k in 0..4 {
+            ld.shared.f32(w, [base + 128 * k]);
+            add.rn.f32(sq, sq, w);
+        }
+        sqrt.rn.f32(f, sq);
+        add.rn.f32(f, f, 1e-6);
+        div.rn.f32(f, thr, f);
+        min.f32(f, f, 1.0);
+        max.f32(f, f, 0.0);
+        mul.rn.f32(f, f, post);
+        mul.rn.f32(v, v, f);
+        setp.ge.u32(past, t, 128);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, i, 4, y);
+        st.global.f32([at], v);
+    }
+
+    /// Rows of 16 floats of `x` times the same of `s`, each clipped to the norm `thr`, times `post`, into `y`: the
+    /// relative states of the heads, `n` floats in all. A thread has a float, and 16 lanes of a warp a row.
+    pub extern "ptx-kernel" fn clip_r(x: *const f32, s: *const f32, y: *mut f32, n: u32, thr: f32, post: f32) {
+        let (block, size, t, i): (u32, u32, u32, u32);
+        let at: u64;
+        mov.u32(block, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, block, size, t);
+        let (v, sc, sq, f, w): (f32, f32, f32, f32, f32);
+        let inside: pred;
+        setp.lt.u32(inside, i, n);
+        mov.f32(v, 0.0);
+        mov.f32(sc, 0.0);
+        mad.wide.u32(at, i, 4, x);
+        if inside {
+            ld.global.nc.f32(v, [at]);
+        }
+        mad.wide.u32(at, i, 4, s);
+        if inside {
+            ld.global.nc.f32(sc, [at]);
+        }
+        mul.rn.f32(v, v, sc);
+        mul.rn.f32(sq, v, v);
+        for half in [8u32, 4, 2, 1] {
+            shfl.sync.bfly.b32(w, sq, half, 31, 0xffffffff);
+            add.rn.f32(sq, sq, w);
+        }
+        sqrt.rn.f32(f, sq);
+        add.rn.f32(f, f, 1e-6);
+        div.rn.f32(f, thr, f);
+        min.f32(f, f, 1.0);
+        max.f32(f, f, 0.0);
+        mul.rn.f32(f, f, post);
+        mul.rn.f32(v, v, f);
+        let past: pred;
+        setp.ge.u32(past, i, n);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, i, 4, y);
+        st.global.f32([at], v);
+    }
+
+    /// The logits `x` of `n`, each softcapped in place: `cap tanh(x / cap)`. A thread a logit.
+    pub extern "ptx-kernel" fn softcap(x: *mut f32, n: u32, cap: f32) {
+        let (block, size, t, i): (u32, u32, u32, u32);
+        mov.u32(block, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, block, size, t);
+        let past: pred;
+        setp.ge.u32(past, i, n);
+        if past {
+            ret();
+        }
+        let v: f32;
+        let at: u64;
+        mad.wide.u32(at, i, 4, x);
+        ld.global.f32(v, [at]);
+        div.rn.f32(v, v, cap);
+        tanh(v);
+        mul.rn.f32(v, v, cap);
+        st.global.f32([at], v);
+    }
+}
