@@ -542,7 +542,7 @@ fn mix(
     queries: usize,
     tokens: usize,
 ) -> Done {
-    let (g, n, t, qs) = (grid([1, queries, tokens], [256, 1, 1]), n as u32, tokens as u32, queries as u32);
+    let (g, n, t, qs) = (grid([1, queries, tokens], [512, 1, 1]), (n / 4) as u32, tokens as u32, queries as u32);
     let v = &k.vector;
     match s {
         1 => v.mix::<1>(g, stack, q, out, n, t, qs)?,

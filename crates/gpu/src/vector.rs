@@ -150,19 +150,20 @@ pub mod kernels {
 
     /// `out`, the mix of the `S` states of `stack` by query `ctaid.y` of `q`, for token `ctaid.z` of `tokens`: state
     /// `j` of the token is row `j * tokens + ctaid.z` of `stack`, the query's output row `ctaid.y * tokens + ctaid.z`
-    /// of `out`, of `n` floats each.
+    /// of `out`, of `quads` runs of 4 floats each. A thread takes runs `tid.x` and every `ntid.x` after, of a block of
+    /// whole warps, 512 threads at most, so that a block of 512 reads a row of 2304 floats in two rounds.
     #[instances(1, 2, 3, 4, 5, 6)]
     pub extern "ptx-kernel" fn mix<const S: usize>(
         stack: *const f32,
         q: *const f32,
         out: *mut f32,
-        n: u32,
+        quads: u32,
         tokens: u32,
         queries: u32,
     ) {
-        let sums: shared<[f32; 3072]>;
+        let sums: shared<[f32; 6144]>;
         let (t, s, i, e, token, query, row, base, mine): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
-        let (v, w): (f32, f32);
+        let v: f32;
         let (at, at_q): (u64, u64);
         let past: pred;
         mov.u32(t, tid.x);
@@ -184,70 +185,84 @@ pub mod kernels {
         }
         mov.u32(i, t);
         label(sums_of);
-        setp.ge.u32(past, i, n);
+        setp.ge.u32(past, i, quads);
         if past {
             bra(summed);
         }
-        mad.lo.u32(e, query, n, i);
-        mad.wide.u32(at_q, e, 4, q);
-        ld.global.nc.f32(w, [at_q]);
+        let (w, x): ([f32; 4], [f32; 4]);
+        mad.lo.u32(e, query, quads, i);
+        mad.wide.u32(at_q, e, 16, q);
+        ld.global.nc.v4.f32((w[0], w[1], w[2], w[3]), [at_q]);
         for j in 0..S {
             mad.lo.u32(row, tokens, j as u32, token);
-            mad.lo.u32(e, row, n, i);
-            mad.wide.u32(at, e, 4, stack);
-            ld.global.nc.f32(v, [at]);
-            fma.rn.f32(ss[j], v, v, ss[j]);
-            fma.rn.f32(dq[j], v, w, dq[j]);
+            mad.lo.u32(e, row, quads, i);
+            mad.wide.u32(at, e, 16, stack);
+            ld.global.nc.v4.f32((x[0], x[1], x[2], x[3]), [at]);
+            for u in 0..4 {
+                fma.rn.f32(ss[j], x[u], x[u], ss[j]);
+                fma.rn.f32(dq[j], x[u], w[u], dq[j]);
+            }
         }
         add.u32(i, i, s);
         bra(sums_of);
         label(summed);
-        // Each thread's sums in words of its own, 256 a sum; then the first lane's of each of the 8 warps.
+        // Each thread's sums in words of its own, 512 a sum; then the first lane's of each warp, 16 at most.
         mov.u32(base, sums);
-        mad.lo.u32(mine, t, 4, base);
         for j in 0..S {
             warp_sum(ss[j]);
             warp_sum(dq[j]);
         }
-        setp.ge.u32(past, t, 256);
+        setp.ge.u32(past, t, 512);
         if past {
             bra(stored);
         }
+        mad.lo.u32(mine, t, 4, base);
         for j in 0..S {
-            st.shared.f32([mine + 2048 * j], ss[j]);
-            st.shared.f32([mine + 2048 * j + 1024], dq[j]);
+            st.shared.f32([mine + 4096 * j], ss[j]);
+            st.shared.f32([mine + 4096 * j + 2048], dq[j]);
         }
         label(stored);
         bar.sync(0);
         for j in 0..S {
             mov.f32(ss[j], 0.0);
             mov.f32(dq[j], 0.0);
-            for k in 0..8 {
-                ld.shared.f32(v, [base + 2048 * j + 128 * k]);
-                add.rn.f32(ss[j], ss[j], v);
-                ld.shared.f32(v, [base + 2048 * j + 1024 + 128 * k]);
-                add.rn.f32(dq[j], dq[j], v);
+            for k in 0..16 {
+                let has: pred;
+                setp.lt.u32(has, 32 * k as u32, s);
+                if has {
+                    ld.shared.f32(v, [base + 4096 * j + 128 * k]);
+                    add.rn.f32(ss[j], ss[j], v);
+                    ld.shared.f32(v, [base + 4096 * j + 2048 + 128 * k]);
+                    add.rn.f32(dq[j], dq[j], v);
+                }
             }
         }
+        let n: u32;
+        shl.b32(n, quads, 2);
         mix_weights::<S>(c, ss, dq, n);
         mov.u32(i, t);
         label(mixed);
-        setp.ge.u32(past, i, n);
+        setp.ge.u32(past, i, quads);
         if past {
             bra(done);
         }
-        mov.f32(w, 0.0);
+        let y: [f32; 4];
+        for u in 0..4 {
+            mov.f32(y[u], 0.0);
+        }
         for j in 0..S {
             mad.lo.u32(row, tokens, j as u32, token);
-            mad.lo.u32(e, row, n, i);
-            mad.wide.u32(at, e, 4, stack);
-            ld.global.nc.f32(v, [at]);
-            fma.rn.f32(w, c[j], v, w);
+            mad.lo.u32(e, row, quads, i);
+            mad.wide.u32(at, e, 16, stack);
+            ld.global.nc.v4.f32((x[0], x[1], x[2], x[3]), [at]);
+            for u in 0..4 {
+                fma.rn.f32(y[u], c[j], x[u], y[u]);
+            }
         }
         mad.lo.u32(row, query, tokens, token);
-        mad.lo.u32(e, row, n, i);
-        mad.wide.u32(at, e, 4, out);
-        st.global.f32([at], w);
+        mad.lo.u32(e, row, quads, i);
+        mad.wide.u32(at, e, 16, out);
+        st.global.v4.f32([at], (y[0], y[1], y[2], y[3]));
         add.u32(i, i, s);
         bra(mixed);
         label(done);
