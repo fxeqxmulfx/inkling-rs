@@ -89,6 +89,9 @@ struct Places {
 
 /// The places of `N` nodes. The thread that runs the graph takes a spare CPU of the last node, where it has one.
 fn places<const N: usize>() -> Result<Places> {
+    // A thread starts on the CPUs of the thread that starts it: a launch on no CPU in particular takes this one off the
+    // spare CPU that an engine before may have left it on, for the places' threads to start where they are put.
+    kernite_cpu::launch(kernite_cpu::Grid::new(1, 1), |_| ()).map_err(text)?;
     let mut nodes = nodes::<N>().map_err(text)?;
     let spare = nodes.last_mut().and_then(Node::spare);
     let e = kernite_graph_engine::Engine::on(nodes, kernite_cpu::SPIN).map_err(text)?;
