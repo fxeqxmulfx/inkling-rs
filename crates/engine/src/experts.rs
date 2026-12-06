@@ -1,10 +1,12 @@
 //! The routed experts of each layer: those that the GPU's cache holds, in its slots, as the checkpoint has them, and all
 //! of them at the CPU's NUMA nodes, each node a range of each expert's pairs, in ik-cpu's layout, for those that the
-//! cache does not hold. The cache holds the most used of each layer, as many as the memory of the GPU that the rest
-//! leaves: it gives the least used back as the caches of K and V grow, and takes them again, from the checkpoint, as
-//! they shrink.
+//! cache does not hold. The cache holds as many of each layer as the memory of the GPU that the rest leaves: it gives
+//! some back as the caches of K and V grow, and takes them again, from the checkpoint, as they shrink. The nodes count
+//! the experts the routing chooses, and the engine puts the most used in the cache in the place of the least.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ik_cpu::{Experts, Format, Source};
 use ik_model::checkpoint::{Checkpoint, Dtype};
@@ -133,28 +135,54 @@ impl Cached {
         })
     }
 
+    /// Writes expert `e`'s gate_up and down to slot `slot`, with what `fill` gives.
+    fn write(&mut self, hp: &Hp, slot: usize, e: usize, fill: &mut Fill) -> Result<()> {
+        let (n, nff) = (hp.n_embd, hp.n_ff_exp);
+        for (m, rows, k) in [(0, 2 * nff, n), (1, n, nff)] {
+            let [qw, sw] = self.format.row(k);
+            let (mut codes, mut scales) = (vec![0; rows * qw], vec![0; rows * sw]);
+            fill(e, m, &mut codes, &mut scales)?;
+            let bank = if m == 0 { &mut self.gate_up } else { &mut self.down };
+            bank.write(slot, &codes, &scales)?;
+        }
+        Ok(())
+    }
+
     /// Takes slots, so that it holds the first `slots` of its order, those that it did not, with what `fill` gives.
     pub fn grow(&mut self, hp: &Hp, slots: usize, fill: &mut Fill) -> Result<()> {
-        let (n, nff, slots) = (hp.n_embd, hp.n_ff_exp, slots.min(EXPERTS));
+        let slots = slots.min(EXPERTS);
         if slots <= self.slots {
             return Ok(());
         }
         let [gu, d] = self.each(hp);
         self.gate_up.resize(slots, gu)?;
         self.down.resize(slots, d)?;
-        for (m, rows, k) in [(0, 2 * nff, n), (1, n, nff)] {
-            let [qw, sw] = self.format.row(k);
-            let (mut codes, mut scales) = (vec![0; rows * qw], vec![0; rows * sw]);
-            for slot in self.slots..slots {
-                fill(self.order[slot], m, &mut codes, &mut scales)?;
-                let bank = if m == 0 { &mut self.gate_up } else { &mut self.down };
-                bank.write(slot, &codes, &scales)?;
-            }
-        }
         for slot in self.slots..slots {
+            self.write(hp, slot, self.order[slot], fill)?;
             self.held[self.order[slot]] = slot as u32;
         }
         self.slots = slots;
+        self.table.write(&self.held).map_err(text)
+    }
+
+    /// The swaps that put in the cache experts used more than some it holds, by `uses` of each, `most` at most, as
+    /// [`swaps`] chooses them.
+    pub fn swaps(&self, uses: &[u32; EXPERTS], most: usize) -> Vec<(usize, usize)> {
+        swaps(&self.order[..self.slots], &self.order[self.slots..], uses, most)
+    }
+
+    /// Puts expert `e`, which it does not hold, in the slot of expert `out`, which it holds, with what `fill` gives.
+    pub fn replace(&mut self, hp: &Hp, out: usize, e: usize, fill: &mut Fill) -> Result<()> {
+        let slot = self.held.get(out).map_or(NONE, |&s| s) as usize;
+        let at = self.order.iter().position(|&x| x == e);
+        let Some(at) = at.filter(|&at| at >= self.slots && slot < self.slots) else {
+            return Err(format!("expert {e} put in the place of {out}: the cache holds the first, or not the second"));
+        };
+        self.write(hp, slot, e, fill)?;
+        // The expert of a slot is the one at its place in the order.
+        self.order.swap(slot, at);
+        self.held[out] = NONE;
+        self.held[e] = slot as u32;
         self.table.write(&self.held).map_err(text)
     }
 
@@ -251,13 +279,47 @@ impl Checkpointed {
     }
 }
 
-/// A layer's experts, the most used first, by `counts` of each; in their order where it is none.
-pub fn order(counts: Option<&[u64]>) -> Vec<usize> {
-    let mut experts: Vec<usize> = (0..EXPERTS).collect();
-    if let Some(counts) = counts {
-        experts.sort_by_key(|&e| std::cmp::Reverse(counts.get(e).copied().unwrap_or(0)));
+/// The swaps that put experts used more than some of `held` in their slots, by `uses` of each, `most` at most: each of
+/// the most used of `others`, and the least used of `held`, whose slot it takes, where the first was used half again as
+/// often, and 4 times more, so that two used about as much are not swapped back and forth.
+fn swaps(held: &[usize], others: &[usize], uses: &[u32; EXPERTS], most: usize) -> Vec<(usize, usize)> {
+    let mut cold = held.to_vec();
+    cold.sort_by_key(|&e| uses[e]);
+    let mut hot = others.to_vec();
+    hot.sort_by_key(|&e| Reverse(uses[e]));
+    let more = |&(out, e): &(usize, usize)| uses[e] > uses[out] + uses[out] / 2 + 4;
+    cold.into_iter().zip(hot).take(most).take_while(more).collect()
+}
+
+/// How often the routing chose each expert of each layer, `[layers][128]`, which the nodes count as they are given it.
+pub struct Uses(Vec<[AtomicU32; EXPERTS]>);
+
+impl Uses {
+    /// No use of the experts of `layers` layers.
+    pub fn new(layers: usize) -> Uses {
+        Uses((0..layers).map(|_| std::array::from_fn(|_| AtomicU32::new(0))).collect())
     }
-    experts
+
+    /// Counts the choice of experts `ids` of layer `ip`.
+    pub fn add(&self, ip: usize, ids: &[u32]) {
+        for &id in ids {
+            if let Some(count) = self.0.get(ip).and_then(|l| l.get(id as usize)) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// How often each expert of layer `ip` was chosen.
+    pub fn of(&self, ip: usize) -> [u32; EXPERTS] {
+        std::array::from_fn(|e| self.0.get(ip).map_or(0, |l| l[e].load(Ordering::Relaxed)))
+    }
+
+    /// Halves each count, so that the choices of late count more than those of long ago.
+    pub fn halve(&self) {
+        for count in self.0.iter().flatten() {
+            count.store(count.load(Ordering::Relaxed) / 2, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The bytes that a slot of the cache takes of a layer of `format`.
@@ -314,12 +376,21 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_holds_the_most_used() {
-        let mut counts = vec![0; EXPERTS];
-        counts[7] = 9;
-        counts[3] = 5;
-        counts[100] = 7;
-        assert_eq!(order(Some(&counts))[..4], [7, 100, 3, 0]);
-        assert_eq!(order(None)[..2], [0, 1]);
+    fn the_most_used_take_the_slots_of_the_least_used_when_they_are_used_half_again_as_often() {
+        // The cache holds 0, 1, 2 and 50. Expert 9 is used far more than 1, the least used it holds, and takes its
+        // slot; 8 is used more than 2 and 50, the next, but not half again as often and 4 times more, and takes none.
+        let held = [0, 1, 2, 50];
+        let others: Vec<usize> = (3..EXPERTS).filter(|&e| e != 50).collect();
+        let mut uses = [0; EXPERTS];
+        (uses[0], uses[1], uses[2], uses[50], uses[9], uses[8]) = (100, 3, 40, 40, 90, 64);
+        assert_eq!(swaps(&held, &others, &uses, 8), [(1, 9)]);
+        uses[8] = 65;
+        assert_eq!(swaps(&held, &others, &uses, 8), [(1, 9), (2, 8)]);
+        assert_eq!(swaps(&held, &others, &uses, 1), [(1, 9)]);
+        // A few uses more than none are not enough, and a cache of all or of none swaps nothing.
+        let few = std::array::from_fn(|e| u32::from(e == 99) * 4);
+        assert_eq!(swaps(&held, &others, &few, 8), []);
+        assert_eq!(swaps(&[], &others, &uses, 8), []);
+        assert_eq!(swaps(&held, &[], &uses, 8), []);
     }
 }

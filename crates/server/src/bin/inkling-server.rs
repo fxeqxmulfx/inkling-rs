@@ -46,7 +46,6 @@ fn main() -> Result<(), String> {
         slots: arg(&a, "--slots").map(|v| v.parse().map_err(|_| format!("--slots {v}: not a number"))).transpose()?,
         reserve: num("--reserve", o.reserve >> 20)? << 20,
         batch: num("--batch", o.batch)?,
-        ..o
     };
     let ui = arg(&a, "--ui").map(PathBuf::from);
     let d = compact::Settings::default();

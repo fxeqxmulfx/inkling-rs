@@ -68,6 +68,8 @@ pub struct Given {
     pub at_nodes: Vec<Vec<Arc<Experts<Near<u8>>>>>,
     /// The embedding, BF16 `[vocab][n]`, which the host has.
     pub embed: Arc<Vec<u16>>,
+    /// How often the routing chose each expert, which the first node counts.
+    pub uses: Arc<experts::Uses>,
 }
 
 /// A visit of a layer, as the step's bookkeeping of the streams has it.
@@ -1056,7 +1058,8 @@ impl Memory {
         }
         // The cache's experts, in items that the host groups.
         let (beta, lb) = (hp.situ_beta, hp.situ_lb);
-        let (held, slots, cpu0) = (given.cached[ip].held.clone(), given.cached[ip].slots, cpus[0].0);
+        let (held, slots, cpu0, uses) =
+            (given.cached[ip].held.clone(), given.cached[ip].slots, cpus[0].0, given.uses.clone());
         let mut pairs = vec![];
         let access = (m.items_host.part_mut(..), m.toks_host.part_mut(..), m.rows_host.part_mut(..t * USED));
         cpu0.call(
@@ -1064,6 +1067,7 @@ impl Memory {
             (m.ids_host.part(..t * USED), access, m.count.part_mut(..)),
             move |(ids, groups, count)| -> Done {
                 let (items, toks, rows) = groups;
+                uses.add(ip, ids);
                 count[0] = group(ids, &held, items, toks, rows, &mut pairs)? as u32;
                 Ok(())
             },
@@ -1290,6 +1294,7 @@ impl Memory {
         // Each node's part of the others.
         for (p, &(place, threads)) in cpus.iter().enumerate() {
             let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].held.clone());
+            let uses = (p == 0).then(|| given.uses.clone());
             let (mut ordered, mut act) = (vec![0.0; n], vec![0.0; USED * node.pairs().len()]);
             let access = (
                 m.xn_host.part(..n),
@@ -1298,6 +1303,9 @@ impl Memory {
                 m.parts.part_mut(p * n..(p + 1) * n),
             );
             place.call(g, access, move |(xn, ids, wts, out)| -> Done {
+                if let Some(uses) = &uses {
+                    uses.add(ip, ids);
+                }
                 order(&[xn], &mut ordered);
                 let mut misses = [(0, 0.0); USED];
                 let mut count = 0;

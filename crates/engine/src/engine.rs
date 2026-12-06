@@ -11,7 +11,7 @@ use kernite_cuda::Cuda;
 use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
 use kernite_graph_engine::{Node, nodes};
 
-use crate::experts::{self, Cached};
+use crate::experts::{self, Cached, Uses};
 use crate::shape::{self, EXPERTS, T_MAX};
 use crate::step::{Given, Kernels, Memory, Saved, full_rows};
 use crate::text;
@@ -29,15 +29,13 @@ pub struct Options {
     pub reserve: usize,
     /// The most experts of a layer that the cache holds; as many as the GPU's memory holds, where none.
     pub slots: Option<usize>,
-    /// How often each expert of each layer was routed to, `[layers][128]`: the cache holds the most used of each layer.
-    pub counts: Option<Vec<Vec<u64>>>,
     /// The most tokens of a prompt that a step takes at once, a multiple of 16.
     pub batch: usize,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { ctx: 16384, nodes: None, reserve: 512 << 20, slots: None, counts: None, batch: 1024 }
+        Options { ctx: 16384, nodes: None, reserve: 512 << 20, slots: None, batch: 1024 }
     }
 }
 
@@ -61,7 +59,16 @@ pub struct Engine {
     ctx: usize,
     /// Where what is saved was saved, as [`Saved`] numbers them: the end of the last prompt, and the checkpoint.
     saved: [Option<usize>; 2],
+    /// The tokens since the cache of experts last took the most used, and how many times it has.
+    since: usize,
+    rounds: usize,
 }
+
+/// The tokens after which the cache of experts takes the most used that it does not hold.
+const SWAP_EVERY: usize = 64;
+
+/// The times it does that after which each count of the experts' use is halved: of each 4096 tokens.
+const HALVE_EVERY: usize = 4096 / SWAP_EVERY;
 
 /// The machine's NUMA nodes, as many as the system lists online.
 fn machine_nodes() -> usize {
@@ -123,8 +130,7 @@ impl Engine {
         let (mut cached, mut at_nodes) = (vec![], vec![]);
         for i in 0..hp.n_phys {
             let layer = experts::read(&ck, &hp, i)?;
-            let counts = options.counts.as_ref().and_then(|c| c.get(i)).map(Vec::as_slice);
-            let mut cache = Cached::new(&cuda, &hp, layer.format, &layer.factors, experts::order(counts))?;
+            let mut cache = Cached::new(&cuda, &hp, layer.format, &layer.factors, (0..EXPERTS).collect())?;
             let slots = free / hp.n_phys / cache.slot_bytes(&hp);
             cache.grow(&hp, slots.min(most), &mut |e, m, codes, scales| layer.fill(e, m, codes, scales))?;
             cached.push(cache);
@@ -138,10 +144,55 @@ impl Engine {
             cached: Rc::new(cached),
             at_nodes,
             embed: Arc::new(embed),
+            uses: Arc::new(Uses::new(hp.n_phys)),
         };
         memory.write(&mut graph, &given, gpu, &cpus, 1)?;
         let (written, tokens, ctx, saved, reserve) = (Some(1), vec![], options.ctx, [None, None], options.reserve);
-        Ok(Engine { hp, ck, reserve, most, graph, memory, given, gpu, cpus, written, tokens, ctx, saved })
+        let (since, rounds) = (0, 0);
+        Ok(Engine {
+            hp,
+            ck,
+            reserve,
+            most,
+            graph,
+            memory,
+            given,
+            gpu,
+            cpus,
+            written,
+            tokens,
+            ctx,
+            saved,
+            since,
+            rounds,
+        })
+    }
+
+    /// Puts in each layer's cache the most used experts that it does not hold, read from the checkpoint, in the slots
+    /// of the least used it holds, as [`Cached::swaps`] chooses them: one for each 64 tokens since the last time, 4 at
+    /// most, so that a prompt's batch, after which the GPU waits for the reads, takes a few.
+    fn swap(&mut self) -> Result<()> {
+        let most = (self.since / SWAP_EVERY).clamp(1, 4);
+        let uses = &self.given.uses;
+        let swaps: Vec<_> = self.given.cached.iter().enumerate().map(|(i, c)| c.swaps(&uses.of(i), most)).collect();
+        (self.since, self.rounds) = (0, self.rounds + 1);
+        if self.rounds.is_multiple_of(HALVE_EVERY) {
+            uses.halve();
+        }
+        if swaps.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        self.graph.clear();
+        self.written = None;
+        let (hp, ck) = (&self.hp, &self.ck);
+        let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
+        for (i, (c, swaps)) in cached.iter_mut().zip(swaps).enumerate() {
+            let format = c.format;
+            for (out, e) in swaps {
+                c.replace(hp, out, e, &mut |e, m, q, s| experts::fill(ck, hp, i, format, e, m, q, s))?;
+            }
+        }
+        Ok(())
     }
 
     /// The experts that the GPU's cache holds, of all the layers.
@@ -207,6 +258,10 @@ impl Engine {
         self.memory.want.host_mut(&self.graph).map_err(text)?[0] = u32::from(wanted);
         self.graph.run().map_err(text)?;
         self.tokens.extend_from_slice(tokens);
+        self.since += tokens.len();
+        if self.since >= SWAP_EVERY {
+            self.swap()?;
+        }
         Ok(())
     }
 
