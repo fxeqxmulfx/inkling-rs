@@ -136,9 +136,17 @@ fn norms(tokens: usize) -> Grid {
     grid([1, 1, tokens], [256, 1, 1])
 }
 
-/// The grid of a dense product of `rows` by `k`: a block for each 32 rows, of a warp for each 256 of `k`, 16 at most.
-fn rows_grid(rows: usize, k: usize) -> Grid {
-    grid([1, rows.div_ceil(32), 1], [32 * k.div_ceil(256).clamp(1, 16), 1, 1])
+/// The dense product of one token, `y = d x`, as [`gemv`](ik_gpu::dense::kernels) has it: of a block for each 2, 8 or
+/// 32 rows, as many as leave the GPU about 64 blocks at least, and of a warp for each 256 of `k`, 16 at most.
+fn gemv(k: &Kernels, d: &Dense, x: &impl Reads<f32>, y: &mut impl Writes<f32>) -> Done {
+    let (rows, quads) = (d.rows as u32, (d.k / 8) as u32);
+    let block = |r: usize| grid([1, d.rows.div_ceil(r), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
+    match d.rows {
+        4096.. => k.dense.gemv::<32>(block(32), &d.w, x, y, rows, quads)?,
+        512.. => k.dense.gemv::<8>(block(8), &d.w, x, y, rows, quads)?,
+        _ => k.dense.gemv::<2>(block(2), &d.w, x, y, rows, quads)?,
+    }
+    Ok(())
 }
 
 /// The rows of a full-attention slot's caches for a sequence of `len` tokens, of `ctx` at most: the sequence's, and the
@@ -523,7 +531,7 @@ fn mix(
 /// `gemm` of more.
 fn product(k: &Kernels, d: &Dense, x: &impl Reads<f32>, y: &mut impl Writes<f32>, tokens: usize) -> Done {
     match tokens {
-        1 => k.dense.gemv(rows_grid(d.rows, d.k), &d.w, x, y, d.rows as u32, (d.k / 8) as u32)?,
+        1 => gemv(k, d, x, y)?,
         _ => {
             let g = grid([d.rows.div_ceil(64), tokens.div_ceil(32), 1], [4, 8, 1]);
             k.prefill.gemm(g, &d.w, x, y, (d.rows / 4) as u32, (d.k / 2) as u32, tokens as u32)?
@@ -744,9 +752,8 @@ impl Memory {
             if want.first() == Some(&0) {
                 return Ok(());
             }
-            let u = &w.unembed;
-            k.dense.gemv(rows_grid(u.rows, u.k), &u.w, &x, &mut y, u.rows as u32, (u.k / 8) as u32)?;
-            Ok(k.vector.softcap(each(u.rows, 1), &mut y, u.rows as u32, cap)?)
+            gemv(&k, &w.unembed, &x, &mut y)?;
+            Ok(k.vector.softcap(each(w.unembed.rows, 1), &mut y, w.unembed.rows as u32, cap)?)
         });
         let c = given.cuda.clone();
         let access = (m.want.part(..), m.logits.part(..), m.logits_host.part_mut(..));
