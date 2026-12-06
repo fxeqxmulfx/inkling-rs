@@ -66,7 +66,7 @@ pub mod kernels {
     /// ctaid.x`; its most score `m` and sum `l = sum exp(s - m)` of each of the 3 heads go to the first 6 floats of the
     /// same row of `ml`, the 3 `m` first.
     pub extern "ptx-kernel" fn partials(
-        k: *const u32,
+        k: *const u16,
         v: *const u16,
         q: *const f32,
         bias: *const f32,
@@ -112,22 +112,20 @@ pub mod kernels {
         setp.lt.u32(valid, i, count);
         add.u32(row, row0, i);
         for r in 0..16 {
-            let w: [u32; 4];
+            let kh: [f16; 8];
             mad.lo.u32(e, row, quads, r as u32);
             mad.lo.u32(e, g, 16, e);
             mad.wide.u32(at, e, 16, k);
-            for j in 0..4 {
-                mov.u32(w[j], 0);
+            for j in 0..8 {
+                mov.b16(kh[j], 0);
             }
             if valid {
-                ld.global.nc.v4.u32((w[0], w[1], w[2], w[3]), [at]);
+                ld.global.nc.v4.b16((kh[0], kh[1], kh[2], kh[3]), [at]);
+                ld.global.nc.v4.b16((kh[4], kh[5], kh[6], kh[7]), [at + 8]);
             }
             let kf: [f32; 8];
-            for j in 0..4 {
-                let (lo, hi): (f16, f16);
-                mov.b32((lo, hi), w[j]);
-                cvt.f32.f16(kf[2 * j], lo);
-                cvt.f32.f16(kf[2 * j + 1], hi);
+            for j in 0..8 {
+                cvt.f32.f16(kf[j], kh[j]);
             }
             for h in 0..3 {
                 let qs: [f32; 8];
