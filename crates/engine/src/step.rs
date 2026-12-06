@@ -21,7 +21,7 @@ use kernite_graph::{Common, CpuPlace, Gpu, Graph, Mem, QueuePlace, Read};
 use kernite_graph_engine::Near;
 
 use crate::experts::{self, Bank, NONE};
-use crate::shape::{CHUNK, EXPERT_ROWS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, USED};
+use crate::shape::{CHUNK, EXPERT_ROWS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, T_MAX, USED};
 use crate::weights::Weights;
 use crate::{Result, text};
 
@@ -124,10 +124,26 @@ fn rows_grid(rows: usize) -> Grid {
     grid([1, rows.div_ceil(4 * 32), 1], [32, 4, 1])
 }
 
-/// The rows of the caches of slot `il`: a full-attention layer's hold the longest sequence, and a sliding-window
-/// layer's its window.
+/// The rows of the caches of a slot: a full-attention layer's hold the longest sequence, and a sliding-window layer's
+/// its window and a branch's tokens after it.
 fn cap(hp: &Hp, swa: bool, ctx: usize) -> usize {
-    if swa { hp.n_swa } else { ctx }
+    if swa { hp.n_swa + T_MAX } else { ctx }
+}
+
+/// What the engine saves of a sequence, to come back to: at the end of a prompt the rings of the convolutions and the
+/// sliding windows' rows, at a checkpoint the rings alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saved {
+    Prompt,
+    Checkpoint,
+}
+
+/// Writes to graph `g` a copy at `gpu`, by `cuda`, of part `from` of memory `a` to part `to` of `b`.
+macro_rules! copy {
+    ($g:expr, $gpu:expr, $cuda:expr, $a:expr, $from:expr, $b:expr, $to:expr) => {{
+        let c = $cuda.clone();
+        $gpu.call($g, ($a.part($from), $b.part_mut($to)), move |(f, mut t)| -> Done { Ok(c.copy(&mut t, &f)?) });
+    }};
 }
 
 /// The step's memory: the GPU's buffers, and what the host has.
@@ -173,11 +189,20 @@ pub struct Memory {
     /// of K and V, `[slots][2][1024][4]`, and of the attention's output and the experts', `[slots][2][n][4]`.
     cache: Mem<Buffer<u16>>,
     at: Vec<usize>,
+    /// The rows of each slot's caches, and the slots of a sliding window.
+    caps: Vec<usize>,
+    swa: Vec<usize>,
     rings_kv: Mem<Buffer<f32>>,
     rings_n: Mem<Buffer<f32>>,
-    /// The token and its position, which the host writes before a run.
+    /// The token and its position, and whether its logits are wanted, which the host writes before a run.
     pub token: Mem<[u32]>,
     pub pos: Mem<[u32]>,
+    pub want: Mem<[u32]>,
+    /// What is saved of the sequence, as [`Saved`] numbers them: the rings, and the sliding windows' rows at the end of
+    /// the prompt, `[slots of a window][2][window][1024]`.
+    saved_kv: [Mem<Common<f32>>; 2],
+    saved_n: [Mem<Common<f32>>; 2],
+    windows: Mem<Common<u16>>,
     /// The token's embedding, which a node's thread writes; what the nodes are given of the experts' input, the
     /// experts and their weights, and the parts that they give, `[nodes][n]`; and the logits, `[vocab]`.
     embedded: Mem<Common<f32>>,
@@ -204,15 +229,20 @@ impl Memory {
             let st = hp.schedule().into_iter().find(|st| st.il == il);
             st.is_none_or(|st| hp.is_swa[st.ip])
         };
-        let mut at = vec![];
+        let (mut at, mut caps, mut swa) = (vec![], vec![], vec![]);
         let mut cache_len = 0;
         let mut chunks = 1;
         for il in 0..slots {
             let cap = cap(hp, swa_of(il), ctx);
             at.push(cache_len);
+            caps.push(cap);
+            if swa_of(il) {
+                swa.push(il);
+            }
             cache_len += 2 * cap * KV;
             chunks = chunks.max(cap.div_ceil(CHUNK) + 1);
         }
+        let windows = Common::<u16>::new(Some(cuda), (swa.len() * 2 * hp.n_swa * KV).max(1)).map_err(text)?;
         let extent = w.layers.iter().map(|l| l.extent).max().unwrap_or(1);
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
@@ -248,10 +278,16 @@ impl Memory {
             logits: buffer(g, hp.n_vocab_padded)?,
             cache: g.memory(Box::new(cuda.alloc::<u16>(cache_len).map_err(text)?)).map_err(text)?,
             at,
+            caps,
+            swa,
             rings_kv: buffer(g, slots * 2 * KV * 4)?,
             rings_n: buffer(g, slots * 2 * n * 4)?,
             token: g.memory(vec![0u32]).map_err(text)?,
             pos: g.memory(vec![0u32]).map_err(text)?,
+            want: g.memory(vec![1u32]).map_err(text)?,
+            saved_kv: [common(g, slots * 2 * KV * 4)?, common(g, slots * 2 * KV * 4)?],
+            saved_n: [common(g, slots * 2 * n * 4)?, common(g, slots * 2 * n * 4)?],
+            windows: g.memory(Box::new(windows)).map_err(text)?,
             embedded: common(g, n)?,
             xn_host: common(g, n)?,
             ids_host: g.memory(Box::new(Common::<u32>::new(Some(cuda), USED).map_err(text)?)).map_err(text)?,
@@ -479,14 +515,22 @@ impl Memory {
         gpu.call(g, (m.out.part(..), m.onorm.part_mut(..)), move |(x, mut y)| -> Done {
             Ok(k.vector.rms_norm(grid([1, 1, 1], [256, 1, 1]), &x, &w.out_norm, &mut y, n32, 1, eps)?)
         });
+        // A step of a prompt but its last makes no logits.
         let (k, w, cap) = (given.kernels.clone(), given.weights.clone(), hp.softcap);
-        gpu.call(g, (m.onorm.part(..), m.logits.part_mut(..)), move |(x, mut y)| -> Done {
+        gpu.call(g, (m.want.part(..), m.onorm.part(..), m.logits.part_mut(..)), move |(want, x, mut y)| -> Done {
+            if want.first() == Some(&0) {
+                return Ok(());
+            }
             let u = &w.unembed;
             k.dense.gemv(rows_grid(u.rows), &u.w, &x, &mut y, u.rows as u32, (u.k / 8) as u32)?;
             Ok(k.vector.softcap(each(u.rows), &mut y, u.rows as u32, cap)?)
         });
         let c = given.cuda.clone();
-        gpu.call(g, (m.logits.part(..), m.logits_host.part_mut(..)), move |(from, mut to)| -> Done {
+        let access = (m.want.part(..), m.logits.part(..), m.logits_host.part_mut(..));
+        gpu.call(g, access, move |(want, from, mut to)| -> Done {
+            if want.first() == Some(&0) {
+                return Ok(());
+            }
             Ok(c.copy(&mut to, &from)?)
         });
         Ok(())
@@ -794,6 +838,50 @@ impl Memory {
             Ok(())
         });
         Ok(())
+    }
+
+    /// Writes to `g` the copies that save what `saved` is of the sequence at `pos`, or with `back` that bring it back.
+    pub fn save(
+        &mut self,
+        g: &mut Graph<'static>,
+        given: &Given,
+        gpu: QueuePlace<Gpu>,
+        saved: Saved,
+        pos: usize,
+        back: bool,
+    ) {
+        let m = self;
+        let (cuda, which, window) = (&given.cuda, saved as usize, given.hp.n_swa);
+        match back {
+            true => {
+                copy!(g, gpu, cuda, m.saved_kv[which], .., m.rings_kv, ..);
+                copy!(g, gpu, cuda, m.saved_n[which], .., m.rings_n, ..);
+            }
+            false => {
+                copy!(g, gpu, cuda, m.rings_kv, .., m.saved_kv[which], ..);
+                copy!(g, gpu, cuda, m.rings_n, .., m.saved_n[which], ..);
+            }
+        }
+        if saved == Saved::Checkpoint || pos == 0 {
+            return;
+        }
+        // The rows of each window that the token at `pos` reads, but its own: those of the keys of the token before.
+        for (k, &il) in m.swa.iter().enumerate() {
+            let cap = m.caps[il];
+            let mut done = 0;
+            for (row, count, _, _) in keys(pos - 1, cap, window).0.into_iter().filter(|l| l.1 > 0) {
+                for values in 0..2 {
+                    let live = m.at[il] + (values * cap + row) * KV;
+                    let kept = ((2 * k + values) * window + done) * KV;
+                    let (live, kept) = (live..live + count * KV, kept..kept + count * KV);
+                    match back {
+                        true => copy!(g, gpu, cuda, m.windows, kept, m.cache, live),
+                        false => copy!(g, gpu, cuda, m.cache, live, m.windows, kept),
+                    }
+                }
+                done += count;
+            }
+        }
     }
 
     /// Controller `c` of layer `ip`'s visit: of the input `cur` and its message, into row `c` of `ctl`.

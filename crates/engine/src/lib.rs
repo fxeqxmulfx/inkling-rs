@@ -10,9 +10,7 @@ mod synthetic;
 mod weights;
 
 pub use engine::{Engine, Options};
-
-/// What the engine's calls give: an error's words.
-pub type Result<T> = std::result::Result<T, String>;
+pub use ik_model::decoder::{Decoder, Result};
 
 /// The words of an error.
 fn text(error: impl std::fmt::Display) -> String {

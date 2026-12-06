@@ -344,8 +344,9 @@ impl Drop for Scratch {
 
 #[cfg(test)]
 mod tests {
+    use ik_model::Decoder;
     use ik_model::checkpoint::Checkpoint;
-    use ik_model::reference::{Model, Sequence, situ};
+    use ik_model::reference::{Model, Run, situ};
 
     use super::*;
     use crate::shape::{self, USED};
@@ -395,8 +396,34 @@ mod tests {
         }
     }
 
-    /// The engine's logits of a sequence are the reference's: with the experts on the GPU, on the nodes, and on both;
-    /// and again after a reset. It runs where a GPU is.
+    /// The logits of a server's operations on a sequence of `d`: prompts that go on from the sequence, or from the end
+    /// of the last prompt, or start again; a branch and the checkpoint it comes back to; a rollback; a reset.
+    fn script(d: &mut dyn Decoder) -> Vec<Vec<f32>> {
+        let mut out = vec![];
+        let feed = |d: &mut dyn Decoder, prompt: &[u32], reuse: usize| {
+            let (logits, reused) = d.feed(prompt, &mut |_, _| {}).unwrap();
+            assert_eq!(reused, reuse, "{prompt:?}");
+            logits
+        };
+        out.push(feed(d, &[3, 17, 42, 3], 0));
+        out.extend([9, 49].map(|t| d.decode(t).unwrap()));
+        out.push(feed(d, &[3, 17, 42, 3, 9, 49, 0, 21], 6));
+        out.push(d.decode(5).unwrap());
+        out.push(feed(d, &[3, 17, 42, 3, 9, 49, 0, 21, 8, 8], 8));
+        d.checkpoint().unwrap();
+        out.push(d.extend(&[1, 2, 3], &mut |_| {}).unwrap());
+        d.back_to_checkpoint().unwrap();
+        out.push(d.decode(7).unwrap());
+        assert_eq!(d.rollback(0).unwrap(), 10);
+        out.push(d.decode(6).unwrap());
+        d.reset().unwrap();
+        out.push(feed(d, &[21, 3], 0));
+        assert_eq!(d.tokens(), [21, 3]);
+        out
+    }
+
+    /// The engine's logits of a server's operations are the reference's: with the experts on the GPU, on the nodes,
+    /// and on both. It runs where a GPU is.
     #[test]
     fn the_engine_gives_the_references_logits() {
         if kernite_cuda::Cuda::new().is_err() {
@@ -406,20 +433,28 @@ mod tests {
         let s = Synthetic::new(11);
         let dir = Scratch::new("engine");
         s.write(&dir.0).unwrap();
-        let model = Model { hp: s.hp.clone(), w: &s.weights };
-        let tokens = [3, 17, 42, 3, 9, 49, 0, 21];
+        let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 64));
         for (nodes, slots) in [(1, None), (2, Some(0)), (2, Some(40))] {
             let options = Options { ctx: 64, nodes: Some(nodes), slots, ..Options::default() };
-            let mut engine = Engine::load(&dir.0, &options).unwrap();
-            for _ in 0..2 {
-                let mut seq = Sequence::new(&s.hp);
-                for (p, &token) in tokens.iter().enumerate() {
-                    let want = model.step(&mut seq, token);
-                    let (worst, most) = apart(engine.step(token).unwrap(), &want);
-                    assert!(worst <= 2e-3 * most.max(1.0), "{nodes} nodes, {slots:?} slots, token {p}: {worst} apart");
-                }
-                engine.reset();
+            let got = script(&mut Engine::load(&dir.0, &options).unwrap());
+            for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+                let (worst, most) = apart(got, want);
+                assert!(worst <= 2e-3 * most.max(1.0), "{nodes} nodes, {slots:?} slots, logits {k}: {worst} apart");
             }
         }
+    }
+
+    /// The reference's decoder goes back as it starts again: its script's logits are those of the same tokens fed
+    /// to a new sequence.
+    #[test]
+    fn the_references_saves_are_its_sequence_again() {
+        let s = Synthetic::new(3);
+        let model = || Model { hp: s.hp.clone(), w: &s.weights };
+        let got = script(&mut Run::new(model(), 64));
+        let fresh = |tokens: &[u32]| Run::new(model(), 64).extend(tokens, &mut |_| {}).unwrap();
+        assert_eq!(got[5], fresh(&[3, 17, 42, 3, 9, 49, 0, 21, 8, 8]));
+        assert_eq!(got[7], fresh(&[3, 17, 42, 3, 9, 49, 0, 21, 8, 8, 7]));
+        assert_eq!(got[8], fresh(&[3, 17, 42, 3, 9, 49, 0, 21, 8, 8, 6]));
+        assert_eq!(got[9], fresh(&[21, 3]));
     }
 }

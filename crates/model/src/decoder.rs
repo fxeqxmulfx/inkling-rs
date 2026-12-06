@@ -1,0 +1,82 @@
+//! What a server needs of an engine: a sequence of tokens that each token fed joins, which gives the logits of the
+//! token after, and goes back to the end of the last prompt, or to a checkpoint.
+
+/// What an engine's calls give: an error's words.
+pub type Result<T> = std::result::Result<T, String>;
+
+/// A model's sequence of tokens.
+pub trait Decoder {
+    /// The tokens of the sequence.
+    fn tokens(&self) -> &[u32];
+
+    /// The most tokens of a sequence.
+    fn n_ctx(&self) -> usize;
+
+    /// The logits after `token`, which joins the sequence.
+    fn decode(&mut self, token: u32) -> Result<Vec<f32>>;
+
+    /// Feeds `prompt`, from what of it the sequence has: the logits after its last token, and how many of its tokens
+    /// the sequence had. `progress(fed, reused)` as the tokens come, `fed` the sequence's tokens. The end of the prompt
+    /// is what [`rollback`](Decoder::rollback) goes back to.
+    fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize)>;
+
+    /// Appends `tokens` to the sequence: the logits after the last, none where there are none. `progress(fed)` as
+    /// they come.
+    fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>>;
+
+    /// The end of the last prompt fed, which [`rollback`](Decoder::rollback) goes back to, while the sequence has it.
+    fn snapshot_pos(&self) -> Option<usize>;
+
+    /// Goes back to the end of the last prompt, before `upcoming` tokens: that position.
+    fn rollback(&mut self, upcoming: usize) -> Result<usize>;
+
+    /// Marks the end of the sequence, to come back to after a branch.
+    fn checkpoint(&mut self) -> Result<()>;
+
+    /// Goes back to the checkpoint, dropping the branch after it.
+    fn back_to_checkpoint(&mut self) -> Result<()>;
+
+    /// Starts a new sequence.
+    fn reset(&mut self) -> Result<()>;
+}
+
+/// What of a prompt a sequence of `tokens` has, whose last prompt ended at `saved`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reuse {
+    /// All its tokens: the prompt goes on from them.
+    All,
+    /// Those up to the end of the last prompt, which the sequence goes back to.
+    Saved(usize),
+    /// None: the sequence starts again.
+    None,
+}
+
+impl Reuse {
+    /// What of `prompt` a sequence of `tokens` has, whose last prompt ended at `saved`: it feeds one token at least.
+    pub fn of(tokens: &[u32], saved: Option<usize>, prompt: &[u32]) -> Reuse {
+        if prompt.len() > tokens.len() && prompt.starts_with(tokens) {
+            Reuse::All
+        } else if let Some(p) = saved.filter(|&p| p < prompt.len() && p <= tokens.len() && prompt[..p] == tokens[..p]) {
+            Reuse::Saved(p)
+        } else {
+            Reuse::None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_reuses_the_sequence_or_the_last_prompt() {
+        assert_eq!(Reuse::of(&[1, 2], Some(2), &[1, 2, 3]), Reuse::All);
+        // The answer after the last prompt is not this prompt's.
+        assert_eq!(Reuse::of(&[1, 2, 7, 8], Some(2), &[1, 2, 3]), Reuse::Saved(2));
+        // A prompt that the sequence has all of feeds its last token again.
+        assert_eq!(Reuse::of(&[1, 2, 3], Some(3), &[1, 2, 3]), Reuse::None);
+        assert_eq!(Reuse::of(&[1, 2, 3], Some(2), &[1, 2, 3]), Reuse::Saved(2));
+        assert_eq!(Reuse::of(&[1, 2, 7], Some(2), &[1, 5, 3]), Reuse::None);
+        assert_eq!(Reuse::of(&[], None, &[4]), Reuse::All);
+    }
+}

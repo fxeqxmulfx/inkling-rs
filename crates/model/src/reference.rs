@@ -25,6 +25,7 @@
 //!   goes through a short convolution and onto the stream.
 
 use crate::config::{Hp, Step};
+use crate::decoder::{Decoder, Reuse};
 
 /// A matrix of f32, `rows` of `cols`.
 #[derive(Clone, Debug)]
@@ -191,6 +192,104 @@ impl Sequence {
             values: vec![],
         };
         Sequence { slots: vec![slot; hp.n_slots()], pos: 0 }
+    }
+}
+
+/// The reference as a [`Decoder`]: a model's sequence, whose saves are copies of it.
+pub struct Run<'w> {
+    pub model: Model<'w>,
+    seq: Sequence,
+    tokens: Vec<u32>,
+    ctx: usize,
+    /// The end of the last prompt and the checkpoint, each its position and the sequence there.
+    saved: [Option<(usize, Sequence)>; 2],
+}
+
+impl<'w> Run<'w> {
+    /// A sequence of `model` of `ctx` tokens at most.
+    pub fn new(model: Model<'w>, ctx: usize) -> Run<'w> {
+        let seq = Sequence::new(&model.hp);
+        Run { model, seq, tokens: vec![], ctx, saved: [None, None] }
+    }
+
+    /// Goes back to `saved`: the sequence and its tokens there, and of what is saved past them, nothing.
+    fn back(&mut self, (p, seq): (usize, Sequence)) {
+        self.seq = seq;
+        self.tokens.truncate(p);
+        for s in &mut self.saved {
+            if s.as_ref().is_some_and(|s| s.0 > p) {
+                *s = None;
+            }
+        }
+    }
+}
+
+impl Decoder for Run<'_> {
+    fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    fn n_ctx(&self) -> usize {
+        self.ctx
+    }
+
+    fn decode(&mut self, token: u32) -> Result<Vec<f32>, String> {
+        if self.tokens.len() >= self.ctx {
+            return Err(format!("the sequence has {} tokens, the most it may", self.ctx));
+        }
+        self.tokens.push(token);
+        Ok(self.model.step(&mut self.seq, token))
+    }
+
+    fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize), String> {
+        match Reuse::of(&self.tokens, self.saved[0].as_ref().map(|s| s.0), prompt) {
+            Reuse::All => {}
+            Reuse::Saved(_) => self.back(self.saved[0].clone().ok_or("no prompt saved")?),
+            Reuse::None => self.reset()?,
+        }
+        let reused = self.tokens.len();
+        let logits = self.extend(&prompt[reused..], &mut |fed| progress(fed, reused))?;
+        self.saved[0] = Some((self.tokens.len(), self.seq.clone()));
+        Ok((logits, reused))
+    }
+
+    fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>, String> {
+        let mut logits = vec![];
+        for &t in tokens {
+            logits = self.decode(t)?;
+            progress(self.tokens.len());
+        }
+        Ok(logits)
+    }
+
+    fn snapshot_pos(&self) -> Option<usize> {
+        self.saved[0].as_ref().map(|s| s.0)
+    }
+
+    fn rollback(&mut self, _upcoming: usize) -> Result<usize, String> {
+        let saved = self.saved[0].clone().ok_or("no prompt to roll back to")?;
+        let p = saved.0;
+        self.back(saved);
+        self.saved[1] = None;
+        Ok(p)
+    }
+
+    fn checkpoint(&mut self) -> Result<(), String> {
+        self.saved[1] = Some((self.tokens.len(), self.seq.clone()));
+        Ok(())
+    }
+
+    fn back_to_checkpoint(&mut self) -> Result<(), String> {
+        let saved = self.saved[1].take().ok_or("no checkpoint")?;
+        self.back(saved);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.seq = Sequence::new(&self.model.hp);
+        self.tokens.clear();
+        self.saved = [None, None];
+        Ok(())
     }
 }
 

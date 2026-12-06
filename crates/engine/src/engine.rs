@@ -6,15 +6,16 @@ use std::sync::Arc;
 
 use ik_model::checkpoint::Checkpoint;
 use ik_model::config::Hp;
+use ik_model::decoder::{Decoder, Result, Reuse};
 use kernite_cuda::Cuda;
-use kernite_graph::{CpuPlace, Gpu, Graph};
+use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
 use kernite_graph_engine::{Node, nodes};
 
 use crate::experts;
-use crate::shape::{self, EXPERTS};
-use crate::step::{Given, Kernels, Memory};
+use crate::shape::{self, EXPERTS, T_MAX};
+use crate::step::{Given, Kernels, Memory, Saved};
+use crate::text;
 use crate::weights::Loader;
-use crate::{Result, text};
 
 /// How the engine is made.
 #[derive(Clone, Debug)]
@@ -37,14 +38,21 @@ impl Default for Options {
     }
 }
 
-/// The engine of a sequence: a step gives the logits after a token, which joins the sequence.
+/// The engine of a sequence, a [`Decoder`]: a token fed gives the logits of the next, and joins the sequence.
 pub struct Engine {
     pub hp: Hp,
     graph: Graph<'static>,
     memory: Memory,
+    given: Given,
+    gpu: QueuePlace<Gpu>,
+    cpus: Vec<(CpuPlace, usize)>,
+    /// Whether the graph has the step's calls: a save or its restore has others for a run.
+    written: bool,
     /// The tokens of the sequence, and the most it may have.
-    pos: usize,
+    tokens: Vec<u32>,
     ctx: usize,
+    /// Where what is saved was saved, as [`Saved`] numbers them: the end of the last prompt, and the checkpoint.
+    saved: [Option<usize>; 2],
 }
 
 /// The machine's NUMA nodes, as many as the system lists online.
@@ -123,30 +131,123 @@ impl Engine {
             ctx: options.ctx,
         };
         memory.write(&mut graph, &given, gpu, &cpus)?;
-        Ok(Engine { hp, graph, memory, pos: 0, ctx: options.ctx })
+        let (written, tokens, ctx, saved) = (true, vec![], options.ctx, [None, None]);
+        Ok(Engine { hp, graph, memory, given, gpu, cpus, written, tokens, ctx, saved })
     }
 
-    /// The logits after `token`, which joins the sequence: the vocabulary's, of the padded rows none.
-    pub fn step(&mut self, token: u32) -> Result<&[f32]> {
-        if self.pos >= self.ctx {
+    /// The step of `token`, which joins the sequence; its logits where they are `wanted`.
+    fn step(&mut self, token: u32, wanted: bool) -> Result<()> {
+        let pos = self.tokens.len();
+        if pos >= self.ctx {
             return Err(format!("the sequence has {} tokens, the most the engine was made for", self.ctx));
         }
+        if !self.written {
+            self.memory.write(&mut self.graph, &self.given, self.gpu, &self.cpus)?;
+            self.written = true;
+        }
         self.memory.token.host_mut(&self.graph).map_err(text)?[0] = token;
-        self.memory.pos.host_mut(&self.graph).map_err(text)?[0] = self.pos as u32;
+        self.memory.pos.host_mut(&self.graph).map_err(text)?[0] = pos as u32;
+        self.memory.want.host_mut(&self.graph).map_err(text)?[0] = u32::from(wanted);
         self.graph.run().map_err(text)?;
-        self.pos += 1;
-        let logits = self.memory.logits_host.host(&self.graph).map_err(text)?;
-        Ok(&logits[..self.hp.n_vocab])
+        self.tokens.push(token);
+        Ok(())
     }
 
-    /// The tokens of the sequence.
-    pub fn pos(&self) -> usize {
-        self.pos
+    /// Saves what `saved` is of the sequence, or with `back` brings it back, at `pos`, in a run of its own.
+    fn save(&mut self, saved: Saved, pos: usize, back: bool) -> Result<()> {
+        self.graph.clear();
+        self.written = false;
+        self.memory.save(&mut self.graph, &self.given, self.gpu, saved, pos, back);
+        self.graph.run().map_err(text)?;
+        self.graph.clear();
+        Ok(())
+    }
+
+    /// Goes back to what `saved` is, at `pos`: of what is saved past it, nothing.
+    fn back(&mut self, saved: Saved, pos: usize) -> Result<()> {
+        self.save(saved, pos, true)?;
+        self.tokens.truncate(pos);
+        for s in &mut self.saved {
+            *s = s.filter(|&s| s <= pos);
+        }
+        Ok(())
+    }
+}
+
+impl Decoder for Engine {
+    fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    fn n_ctx(&self) -> usize {
+        self.ctx
+    }
+
+    fn decode(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.extend(&[token], &mut |_| {})
+    }
+
+    fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize)> {
+        match Reuse::of(&self.tokens, self.saved[0], prompt) {
+            Reuse::All => {}
+            Reuse::Saved(p) => {
+                self.back(Saved::Prompt, p)?;
+                self.saved[1] = None;
+            }
+            Reuse::None => self.reset()?,
+        }
+        let reused = self.tokens.len();
+        let logits = self.extend(&prompt[reused..], &mut |fed| progress(fed, reused))?;
+        let end = self.tokens.len();
+        self.save(Saved::Prompt, end, false)?;
+        self.saved[0] = Some(end);
+        Ok((logits, reused))
+    }
+
+    fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
+        for (k, &token) in tokens.iter().enumerate() {
+            self.step(token, k + 1 == tokens.len())?;
+            progress(self.tokens.len());
+        }
+        if tokens.is_empty() {
+            return Ok(vec![]);
+        }
+        let logits = self.memory.logits_host.host(&self.graph).map_err(text)?;
+        Ok(logits[..self.hp.n_vocab].to_vec())
+    }
+
+    fn snapshot_pos(&self) -> Option<usize> {
+        self.saved[0]
+    }
+
+    fn rollback(&mut self, _upcoming: usize) -> Result<usize> {
+        let p = self.saved[0].ok_or("no prompt to roll back to")?;
+        self.back(Saved::Prompt, p)?;
+        self.saved[1] = None;
+        Ok(p)
+    }
+
+    fn checkpoint(&mut self) -> Result<()> {
+        let end = self.tokens.len();
+        self.save(Saved::Checkpoint, end, false)?;
+        self.saved[1] = Some(end);
+        Ok(())
+    }
+
+    fn back_to_checkpoint(&mut self) -> Result<()> {
+        let c = self.saved[1].take().ok_or("no checkpoint")?;
+        let branch = self.tokens.len() - c;
+        if branch > T_MAX {
+            return Err(format!("a branch of {branch} tokens; the engine comes back from {T_MAX} at most"));
+        }
+        self.back(Saved::Checkpoint, c)
     }
 
     /// Starts a new sequence: its first step sets the rings of the convolutions to 0, and the caches' rows are written
     /// before they are read.
-    pub fn reset(&mut self) {
-        self.pos = 0;
+    fn reset(&mut self) -> Result<()> {
+        self.tokens.clear();
+        self.saved = [None, None];
+        Ok(())
     }
 }
