@@ -7,9 +7,7 @@ description = "CPU kernels of the Inkling-2-Mini engine, safe kernels of kernite
 
 [dependencies]
 kernite-macros.workspace = true
-
-[dev-dependencies]
-ik-model = { path = "../model" }
+kernite-cpu.workspace = true
 
 [lints]
 workspace = true
