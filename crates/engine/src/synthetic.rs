@@ -1,0 +1,425 @@
+//! A checkpoint of the engine's shape made from a seed, for tests: the reference's weights as a checkpoint holds them,
+//! the matrices in BF16 and the experts in NVFP4 or MXFP8, and its files. The reference's weights are then those that
+//! the checkpoint holds, so that the engine's logits are the reference's but for the order of the sums.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use ik_cpu::{Format, mxfp8, nvfp4};
+use ik_model::config::Hp;
+use ik_model::reference::{Expert, Mat, Numbers, Weights};
+
+/// The denominator of an NVFP4 matrix's factor, as ModelOpt has it: the largest E2M1 times the largest E4M3.
+const DENOMINATOR: f32 = 6.0 * 448.0;
+
+/// A model of the engine's shape at small sizes: 4 layers, the middle 2 the loop's core, which runs three times, in
+/// blocks of 2; layers 0 and 2 of full attention, 1 and 3 of a sliding window; experts of 128 pairs.
+pub fn hp() -> Hp {
+    Hp {
+        n_embd: 128,
+        n_head: 24,
+        n_head_kv: 8,
+        head_dim: 128,
+        n_ff_exp: 128,
+        n_expert: 128,
+        n_used: 8,
+        n_phys: 4,
+        loop_start: 1,
+        loop_end: 3,
+        n_passes: 3,
+        gate_rank: 64,
+        block_size: 2,
+        n_rel: 16,
+        rel_extent: 1024,
+        n_swa: 1024,
+        n_conv: 4,
+        is_swa: vec![false, true, false, true],
+        n_vocab_padded: 64,
+        n_vocab: 50,
+        ..Hp::small()
+    }
+}
+
+/// The format of layer `i`'s experts: MXFP8 in the last, as in Inkling-2-Mini, NVFP4 in the others.
+pub fn format(hp: &Hp, i: usize) -> Format {
+    if i + 1 == hp.n_phys { Format::Mxfp8 } else { Format::Nvfp4 }
+}
+
+/// A tensor of the checkpoint: the name of its type, its shape, and its bytes.
+struct Tensor {
+    dtype: &'static str,
+    shape: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+type Tensors = BTreeMap<String, Tensor>;
+
+/// A checkpoint made from a seed, and the reference's weights of it.
+pub struct Synthetic {
+    pub hp: Hp,
+    pub weights: Weights,
+    tensors: Tensors,
+}
+
+/// The BF16 nearest `x`, of the two the even.
+fn bf16(x: f32) -> u16 {
+    let b = x.to_bits();
+    ((b + 0x7fff + (b >> 16 & 1)) >> 16) as u16
+}
+
+fn put(t: &mut Tensors, name: String, dtype: &'static str, shape: &[usize], bytes: Vec<u8>) {
+    let size = match dtype {
+        "F32" => 4,
+        "BF16" => 2,
+        _ => 1,
+    };
+    assert_eq!(bytes.len(), shape.iter().product::<usize>() * size, "{name}");
+    t.insert(name, Tensor { dtype, shape: shape.to_vec(), bytes });
+}
+
+fn floats(t: &mut Tensors, name: String, shape: &[usize], x: &[f32]) {
+    put(t, name, "F32", shape, x.iter().flat_map(|x| x.to_le_bytes()).collect());
+}
+
+/// `x` rounded to BF16, as tensor `name` of `shape`, whose values past `x`'s are 0.
+fn bf16s(t: &mut Tensors, name: String, shape: &[usize], x: &mut [f32]) {
+    let mut bytes = vec![];
+    for x in x.iter_mut() {
+        let h = bf16(*x);
+        *x = f32::from_bits(u32::from(h) << 16);
+        bytes.extend(h.to_le_bytes());
+    }
+    bytes.resize(shape.iter().product::<usize>() * 2, 0);
+    put(t, name, "BF16", shape, bytes);
+}
+
+fn dense(t: &mut Tensors, name: String, m: &mut Mat) {
+    bf16s(t, name, &[m.rows, m.cols], &mut m.w);
+}
+
+/// The weights `w` of a short convolution of `c` channels, `[4][c]` the oldest input's first: as a conv1d's,
+/// `[c][1][4]` the oldest first, or as a static one's, `[4][c]` the token's own input's first.
+fn conv(t: &mut Tensors, name: String, w: &[f32], c: usize, is_static: bool) {
+    let mut out = vec![0.0; 4 * c];
+    for j in 0..4 {
+        for ch in 0..c {
+            out[if is_static { (3 - j) * c + ch } else { ch * 4 + j }] = w[j * c + ch];
+        }
+    }
+    let shape = if is_static { vec![4, c] } else { vec![c, 1, 4] };
+    floats(t, name, &shape, &out);
+}
+
+/// The experts of layer `i` in `format`, from `r`, as tensors of `t`, and as the reference has them: each value the
+/// checkpoint's times its expert's factor. Each row is about `1 / sqrt(k)` long.
+fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) -> Vec<Expert> {
+    let (n, nff, ne) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
+    let name = |w: &str, part: &str| format!("model.llm.layers.{i}.mlp.experts.{w}_{part}");
+    let mut mats: [Vec<Mat>; 2] = [vec![], vec![]];
+    for (m, (w, rows, k)) in [("w13", 2 * nff, n), ("w2", n, nff)].into_iter().enumerate() {
+        let [qw, sw] = format.row(k);
+        let (mut codes, mut scales, mut amax) = (vec![], vec![], vec![]);
+        for _ in 0..ne {
+            let factor = match format {
+                Format::Nvfp4 => {
+                    let a = 0.5 / (k as f32).sqrt() * (1.0 + r.float(0.25)) * DENOMINATOR;
+                    amax.push(a);
+                    a / DENOMINATOR
+                }
+                Format::Mxfp8 => 1.0,
+            };
+            let mut values = Vec::with_capacity(rows * k);
+            for _ in 0..rows {
+                let (c, s): (Vec<u8>, Vec<u8>) = match format {
+                    // Scales from 0.5 to 1.875.
+                    Format::Nvfp4 => (
+                        (0..qw).map(|_| r.word() as u8).collect(),
+                        (0..sw).map(|_| 0x30 + (r.word() % 16) as u8).collect(),
+                    ),
+                    // Values of 2^-3 to 3.75, and scales of 2^-5 to 2^-3.
+                    Format::Mxfp8 => (
+                        (0..qw)
+                            .map(|_| {
+                                let w = r.word();
+                                (w as u8 & 0x80) | ((4 + (w >> 8) % 5) as u8) << 3 | (w >> 16) as u8 & 7
+                            })
+                            .collect(),
+                        (0..sw).map(|_| 122 + (r.word() % 3) as u8).collect(),
+                    ),
+                };
+                values.extend((0..k).map(|j| match format {
+                    Format::Nvfp4 => nvfp4::e2m1(c[j / 2] >> (4 * (j % 2)) & 15) * nvfp4::e4m3_abs(s[j / 16]) * factor,
+                    Format::Mxfp8 => mxfp8::e4m3(c[j]) * 2f32.powi(i32::from(s[j / 32]) - 127),
+                }));
+                codes.extend(c);
+                scales.extend(s);
+            }
+            mats[m].push(Mat::new(rows, k, values));
+        }
+        let (qt, st) = match format {
+            Format::Nvfp4 => ("U8", "F8_E4M3"),
+            Format::Mxfp8 => ("F8_E4M3", "U8"),
+        };
+        put(t, name(w, "weight"), qt, &[ne, rows, qw], codes);
+        put(t, name(w, "weight_scale"), st, &[ne, rows, sw], scales);
+        if format == Format::Nvfp4 {
+            floats(t, name(w, "weight_amax"), &[ne], &amax);
+            floats(t, name(w, "weight_outer_scale_denominator"), &[1], &[DENOMINATOR]);
+        }
+    }
+    let [gate_up, down] = mats;
+    gate_up.into_iter().zip(down).map(|(gate_up, down)| Expert { gate_up, down }).collect()
+}
+
+impl Synthetic {
+    /// The checkpoint of [`hp`] from `seed`.
+    pub fn new(seed: u64) -> Synthetic {
+        let hp = hp();
+        let mut w = Weights::random(&hp, seed);
+        let (mut r, mut t) = (Numbers::new(seed + 1), Tensors::new());
+        let (n, kv, core) = (hp.n_embd, hp.kv_dim(), hp.loop_end - hp.loop_start);
+        let mut msg = (vec![0.0; 2 * core * n], vec![0.0; 2 * core * n]);
+        for (i, l) in w.layers.iter_mut().enumerate() {
+            let name = |s: &str| format!("model.llm.layers.{i}.{s}");
+            let swa = hp.is_swa[i];
+            match swa {
+                true => floats(&mut t, name("attn_norm.weight"), &[n], &l.in_norms[0]),
+                false => {
+                    for (j, s) in ["q", "k", "v"].into_iter().enumerate() {
+                        floats(&mut t, name(&format!("{s}_input_norm.weight")), &[n], &l.in_norms[j]);
+                    }
+                }
+            }
+            if let Some(q) = &l.attn_q {
+                let shape = if swa { vec![n] } else { vec![3, n] };
+                floats(&mut t, format!("model.llm.attn_res.attn_queries.{}", i - 1), &shape, q);
+            }
+            floats(&mut t, format!("model.llm.attn_res.mlp_queries.{i}"), &[n], &l.ffn_q);
+            floats(&mut t, name("mlp_norm.weight"), &[n], &l.ffn_norm);
+            let projections = [
+                ("wq_du", &mut l.wq),
+                ("gate_attn", &mut l.gate),
+                ("wr_du", &mut l.wr),
+                ("attn_sink_proj", &mut l.sink),
+                ("wk_dv", &mut l.wk),
+                ("wv_dv", &mut l.wv),
+                ("wo_ud", &mut l.wo),
+            ];
+            for (s, m) in projections {
+                dense(&mut t, name(&format!("attn.{s}.weight")), m);
+            }
+            match &mut l.taps {
+                Some([tk, tv]) => {
+                    dense(&mut t, name("attn.k_sconv.weight_proj"), tk);
+                    dense(&mut t, name("attn.v_sconv.weight_proj"), tv);
+                    conv(&mut t, name("attn.k_sconv.static_w"), &l.k_conv, kv, true);
+                    conv(&mut t, name("attn.v_sconv.static_w"), &l.v_conv, kv, true);
+                }
+                None => {
+                    conv(&mut t, name("attn.k_sconv.weight"), &l.k_conv, kv, false);
+                    conv(&mut t, name("attn.v_sconv.weight"), &l.v_conv, kv, false);
+                }
+            }
+            conv(&mut t, name("attn_sconv.weight"), &l.post_conv, n, false);
+            conv(&mut t, name("mlp_sconv.weight"), &l.ffn_conv, n, false);
+            dense(&mut t, name("mlp.gate.weight"), &mut l.router);
+            floats(&mut t, name("mlp.gate.bias"), &[hp.n_expert], &l.router_bias);
+            floats(&mut t, name("attn.q_l2_clip.scale"), &[hp.n_head, hp.head_dim], &l.q_clip);
+            floats(&mut t, name("attn.rel_l2_clip.scale"), &[hp.n_head, hp.n_rel], &l.rel_clip);
+            let extent = l.rel_proj.len() / hp.n_rel;
+            bf16s(&mut t, name("attn.rel_logits_proj.proj"), &[hp.n_rel, extent], &mut l.rel_proj);
+            if let Some(lp) = &mut l.lp {
+                for (c, s) in ["attn", "k", "v", "mlp"].into_iter().enumerate() {
+                    let ctl = |w: &str| name(&format!("controllers.{s}.{w}"));
+                    dense(&mut t, ctl("down_weight"), &mut lp.down[c]);
+                    dense(&mut t, ctl("forget_weight"), &mut lp.forget[c]);
+                    dense(&mut t, ctl("gain_weight"), &mut lp.gain[c]);
+                }
+                let j = i - hp.loop_start;
+                msg.0[2 * j * n..(2 * j + 2) * n].copy_from_slice(&lp.q_mlp);
+                msg.1[2 * j * n..(2 * j + 2) * n].copy_from_slice(&lp.k_v);
+            }
+            l.experts = experts(&mut t, &mut r, &hp, format(&hp, i), i);
+        }
+        floats(&mut t, "model.llm.middle_cycle_cross_pass_queries".into(), &[2 * core, n], &msg.0);
+        floats(&mut t, "model.llm.middle_cycle_cross_pass_kv_queries".into(), &[2 * core, n], &msg.1);
+        floats(&mut t, "model.llm.embed_norm.weight".into(), &[n], &w.tok_norm);
+        floats(&mut t, "model.llm.attn_res.output_query".into(), &[n], &w.out_q);
+        floats(&mut t, "model.llm.norm.weight".into(), &[n], &w.out_norm);
+        dense(&mut t, "model.llm.embed.weight".into(), &mut w.embed);
+        bf16s(&mut t, "model.llm.unembed.weight".into(), &[hp.n_vocab_padded, n], &mut w.unembed.w);
+        Synthetic { hp, weights: w, tensors: t }
+    }
+
+    /// Writes the checkpoint's config.json and model.safetensors to `dir`.
+    pub fn write(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("config.json"), config(&self.hp).to_string())?;
+        let (mut header, mut at) = (serde_json::Map::new(), 0);
+        for (name, t) in &self.tensors {
+            let range = [at, at + t.bytes.len()];
+            header
+                .insert(name.clone(), serde_json::json!({ "dtype": t.dtype, "shape": t.shape, "data_offsets": range }));
+            at += t.bytes.len();
+        }
+        let mut header = serde_json::Value::Object(header).to_string();
+        while !header.len().is_multiple_of(8) {
+            header.push(' ');
+        }
+        let mut file = Vec::with_capacity(8 + header.len() + at);
+        file.extend((header.len() as u64).to_le_bytes());
+        file.extend(header.as_bytes());
+        for t in self.tensors.values() {
+            file.extend(&t.bytes);
+        }
+        std::fs::write(dir.join("model.safetensors"), file)
+    }
+}
+
+/// The config.json of a model of `hp`.
+fn config(hp: &Hp) -> serde_json::Value {
+    let local: Vec<usize> = (0..hp.n_phys).filter(|&i| hp.is_swa[i]).collect();
+    serde_json::json!({
+        "model_type": "inkling2_loop",
+        "text_config": {
+            "num_hidden_layers": hp.n_phys,
+            "local_layer_ids": local,
+            "hidden_size": hp.n_embd,
+            "num_attention_heads": hp.n_head,
+            "num_key_value_heads": hp.n_head_kv,
+            "head_dim": hp.head_dim,
+            "swa_head_dim": hp.head_dim,
+            "swa_num_attention_heads": hp.n_head,
+            "swa_num_key_value_heads": hp.n_head_kv,
+            "intermediate_size": hp.n_ff_exp,
+            "n_routed_experts": hp.n_expert,
+            "n_shared_experts": 0,
+            "num_experts_per_tok": hp.n_used,
+            "loop_config": {
+                "core_start": hp.loop_start,
+                "core_end": hp.loop_end,
+                "num_passes": hp.n_passes,
+                "gate_rank": hp.gate_rank,
+                "is_varloop": false,
+            },
+            "n_layers_per_attn_res_block": hp.block_size,
+            "d_rel": hp.n_rel,
+            "rel_extent": hp.rel_extent,
+            "sliding_window_size": hp.n_swa,
+            "sconv_kernel_size": hp.n_conv,
+            "rms_norm_eps": hp.eps,
+            "qk_l2_clip_threshold": hp.qk_clip,
+            "rel_l2_clip_threshold": hp.rel_clip,
+            "log_scaling_n_floor": hp.log_floor,
+            "log_scaling_alpha": hp.log_alpha,
+            "mlp_gate_softcap": hp.situ_beta,
+            "mlp_up_softcap": hp.situ_lb,
+            "route_scale": hp.w_scale,
+            "final_logit_softcapping": hp.softcap,
+            "vocab_size": hp.n_vocab_padded,
+            "unpadded_vocab_size": hp.n_vocab,
+            "use_value_norm_no_gamma": true,
+            "use_gate_bias": true,
+            "attn_res_normalize_values": true,
+            "q_bias": false,
+            "o_bias": false,
+        }
+    })
+}
+
+/// A directory for a test's files, which is removed when this is dropped.
+pub struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub fn new(what: &str) -> Scratch {
+        Scratch(std::env::temp_dir().join(format!("ik-engine-{what}-{}", std::process::id())))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ik_model::checkpoint::Checkpoint;
+    use ik_model::reference::{Model, Sequence, situ};
+
+    use super::*;
+    use crate::shape::{self, USED};
+    use crate::{Engine, Options, experts};
+
+    /// The largest difference of `got` and `want`, and the largest of `want`.
+    fn apart(got: &[f32], want: &[f32]) -> (f32, f32) {
+        assert_eq!(got.len(), want.len());
+        let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        (worst, want.iter().map(|w| w.abs()).fold(0.0, f32::max))
+    }
+
+    #[test]
+    fn the_checkpoint_has_what_the_engine_reads_and_its_nodes_give_the_references_experts() {
+        let s = Synthetic::new(5);
+        let dir = Scratch::new("experts");
+        s.write(&dir.0).unwrap();
+        let ck = Checkpoint::open(&dir.0).unwrap();
+        let hp = Hp::from_config(&ck.config).unwrap();
+        shape::check(&hp).unwrap();
+        assert_eq!(hp.is_swa, s.hp.is_swa);
+        let nodes = kernite_graph_engine::nodes::<2>().unwrap();
+        let mut r = Numbers::new(9);
+        let x = r.floats(hp.n_embd, 1.0);
+        let mut ordered = vec![0.0; hp.n_embd];
+        ik_cpu::order(&[&x], &mut ordered);
+        let chosen = [(5, 0.25), (17, 0.5), (127, 0.125)];
+        for (i, l) in s.weights.layers.iter().enumerate() {
+            let layer = experts::read(&ck, &hp, i).unwrap();
+            assert_eq!(layer.format, format(&hp, i));
+            let mut got = vec![0.0; hp.n_embd];
+            for node in experts::at_nodes(&hp, &layer, &nodes).unwrap() {
+                let (mut act, mut out) = (vec![0.0; USED * node.pairs().len()], vec![0.0; hp.n_embd]);
+                node.step(kernite_cpu::Grid::new(1, 4), &ordered, &chosen, &mut act, &mut out).unwrap();
+                got.iter_mut().zip(&out).for_each(|(g, o)| *g += o);
+            }
+            let mut want = vec![0.0; hp.n_embd];
+            for &(e, wt) in &chosen {
+                let ex = &l.experts[e];
+                let gu = ex.gate_up.times(&x);
+                let act: Vec<f32> =
+                    gu.as_chunks().0.iter().map(|&[g, u]| situ(g, u, hp.situ_beta, hp.situ_lb)).collect();
+                want.iter_mut().zip(ex.down.times(&act)).for_each(|(w, y)| *w += wt * y);
+            }
+            let (worst, most) = apart(&got, &want);
+            assert!(worst <= 1e-4 * most, "layer {i}: {worst} apart of {most}");
+        }
+    }
+
+    /// The engine's logits of a sequence are the reference's: with the experts on the GPU, on the nodes, and on both;
+    /// and again after a reset. It runs where a GPU is.
+    #[test]
+    fn the_engine_gives_the_references_logits() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::new(11);
+        let dir = Scratch::new("engine");
+        s.write(&dir.0).unwrap();
+        let model = Model { hp: s.hp.clone(), w: &s.weights };
+        let tokens = [3, 17, 42, 3, 9, 49, 0, 21];
+        for (nodes, slots) in [(1, None), (2, Some(0)), (2, Some(40))] {
+            let options = Options { ctx: 64, nodes: Some(nodes), slots, ..Options::default() };
+            let mut engine = Engine::load(&dir.0, &options).unwrap();
+            for _ in 0..2 {
+                let mut seq = Sequence::new(&s.hp);
+                for (p, &token) in tokens.iter().enumerate() {
+                    let want = model.step(&mut seq, token);
+                    let (worst, most) = apart(engine.step(token).unwrap(), &want);
+                    assert!(worst <= 2e-3 * most.max(1.0), "{nodes} nodes, {slots:?} slots, token {p}: {worst} apart");
+                }
+                engine.reset();
+            }
+        }
+    }
+}

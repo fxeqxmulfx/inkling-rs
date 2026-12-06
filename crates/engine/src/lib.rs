@@ -5,6 +5,8 @@ mod engine;
 mod experts;
 mod shape;
 mod step;
+#[cfg(test)]
+mod synthetic;
 mod weights;
 
 pub use engine::{Engine, Options};

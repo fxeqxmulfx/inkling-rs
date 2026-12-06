@@ -95,6 +95,7 @@ dependencies = [
  "kernite-cuda",
  "kernite-graph",
  "kernite-graph-engine",
+ "serde_json",
 ]
 
 [[package]]

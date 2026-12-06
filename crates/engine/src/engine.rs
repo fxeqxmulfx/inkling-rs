@@ -25,13 +25,15 @@ pub struct Options {
     pub nodes: Option<usize>,
     /// The bytes of the GPU's memory that the cache of experts leaves free.
     pub reserve: usize,
+    /// The most experts of a layer that the cache holds; as many as the GPU's memory holds, where none.
+    pub slots: Option<usize>,
     /// How often each expert of each layer was routed to, `[layers][128]`: the cache holds the most used of each layer.
     pub counts: Option<Vec<Vec<u64>>>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { ctx: 16384, nodes: None, reserve: 512 << 20, counts: None }
+        Options { ctx: 16384, nodes: None, reserve: 512 << 20, slots: None, counts: None }
     }
 }
 
@@ -84,7 +86,8 @@ impl Engine {
         let kernels = Rc::new(Kernels::load(&cuda)?);
         let weights = Loader { ck: &ck, hp: &hp, cuda: &cuda }.weights()?;
         let embed = ck.bf16("model.llm.embed.weight", &[hp.n_vocab_padded, hp.n_embd])?;
-        let count = match options.nodes.unwrap_or_else(machine_nodes) {
+        // A node has whole groups of 64 of each expert's pairs, one at least.
+        let count = match options.nodes.unwrap_or_else(machine_nodes).min(hp.n_ff_exp / 64) {
             8.. => 8,
             4.. => 4,
             2.. => 2,
@@ -105,7 +108,7 @@ impl Engine {
             let layer = experts::read(&ck, &hp, i)?;
             let each = free / hp.n_phys / experts::slot_bytes(&hp, layer.format);
             let counts = options.counts.as_ref().and_then(|c| c.get(i)).map(Vec::as_slice);
-            let held = experts::chosen(each.min(EXPERTS), counts);
+            let held = experts::chosen(each.min(options.slots.unwrap_or(EXPERTS)).min(EXPERTS), counts);
             cached.push(experts::cache(&cuda, &hp, &layer, &held)?);
             at_nodes.push(experts::at_nodes(&hp, &layer, &nodes)?);
         }
