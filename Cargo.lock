@@ -77,6 +77,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ik-cpu"
+version = "0.1.0"
+dependencies = [
+ "ik-model",
+ "kernite-macros",
+]
+
+[[package]]
 name = "ik-gpu"
 version = "0.1.0"
 dependencies = [
