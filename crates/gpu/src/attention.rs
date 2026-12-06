@@ -202,6 +202,8 @@ pub mod kernels {
         add.u32(j, j, 1);
         bra(most);
         label(found);
+        // 8 keys at a time, whose values the thread loads before it takes any, so that their loads overlap; a key past
+        // `left` has the score -inf of phase 1, and a value of 0.
         shl.b32(width, quads, 3);
         mov.u32(j, 0);
         label(summing);
@@ -209,28 +211,38 @@ pub mod kernels {
         if past {
             bra(summed);
         }
-        setp.ge.u32(past, j, 128);
+        setp.gt.u32(past, j, 120);
         if past {
             bra(summed);
         }
-        add.u32(row, row0, first);
-        add.u32(row, row, j);
-        mad.lo.u32(e, row, width, t);
-        mad.lo.u32(e, g, 128, e);
-        mad.wide.u32(at, e, 2, v);
-        let half: f16;
-        ld.global.nc.b16(half, [at]);
-        cvt.f32.f16(vf, half);
-        mad.lo.u32(sa, j, 4, base);
-        for h in 0..3 {
-            ld.shared.f32(x, [sa + 512 * h]);
-            sub.rn.f32(x, x, m[h]);
-            mul.rn.f32(x, x, 1.442_695);
-            ex2.approx.f32(p, x);
-            add.rn.f32(l[h], l[h], p);
-            fma.rn.f32(acc[h], p, vf, acc[h]);
+        let vh: [f16; 8];
+        for u in 0..8 {
+            let (ju, has): (u32, pred);
+            add.u32(ju, j, u as u32);
+            setp.lt.u32(has, ju, left);
+            add.u32(row, row0, first);
+            add.u32(row, row, ju);
+            mad.lo.u32(e, row, width, t);
+            mad.lo.u32(e, g, 128, e);
+            mad.wide.u32(at, e, 2, v);
+            mov.b16(vh[u], 0);
+            if has {
+                ld.global.nc.b16(vh[u], [at]);
+            }
         }
-        add.u32(j, j, 1);
+        for u in 0..8 {
+            cvt.f32.f16(vf, vh[u]);
+            mad.lo.u32(sa, j, 4, base);
+            for h in 0..3 {
+                ld.shared.f32(x, [sa + 4 * u as u32 + 512 * h]);
+                sub.rn.f32(x, x, m[h]);
+                mul.rn.f32(x, x, 1.442_695);
+                ex2.approx.f32(p, x);
+                add.rn.f32(l[h], l[h], p);
+                fma.rn.f32(acc[h], p, vf, acc[h]);
+            }
+        }
+        add.u32(j, j, 8);
         bra(summing);
         label(summed);
         // Only the threads of the block's 128 dimensions write.
