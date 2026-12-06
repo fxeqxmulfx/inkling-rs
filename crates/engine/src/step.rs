@@ -132,9 +132,9 @@ fn each(n: usize, tokens: usize) -> Grid {
     grid([n.div_ceil(256), tokens, 1], [256, 1, 1])
 }
 
-/// A grid of a block of 256 for each of `tokens`, along z.
+/// A grid of a block of 1024 for each of `tokens`, along z.
 fn norms(tokens: usize) -> Grid {
-    grid([1, 1, tokens], [256, 1, 1])
+    grid([1, 1, tokens], [1024, 1, 1])
 }
 
 /// How long a node's threads spin for the next launch before they sleep: longer than a token takes, since a token

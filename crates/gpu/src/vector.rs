@@ -15,7 +15,7 @@ pub mod kernels {
     }
 
     /// `y = x / sqrt(mean(x²) + eps) w` of the `ctaid.z`th vector of `n` floats of `x`, of `tokens`, into `y` at
-    /// `stride` floats from the vector before's, `n` at least, by a block of 256.
+    /// `stride` floats from the vector before's, `n` at least, by a block of whole warps, 1024 threads at most.
     pub extern "ptx-kernel" fn rms_norm(
         x: *const f32,
         w: *const f32,
@@ -25,7 +25,7 @@ pub mod kernels {
         stride: u32,
         eps: f32,
     ) {
-        let sums: shared<[f32; 256]>;
+        let sums: shared<[f32; 1024]>;
         let (t, s, i, e, base, out, mine): (u32, u32, u32, u32, u32, u32, u32);
         let (v, ss, f, g): (f32, f32, f32, f32);
         let (at, at_w): (u64, u64);
@@ -39,6 +39,7 @@ pub mod kernels {
         }
         mul.lo.u32(out, base, stride);
         mul.lo.u32(base, base, n);
+        // 4 values at a time, `s` apart, whose loads the thread makes before it takes any.
         mov.f32(ss, 0.0);
         mov.u32(i, t);
         label(squares);
@@ -46,24 +47,44 @@ pub mod kernels {
         if past {
             bra(summed);
         }
-        add.u32(e, base, i);
-        mad.wide.u32(at, e, 4, x);
-        ld.global.nc.f32(v, [at]);
-        fma.rn.f32(ss, v, v, ss);
-        add.u32(i, i, s);
+        let vs: [f32; 4];
+        for u in 0..4 {
+            let (j, has): (u32, pred);
+            mad.lo.u32(j, s, u as u32, i);
+            setp.lt.u32(has, j, n);
+            add.u32(e, base, j);
+            mad.wide.u32(at, e, 4, x);
+            mov.f32(vs[u], 0.0);
+            if has {
+                ld.global.nc.f32(vs[u], [at]);
+            }
+        }
+        for u in 0..4 {
+            fma.rn.f32(ss, vs[u], vs[u], ss);
+        }
+        mad.lo.u32(i, s, 4, i);
         bra(squares);
         label(summed);
         warp_sum(ss);
         mov.u32(mine, sums);
+        setp.ge.u32(past, t, 1024);
+        if past {
+            bra(stored);
+        }
         mad.lo.u32(mine, t, 4, mine);
         st.shared.f32([mine], ss);
+        label(stored);
         bar.sync(0);
-        // The first lane's sum of each of the 8 warps.
+        // The first lane's sum of each of the block's warps, 32 at most.
         mov.u32(mine, sums);
         mov.f32(ss, 0.0);
-        for k in 0..8 {
-            ld.shared.f32(v, [mine + 128 * k]);
-            add.rn.f32(ss, ss, v);
+        for k in 0..32 {
+            let has: pred;
+            setp.lt.u32(has, 32 * k as u32, s);
+            if has {
+                ld.shared.f32(v, [mine + 128 * k as u32]);
+                add.rn.f32(ss, ss, v);
+            }
         }
         cvt.rn.f32.u32(f, n);
         div.rn.f32(ss, ss, f);
