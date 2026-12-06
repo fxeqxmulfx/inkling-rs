@@ -1306,7 +1306,6 @@ impl Memory {
                 if let Some(uses) = &uses {
                     uses.add(ip, ids, &held);
                 }
-                order(&[xn], &mut ordered);
                 let mut misses = [(0, 0.0); USED];
                 let mut count = 0;
                 for (&id, &wt) in ids.iter().zip(wts) {
@@ -1315,6 +1314,12 @@ impl Memory {
                         count += 1;
                     }
                 }
+                // A token whose experts the GPU all has gives a part of 0, with no launch to wake the node's threads.
+                if count == 0 {
+                    out.fill(0.0);
+                    return Ok(());
+                }
+                order(&[xn], &mut ordered);
                 Ok(node.step(place.grid(1, threads), &ordered, &misses[..count], &mut act, out)?)
             });
         }
