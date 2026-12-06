@@ -785,4 +785,672 @@ pub mod kernels {
         add.rn.f32(old, old, v);
         st.global.f32([at], old);
     }
+
+    /// The f16 pair of the E2M1 codes of byte `B` of `w`, the low nibble's in the low half, times `sc`'s: a code `s e1
+    /// e0 m` at bits 12..9 of a half is the half of its value times 2^-14, but for the sign, which `+ 7 s` moves to bit
+    /// 15.
+    fn e2m1_f16x2<const B: u32>(h: f16x2, w: u32, sc: f16x2) {
+        let (lo, hi, u, s): (u32, u32, u32, u32);
+        if B == 0 {
+            shl.b32(lo, w, 9);
+            shl.b32(hi, w, 21);
+        } else if B == 1 {
+            shl.b32(lo, w, 1);
+            shl.b32(hi, w, 13);
+        } else if B == 2 {
+            shr.u32(lo, w, 7);
+            shl.b32(hi, w, 5);
+        } else {
+            shr.u32(lo, w, 15);
+            shr.u32(hi, w, 3);
+        }
+        and.b32(hi, hi, 0x1E00_0000);
+        // (lo & 0x1E00) | hi.
+        lop3.b32(u, lo, hi, 0x0000_1E00, 0xEC);
+        and.b32(s, u, 0x1000_1000);
+        mad.lo.u32(u, s, 7, u);
+        mov.b32(h, u);
+        mul.rn.f16x2(h, h, sc);
+    }
+
+    /// The SITU of a gate and an up, `beta tanh(g / beta) sigmoid(g) lb tanh(u / lb)`, into `g`.
+    fn situ(g: f32, u: f32, beta: f32, lb: f32) {
+        let (t, s): (f32, f32);
+        div.rn.f32(t, g, beta);
+        tanh(t);
+        mul.rn.f32(t, t, beta);
+        sigmoid(s, g);
+        mul.rn.f32(t, t, s);
+        div.rn.f32(s, u, lb);
+        tanh(s);
+        mul.rn.f32(s, s, lb);
+        mul.rn.f32(g, t, s);
+    }
+
+    /// The f16 pair of the E4M3 codes of bytes `B` and `B + 1` of `w`, the first's in the low half: a code's bits 6..0
+    /// at bits 13..7 of a half are its value times 2^-8, its subnormals too, and its sign goes to bit 15.
+    fn e4m3_f16x2<const B: u32>(h: f16x2, w: u32) {
+        let (v, m, s): (u32, u32, u32);
+        if B == 0 {
+            prmt.b32(v, w, 0, 0x4140);
+        } else {
+            prmt.b32(v, w, 0, 0x4342);
+        }
+        shl.b32(m, v, 7);
+        and.b32(m, m, 0x3F80_3F80);
+        shl.b32(s, v, 8);
+        // m | (s & 0x80008000).
+        lop3.b32(m, m, s, 0x8000_8000, 0xF8);
+        mov.b32(h, m);
+    }
+
+    /// The sums of a block of `group_nvfp4`'s or `group_mxfp8`'s, `acc`, traded into `out` as `gemm` trades its: with
+    /// `UP`, first the SITU of each gate and up, rows g and g + 8 of tile `2 j + h`, into `acc[8 n + 4 j + 2 h + p]`, of
+    /// pair 2c + p of tile n; then each lane takes 4 values of pair g of each tile, `out[4 v + i]`, of lane `g / 2 + 4
+    /// ((4c + i) % 8)`.
+    fn trade<const UP: usize>(acc: [f32; 64], out: [f32; 64], beta: f32, lb: f32) {
+        let (c, g, src, odd, e): (u32, u32, u32, u32, u32);
+        let (upper, odd_p): (pred, pred);
+        let parts: [f32; 4];
+        let (lo, hi): (f32, f32);
+        mov.u32(c, tid.x);
+        mov.u32(g, tid.y);
+        let tiles = 16 - 8 * UP;
+        if UP == 1 {
+            for n in 0..4 {
+                for j in 0..2 {
+                    for h in 0..2 {
+                        for p in 0..2 {
+                            let k = 16 * n + 8 * j + 4 * h + p;
+                            situ(acc[k], acc[k + 2], beta, lb);
+                            mov.f32(acc[8 * n + 4 * j + 2 * h + p], acc[k]);
+                        }
+                    }
+                }
+            }
+        }
+        setp.ge.u32(upper, c, 2);
+        and.b32(odd, g, 1);
+        setp.ne.u32(odd_p, odd, 0);
+        for i in 0..4 {
+            shl.b32(src, c, 2);
+            add.u32(src, src, i as u32);
+            and.b32(src, src, 7);
+            shl.b32(src, src, 2);
+            shr.u32(e, g, 1);
+            add.u32(src, src, e);
+            for t in 0..tiles {
+                for r in 0..4 {
+                    shfl.sync.idx.b32(parts[r], acc[4 * t + r], src, 31, 0xffffffff);
+                }
+                selp.f32(lo, parts[1], parts[0], odd_p);
+                selp.f32(hi, parts[3], parts[2], odd_p);
+                selp.f32(out[4 * t + i], hi, lo, upper);
+            }
+        }
+    }
+
+    /// The products of a batch's pairs of a token and an expert that the cache holds, in NVFP4, on the tensor cores in
+    /// f16: with `UP` each pair's gate and up rows, interleaved, times its token's row of `x` `[tokens][32 groups]`,
+    /// into the SITU of each, else its expert's rows times its row of `x` `[tokens][32 groups]`; into the pair's row of
+    /// `y`, `quads` runs of 4 floats. The matrix has `8 quads` rows with `UP`, `4 quads` else, of `32 groups` values.
+    ///
+    /// A block is a warp, `[4][8]`, as `gemm`'s, of an item of 32 pairs of one expert: item `ctaid.y` has slot
+    /// `items[2 ctaid.y]` and expert `items[2 ctaid.y + 1]`, and the pairs of rows `8 (ctaid.y + n nctaid.y) + i` of `y`,
+    /// `n < 4` and `i < 8`, the rows of `x` without `UP`, whose tokens `toks` has with it; a slot not below `slots` and
+    /// a token not below `tokens` sum 0. Of the matrix, a block has 4 tiles of 16 rows, `ctaid.x + m nctaid.x`; with
+    /// `UP`, tile `2 j + h` has the gate rows of the 8 intermediates from `16 (ctaid.x + j nctaid.x) + 8 h`, then their
+    /// up rows, so that a lane has the gate and the up of its pairs. The products take each run of 32 values of a row in
+    /// an order of their own, lane `tid.x`'s being values `8 tid.x` to `8 tid.x + 7`, a word of codes under one scale.
+    /// A scale, two to a `u16`, is the f16 of its value times 2^6, which times a code's value times 2^-14 is exact; the
+    /// sums are times the expert's factor of `factors` `[128]` and 2^8 after. The lanes then trade the sums, as `gemm`'s,
+    /// until each has 4 of a pair's, which it writes.
+    #[instances(0, 1)]
+    pub extern "ptx-kernel" fn group_nvfp4<const UP: usize>(
+        codes: *const u32,
+        scales: *const u16,
+        factors: *const f32,
+        items: *const u32,
+        toks: *const u32,
+        x: *const f32,
+        y: *mut f32,
+        quads: u32,
+        groups: u32,
+        slots: u32,
+        tokens: u32,
+        beta: f32,
+        lb: f32,
+    ) {
+        let (c, g, e, total, rows, nbx, nby, slot, expert, gq, tile, row): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
+        let (tw, ts, tx, pairs, two14): (u32, u32, u32, u32, f16x2);
+        let (past, inside, upper): (pred, pred, pred);
+        let at: u64;
+        let f: f32;
+        mov.u32(c, tid.x);
+        mov.u32(g, tid.y);
+        mov.u32(nbx, nctaid.x);
+        mov.u32(nby, nctaid.y);
+        if UP == 1 {
+            shl.b32(rows, quads, 3);
+        } else {
+            shl.b32(rows, quads, 2);
+        }
+        setp.ge.u32(upper, c, 2);
+        mov.b32(two14, 0x7400_7400);
+        // The item's slot and expert, and the expert's factor, times 2^8.
+        shl.b32(total, nby, 1);
+        mov.u32(e, ctaid.y);
+        shl.b32(e, e, 1);
+        add.u32(row, e, 1);
+        setp.ge.u32(past, row, total);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, e, 4, items);
+        ld.global.nc.u32(slot, [at]);
+        ld.global.nc.u32(expert, [at + 4]);
+        mov.f32(f, 0.0);
+        setp.ge.u32(past, expert, 128);
+        if past {
+            bra(factored);
+        }
+        mad.wide.u32(at, expert, 4, factors);
+        ld.global.nc.f32(f, [at]);
+        mul.rn.f32(f, f, 256.0);
+        label(factored);
+        // The words, the scales and the pairs' runs of `x`, of all the slots and tokens.
+        mul.lo.u32(ts, slots, rows);
+        mul.lo.u32(ts, ts, groups);
+        shl.b32(tw, ts, 2);
+        mul.lo.u32(tx, tokens, groups);
+        shl.b32(tx, tx, 3);
+        shl.b32(pairs, nby, 5);
+        let acc: [f32; 64];
+        for i in 0..64 {
+            mov.f32(acc[i], 0.0);
+        }
+        mov.u32(gq, 0);
+        label(top);
+        setp.ge.u32(past, gq, groups);
+        if past {
+            bra(done);
+        }
+        // Of tile m's rows g and g + 8, the lane's word of run gq and its scale.
+        let word: [u32; 8];
+        let sbits: [u16; 8];
+        for i in 0..8 {
+            mov.u32(word[i], 0);
+            mov.u16(sbits[i], 0);
+        }
+        setp.ge.u32(past, slot, slots);
+        if past {
+            bra(weights_read);
+        }
+        for m in 0..4 {
+            for h in 0..2 {
+                mov.u32(tile, ctaid.x);
+                if UP == 1 {
+                    mad.lo.u32(tile, nbx, (m / 2) as u32, tile);
+                    shl.b32(row, tile, 5);
+                    mad.lo.u32(row, g, 2, row);
+                    add.u32(row, row, (16 * (m % 2) + h) as u32);
+                } else {
+                    mad.lo.u32(tile, nbx, m as u32, tile);
+                    mad.lo.u32(row, tile, 16, g);
+                    add.u32(row, row, (8 * h) as u32);
+                }
+                mad.lo.u32(row, slot, rows, row);
+                mad.lo.u32(e, row, groups, gq);
+                shl.b32(e, e, 2);
+                add.u32(e, e, c);
+                setp.lt.u32(inside, e, tw);
+                mad.wide.u32(at, e, 4, codes);
+                if inside {
+                    ld.global.nc.u32(word[2 * m + h], [at]);
+                }
+                mad.lo.u32(e, row, groups, gq);
+                setp.lt.u32(inside, e, ts);
+                mad.wide.u32(at, e, 2, scales);
+                if inside {
+                    ld.global.nc.u16(sbits[2 * m + h], [at]);
+                }
+            }
+        }
+        label(weights_read);
+        // The lane's scale of each row, the high byte's where it has values 16 on: the f16 of its value times 2^6.
+        let sc: [f16x2; 8];
+        for i in 0..8 {
+            let (w, lo, hi): (u32, u32, u32);
+            cvt.u32.u16(w, sbits[i]);
+            and.b32(lo, w, 0x7F);
+            shr.u32(hi, w, 8);
+            and.b32(hi, hi, 0x7F);
+            selp.u32(w, hi, lo, upper);
+            shl.b32(w, w, 7);
+            shl.b32(lo, w, 16);
+            or.b32(w, w, lo);
+            mov.b32(sc[i], w);
+            mul.rn.f16x2(sc[i], sc[i], two14);
+        }
+        // Of tile n's pair g, the lane's values of the run, `b[4 n + 2 s + j]` of step s.
+        let b: [f16x2; 16];
+        for n in 0..4 {
+            let pr: u32;
+            mov.u32(tile, ctaid.y);
+            mad.lo.u32(tile, nby, n as u32, tile);
+            mad.lo.u32(pr, tile, 8, g);
+            let v: [f32; 8];
+            for i in 0..8 {
+                mov.f32(v[i], 0.0);
+            }
+            if UP == 1 {
+                let tok: u32;
+                setp.ge.u32(past, pr, pairs);
+                if past {
+                    bra(read);
+                }
+                mad.wide.u32(at, pr, 4, toks);
+                ld.global.nc.u32(tok, [at]);
+                setp.ge.u32(past, tok, tokens);
+                if past {
+                    bra(read);
+                }
+                mov.u32(row, tok);
+            } else {
+                mov.u32(row, pr);
+            }
+            for s in 0..2 {
+                mad.lo.u32(e, row, groups, gq);
+                shl.b32(e, e, 3);
+                mad.lo.u32(e, c, 2, e);
+                add.u32(e, e, s as u32);
+                setp.lt.u32(inside, e, tx);
+                mad.wide.u32(at, e, 16, x);
+                if inside {
+                    ld.global.nc.v4.f32((v[4 * s], v[4 * s + 1], v[4 * s + 2], v[4 * s + 3]), [at]);
+                }
+            }
+            label(read);
+            for s in 0..2 {
+                cvt.rn.f16x2.f32(b[4 * n + 2 * s], v[4 * s + 1], v[4 * s]);
+                cvt.rn.f16x2.f32(b[4 * n + 2 * s + 1], v[4 * s + 3], v[4 * s + 2]);
+            }
+        }
+        for s in 0..2 {
+            for m in 0..4 {
+                let a: [f16x2; 4];
+                if s == 0 {
+                    e2m1_f16x2::<0>(a[0], word[2 * m], sc[2 * m]);
+                    e2m1_f16x2::<0>(a[1], word[2 * m + 1], sc[2 * m + 1]);
+                    e2m1_f16x2::<1>(a[2], word[2 * m], sc[2 * m]);
+                    e2m1_f16x2::<1>(a[3], word[2 * m + 1], sc[2 * m + 1]);
+                } else {
+                    e2m1_f16x2::<2>(a[0], word[2 * m], sc[2 * m]);
+                    e2m1_f16x2::<2>(a[1], word[2 * m + 1], sc[2 * m + 1]);
+                    e2m1_f16x2::<3>(a[2], word[2 * m], sc[2 * m]);
+                    e2m1_f16x2::<3>(a[3], word[2 * m + 1], sc[2 * m + 1]);
+                }
+                for n in 0..4 {
+                    let k = 16 * n + 4 * m;
+                    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
+                        (acc[k], acc[k + 1], acc[k + 2], acc[k + 3]),
+                        (a[0], a[1], a[2], a[3]),
+                        (b[4 * n + 2 * s], b[4 * n + 2 * s + 1]),
+                        (acc[k], acc[k + 1], acc[k + 2], acc[k + 3]),
+                    );
+                }
+            }
+        }
+        add.u32(gq, gq, 1);
+        bra(top);
+        label(done);
+        for i in 0..64 {
+            mul.rn.f32(acc[i], acc[i], f);
+        }
+        let out: [f32; 64];
+        trade::<UP>(acc, out, beta, lb);
+        // The pairs' runs, a grid's height of pairs apart, and of each a grid's width of quads apart: each round writes
+        // the first, and moves the others down.
+        let (col, first, wx, wy, nr, mr, t): (u32, u32, u32, u32, u32, u32, u32);
+        let runs = 4 - 2 * UP;
+        mov.u32(first, ctaid.x);
+        mov.u32(e, ntid.x);
+        mad.lo.u32(first, first, e, c);
+        mul.lo.u32(wx, e, nbx);
+        mov.u32(t, ctaid.y);
+        mov.u32(e, ntid.y);
+        mad.lo.u32(t, t, e, g);
+        mul.lo.u32(wy, e, nby);
+        mov.u32(nr, 0);
+        label(each_pair);
+        setp.ge.u32(past, nr, 4);
+        if past {
+            bra(stored);
+        }
+        setp.ge.u32(past, t, pairs);
+        if past {
+            bra(stored);
+        }
+        mov.u32(col, first);
+        mov.u32(mr, 0);
+        label(each_quad);
+        setp.ge.u32(past, mr, runs as u32);
+        if past {
+            bra(quads_stored);
+        }
+        setp.ge.u32(past, col, quads);
+        if past {
+            bra(quads_stored);
+        }
+        mad.lo.u32(e, t, quads, col);
+        mad.wide.u32(at, e, 16, y);
+        st.global.v4.f32([at], (out[0], out[1], out[2], out[3]));
+        for i in 0..4 * runs - 4 {
+            mov.f32(out[i], out[i + 4]);
+        }
+        add.u32(col, col, wx);
+        add.u32(mr, mr, 1);
+        bra(each_quad);
+        label(quads_stored);
+        for i in 0..12 * runs {
+            mov.f32(out[i], out[i + 4 * runs]);
+        }
+        add.u32(t, t, wy);
+        add.u32(nr, nr, 1);
+        bra(each_pair);
+        label(stored);
+    }
+
+    /// The products of a batch's pairs of a token and an expert that the cache holds, in MXFP8, on the tensor cores in
+    /// f16: with `UP` each pair's gate and up rows, interleaved, times its token's row of `x` `[tokens][32 groups]`,
+    /// into the SITU of each, else its expert's rows times its row of `x` `[tokens][32 groups]`; into the pair's row of
+    /// `y`, `quads` runs of 4 floats. The matrix has `8 quads` rows with `UP`, `4 quads` else, of `32 groups` values.
+    ///
+    /// A block is a warp, `[4][8]`, as `gemm`'s, of an item of 32 pairs of one expert: item `ctaid.y` has slot
+    /// `items[2 ctaid.y]` and expert `items[2 ctaid.y + 1]`, and the pairs of rows `8 (ctaid.y + n nctaid.y) + i` of `y`,
+    /// `n < 4` and `i < 8`, the rows of `x` without `UP`, whose tokens `toks` has with it; a slot not below `slots` and
+    /// a token not below `tokens` sum 0. Of the matrix, a block has 4 tiles of 16 rows, `ctaid.x + m nctaid.x`; with
+    /// `UP`, tile `2 j + h` has the gate rows of the 8 intermediates from `16 (ctaid.x + j nctaid.x) + 8 h`, then their
+    /// up rows, so that a lane has the gate and the up of its pairs. The products take each run of 32 values of a row in
+    /// an order of their own, lane `tid.x`'s being values `8 tid.x` to `8 tid.x + 7`, two words of codes.
+    /// The codes are f16 of their values times 2^-8, exactly, and the scale of each run of a row, UE8M0, times 2^8, is
+    /// each tile's sums' factor after its two steps; the sums are times the expert's factor of `factors` `[128]` after.
+    /// The lanes then trade the sums, as `gemm`'s, until each has 4 of a pair's, which it writes.
+    #[instances(0, 1)]
+    pub extern "ptx-kernel" fn group_mxfp8<const UP: usize>(
+        codes: *const u32,
+        scales: *const u8,
+        factors: *const f32,
+        items: *const u32,
+        toks: *const u32,
+        x: *const f32,
+        y: *mut f32,
+        quads: u32,
+        groups: u32,
+        slots: u32,
+        tokens: u32,
+        beta: f32,
+        lb: f32,
+    ) {
+        let (c, g, e, total, rows, nbx, nby, slot, expert, gq, tile, row): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
+        let (tw, ts, tx, pairs): (u32, u32, u32, u32);
+        let (past, inside, upper): (pred, pred, pred);
+        let at: u64;
+        let f: f32;
+        mov.u32(c, tid.x);
+        mov.u32(g, tid.y);
+        mov.u32(nbx, nctaid.x);
+        mov.u32(nby, nctaid.y);
+        if UP == 1 {
+            shl.b32(rows, quads, 3);
+        } else {
+            shl.b32(rows, quads, 2);
+        }
+        // The item's slot and expert, and the expert's factor.
+        shl.b32(total, nby, 1);
+        mov.u32(e, ctaid.y);
+        shl.b32(e, e, 1);
+        add.u32(row, e, 1);
+        setp.ge.u32(past, row, total);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, e, 4, items);
+        ld.global.nc.u32(slot, [at]);
+        ld.global.nc.u32(expert, [at + 4]);
+        mov.f32(f, 0.0);
+        setp.ge.u32(past, expert, 128);
+        if past {
+            bra(factored);
+        }
+        mad.wide.u32(at, expert, 4, factors);
+        ld.global.nc.f32(f, [at]);
+        label(factored);
+        // The words, the scales and the pairs' runs of `x`, of all the slots and tokens.
+        mul.lo.u32(ts, slots, rows);
+        mul.lo.u32(ts, ts, groups);
+        shl.b32(tw, ts, 2);
+        // Of the words, pairs of them.
+        mul.lo.u32(tx, tokens, groups);
+        shl.b32(tx, tx, 3);
+        shl.b32(pairs, nby, 5);
+        let acc: [f32; 64];
+        for i in 0..64 {
+            mov.f32(acc[i], 0.0);
+        }
+        mov.u32(gq, 0);
+        label(top);
+        setp.ge.u32(past, gq, groups);
+        if past {
+            bra(done);
+        }
+        // Of tile m's rows g and g + 8, the lane's two words of run gq and its scale.
+        let word: [u32; 16];
+        let sbits: [u16; 8];
+        for i in 0..16 {
+            mov.u32(word[i], 0);
+        }
+        for i in 0..8 {
+            mov.u16(sbits[i], 0);
+        }
+        setp.ge.u32(past, slot, slots);
+        if past {
+            bra(weights_read);
+        }
+        for m in 0..4 {
+            for h in 0..2 {
+                mov.u32(tile, ctaid.x);
+                if UP == 1 {
+                    mad.lo.u32(tile, nbx, (m / 2) as u32, tile);
+                    shl.b32(row, tile, 5);
+                    mad.lo.u32(row, g, 2, row);
+                    add.u32(row, row, (16 * (m % 2) + h) as u32);
+                } else {
+                    mad.lo.u32(tile, nbx, m as u32, tile);
+                    mad.lo.u32(row, tile, 16, g);
+                    add.u32(row, row, (8 * h) as u32);
+                }
+                mad.lo.u32(row, slot, rows, row);
+                mad.lo.u32(e, row, groups, gq);
+                shl.b32(e, e, 2);
+                add.u32(e, e, c);
+                setp.lt.u32(inside, e, tw);
+                mad.wide.u32(at, e, 8, codes);
+                if inside {
+                    ld.global.nc.v2.u32((word[4 * m + 2 * h], word[4 * m + 2 * h + 1]), [at]);
+                }
+                mad.lo.u32(e, row, groups, gq);
+                setp.lt.u32(inside, e, ts);
+                mad.wide.u32(at, e, 1, scales);
+                if inside {
+                    ld.global.nc.u8(sbits[2 * m + h], [at]);
+                }
+            }
+        }
+        label(weights_read);
+        // Each row's factor of its sums, its scale times 2^8: `2^(s + 8 - 127)`.
+        let sf: [f32; 8];
+        for i in 0..8 {
+            let w: u32;
+            cvt.u32.u16(w, sbits[i]);
+            add.u32(w, w, 8);
+            shl.b32(w, w, 23);
+            mov.b32(sf[i], w);
+        }
+        // Of tile n's pair g, the lane's values of the run, `b[4 n + 2 s + j]` of step s.
+        let b: [f16x2; 16];
+        for n in 0..4 {
+            let pr: u32;
+            mov.u32(tile, ctaid.y);
+            mad.lo.u32(tile, nby, n as u32, tile);
+            mad.lo.u32(pr, tile, 8, g);
+            let v: [f32; 8];
+            for i in 0..8 {
+                mov.f32(v[i], 0.0);
+            }
+            if UP == 1 {
+                let tok: u32;
+                setp.ge.u32(past, pr, pairs);
+                if past {
+                    bra(read);
+                }
+                mad.wide.u32(at, pr, 4, toks);
+                ld.global.nc.u32(tok, [at]);
+                setp.ge.u32(past, tok, tokens);
+                if past {
+                    bra(read);
+                }
+                mov.u32(row, tok);
+            } else {
+                mov.u32(row, pr);
+            }
+            for s in 0..2 {
+                mad.lo.u32(e, row, groups, gq);
+                shl.b32(e, e, 3);
+                mad.lo.u32(e, c, 2, e);
+                add.u32(e, e, s as u32);
+                setp.lt.u32(inside, e, tx);
+                mad.wide.u32(at, e, 16, x);
+                if inside {
+                    ld.global.nc.v4.f32((v[4 * s], v[4 * s + 1], v[4 * s + 2], v[4 * s + 3]), [at]);
+                }
+            }
+            label(read);
+            for s in 0..2 {
+                cvt.rn.f16x2.f32(b[4 * n + 2 * s], v[4 * s + 1], v[4 * s]);
+                cvt.rn.f16x2.f32(b[4 * n + 2 * s + 1], v[4 * s + 3], v[4 * s + 2]);
+            }
+        }
+        for m in 0..4 {
+            let part: [f32; 16];
+            for i in 0..16 {
+                mov.f32(part[i], 0.0);
+            }
+            for s in 0..2 {
+                let a: [f16x2; 4];
+                e4m3_f16x2::<0>(a[0], word[4 * m + s]);
+                e4m3_f16x2::<0>(a[1], word[4 * m + 2 + s]);
+                e4m3_f16x2::<2>(a[2], word[4 * m + s]);
+                e4m3_f16x2::<2>(a[3], word[4 * m + 2 + s]);
+                for n in 0..4 {
+                    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
+                        (part[4 * n], part[4 * n + 1], part[4 * n + 2], part[4 * n + 3]),
+                        (a[0], a[1], a[2], a[3]),
+                        (b[4 * n + 2 * s], b[4 * n + 2 * s + 1]),
+                        (part[4 * n], part[4 * n + 1], part[4 * n + 2], part[4 * n + 3]),
+                    );
+                }
+            }
+            for n in 0..4 {
+                for r in 0..4 {
+                    let k = 16 * n + 4 * m + r;
+                    fma.rn.f32(acc[k], part[4 * n + r], sf[2 * m + r / 2], acc[k]);
+                }
+            }
+        }
+        add.u32(gq, gq, 1);
+        bra(top);
+        label(done);
+        for i in 0..64 {
+            mul.rn.f32(acc[i], acc[i], f);
+        }
+        let out: [f32; 64];
+        trade::<UP>(acc, out, beta, lb);
+        // The pairs' runs, a grid's height of pairs apart, and of each a grid's width of quads apart: each round writes
+        // the first, and moves the others down.
+        let (col, first, wx, wy, nr, mr, t): (u32, u32, u32, u32, u32, u32, u32);
+        let runs = 4 - 2 * UP;
+        mov.u32(first, ctaid.x);
+        mov.u32(e, ntid.x);
+        mad.lo.u32(first, first, e, c);
+        mul.lo.u32(wx, e, nbx);
+        mov.u32(t, ctaid.y);
+        mov.u32(e, ntid.y);
+        mad.lo.u32(t, t, e, g);
+        mul.lo.u32(wy, e, nby);
+        mov.u32(nr, 0);
+        label(each_pair);
+        setp.ge.u32(past, nr, 4);
+        if past {
+            bra(stored);
+        }
+        setp.ge.u32(past, t, pairs);
+        if past {
+            bra(stored);
+        }
+        mov.u32(col, first);
+        mov.u32(mr, 0);
+        label(each_quad);
+        setp.ge.u32(past, mr, runs as u32);
+        if past {
+            bra(quads_stored);
+        }
+        setp.ge.u32(past, col, quads);
+        if past {
+            bra(quads_stored);
+        }
+        mad.lo.u32(e, t, quads, col);
+        mad.wide.u32(at, e, 16, y);
+        st.global.v4.f32([at], (out[0], out[1], out[2], out[3]));
+        for i in 0..4 * runs - 4 {
+            mov.f32(out[i], out[i + 4]);
+        }
+        add.u32(col, col, wx);
+        add.u32(mr, mr, 1);
+        bra(each_quad);
+        label(quads_stored);
+        for i in 0..12 * runs {
+            mov.f32(out[i], out[i + 4 * runs]);
+        }
+        add.u32(t, t, wy);
+        add.u32(nr, nr, 1);
+        bra(each_pair);
+        label(stored);
+    }
 }
