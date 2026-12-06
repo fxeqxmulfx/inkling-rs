@@ -14,4 +14,5 @@ compile_error!("ik-gpu is built for one set of GPUs: the feature `ampere` or `bl
 pub mod attention;
 pub mod dense;
 pub mod experts;
+pub mod prefill;
 pub mod vector;
