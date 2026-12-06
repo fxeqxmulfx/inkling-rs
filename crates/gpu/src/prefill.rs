@@ -641,9 +641,9 @@ pub mod kernels {
         // Each times the sigmoid of its gate, 1 / (1 + exp(-x)).
         mul.lo.u32(total, tokens, qstride);
         for n in 0..2 {
+            // Token `8 (y + n ny) + g`, as the stores below have it.
             let t: u32;
-            add.u32(t, y, ny);
-            mul.lo.u32(t, t, n as u32);
+            mul.lo.u32(t, ny, n as u32);
             add.u32(t, t, y);
             shl.b32(t, t, 3);
             add.u32(t, t, g);
