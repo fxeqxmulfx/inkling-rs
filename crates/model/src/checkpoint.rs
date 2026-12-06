@@ -239,8 +239,8 @@ fn read_json(p: &Path) -> Result<Value, String> {
     serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Reads the header `m` of safetensors file number `file`, of `len` bytes: a u64 of the header's length, then the JSON of
-/// the tensors, each with its dtype, shape and byte range after the header.
+/// Reads the header `m` of safetensors file number `file`, of `len` bytes: a u64 of the header's length, then the JSON
+/// of the tensors, each with its dtype, shape and byte range after the header.
 fn parse_header(
     m: &[u8],
     file: usize,

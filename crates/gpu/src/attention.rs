@@ -18,7 +18,7 @@ pub mod kernels {
     }
 
     /// The relative bias of each distance and head, `bias[d][h] = r[h] . proj[.][d]`, for `d < extent`: `r` is
-    /// [heads][16] and `proj` the BF16 profiles [16][extent]. A thread has a distance of a head, `ctaid.y`.
+    /// `[heads][16]` and `proj` the BF16 profiles `[16][extent]`. A thread has a distance of a head, `ctaid.y`.
     pub extern "ptx-kernel" fn rel_bias(r: *const f32, proj: *const u16, bias: *mut f32, extent: u32) {
         let (d, h, e, k): (u32, u32, u32, u32);
         let (block, size, t): (u32, u32, u32);
@@ -274,7 +274,7 @@ pub mod kernels {
     }
 
     /// Head `3 ctaid.x + j` of the attention: the partials of its `chunks` merged, the term of score 0 added, and the
-    /// output times the sigmoid of `gate`'s, into `out`, [heads][128], a thread a dimension.
+    /// output times the sigmoid of `gate`'s, into `out`, `[heads][128]`, a thread a dimension.
     pub extern "ptx-kernel" fn reduce(
         acc: *const f32,
         ml: *const f32,

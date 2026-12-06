@@ -1,16 +1,16 @@
 //! The routed experts of a step. The router picks each token's 8 experts; the GPU works out those that its cache holds,
-//! where a layer's `table` [128] gives each expert's slot, or a number not below the slots' where it has none, and the
-//! CPU the others, which the last kernel adds in.
+//! where a layer's `table` `[128]` gives each expert's slot, or a number not below the slots' where it has none, and
+//! the CPU the others, which the last kernel adds in.
 //!
 //! A slot holds an expert's matrix as the checkpoint has it, its codes in one bank and its scales in another, each
-//! [slots][rows][.]. NVFP4: a run of 16 bytes has 32 codes of E2M1, element `2j` in the low nibble of byte `j`, and its
-//! two E4M3 scales, of 16 codes each, are a `u16` of the scales' bank; the expert's factor is `amax / denominator`.
+//! `[slots][rows][.]`. NVFP4: a run of 16 bytes has 32 codes of E2M1, element `2j` in the low nibble of byte `j`, and
+//! its two E4M3 scales, of 16 codes each, are a `u16` of the scales' bank; the expert's factor is `amax / denominator`.
 //! MXFP8: a run of 16 bytes has 16 codes of E4M3, and two runs share a UE8M0 scale, `2^(s - 127)`, a byte of the
 //! scales' bank.
 //!
-//! A warp works out 32 rows of an expert, `ctaid.y` of the token's 8: 4 lanes share each row's runs, and each lane has 4
-//! rows, so that the 32 floats of the input that a run needs serve 4. The sums of a row are traded among its lanes until
-//! lane `l` has row `l` of the warp's, which it writes.
+//! A warp works out 32 rows of an expert, `ctaid.y` of the token's 8: 4 lanes share each row's runs, and each lane has
+//! 4 rows, so that the 32 floats of the input that a run needs serve 4. The sums of a row are traded among its lanes
+//! until lane `l` has row `l` of the warp's, which it writes.
 
 #[kernite_macros::kernels]
 pub mod kernels {
@@ -36,7 +36,7 @@ pub mod kernels {
     }
 
     /// The 8 experts of token `ctaid.x` of `tokens`, by a block of 128, a thread an expert: those of the largest
-    /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` [tokens][8];
+    /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
     /// and their sigmoids over the 8's sum, times `scale`, into `wts`.
     pub extern "ptx-kernel" fn route(
         logits: *const f32,
@@ -195,8 +195,8 @@ pub mod kernels {
     /// The products of the token's experts that the cache holds, in NVFP4: expert `ids[ctaid.y]`, of the 8, where
     /// `table` gives it a slot below `slots`, times its input, the `quads` runs of 32 floats at run `k * xstride` of
     /// `x`; with `UP` its gate and up rows, interleaved, into the SITU of each pair, else its rows: into row `k` of `y`
-    /// [8][.]. `factors` [128] are the layer's experts' factors. A block is [4][8][warps] and the grid [1][1][8
-    /// blocks]: block `ctaid.z` is block `ctaid.z - k blocks` of expert `k`'s, and a warp has 32 rows, which the 4
+    /// `[8][.]`. `factors` `[128]` are the layer's experts' factors. A block is `[4][8][warps]` and the grid `[1][1][8
+    /// blocks]`: block `ctaid.z` is block `ctaid.z - k blocks` of expert `k`'s, and a warp has 32 rows, which the 4
     /// threads along x share. Row `k` of `y` is the `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0,
     /// `rows / 2` where it is 1.
     #[instances(0, 1)]
@@ -459,11 +459,11 @@ pub mod kernels {
 
     /// The products of the token's experts that the cache holds, in MXFP8, as [`nvfp4`] has them: expert `ids[k]`,
     /// where `table` gives it a slot below `slots`, times its input, the `runs` runs of 32 floats at run `k * xstride`
-    /// of `x`, each the run of 32 codes of a scale's; with `UP` its gate and up rows, interleaved, into the SITU of each pair, else its rows: into row `k` of `y`
-    /// [8][.]. `factors` [128] are the layer's experts' factors. A block is [4][8][warps] and the grid [1][1][8
-    /// blocks]: block `ctaid.z` is block `ctaid.z - k blocks` of expert `k`'s, and a warp has 32 rows, which the 4
-    /// threads along x share. Row `k` of `y` is the `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0,
-    /// `rows / 2` where it is 1.
+    /// of `x`, each the run of 32 codes of a scale's; with `UP` its gate and up rows, interleaved, into the SITU of
+    /// each pair, else its rows: into row `k` of `y` `[8][.]`. `factors` `[128]` are the layer's experts' factors. A
+    /// block is `[4][8][warps]` and the grid `[1][1][8 blocks]`: block `ctaid.z` is block `ctaid.z - k blocks` of
+    /// expert `k`'s, and a warp has 32 rows, which the 4 threads along x share. Row `k` of `y` is the `outs` of the
+    /// expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn mxfp8<const UP: usize>(
         codes: *const u32,
@@ -706,11 +706,13 @@ pub mod kernels {
         }
     }
 
-    /// The end of the experts of a token: `cpu`, the sum of the experts' outputs that the CPU worked out, each times
-    /// its weight, plus row `k` of `y` [8][n] times `wts[k]` for each `k` whose expert `ids[k]` `table` gives a slot
-    /// below `slots`; then its short convolution with its ring and weights, each [n][4], `(w0 h0 + w1 h1 + w2 h2 + w3 a
-    /// + a) scale`, added to `x`. The output joins the ring. A thread a channel.
-    pub extern "ptx-kernel" fn moe_res(
+    /// The end of the experts of a token: the sum of the `PARTS` rows of `cpu` `[PARTS][n]`, the parts of the experts'
+    /// outputs that the CPU's NUMA nodes worked out, each times its weight, plus row `k` of `y` `[8][n]` times `wts[k]`
+    /// for each `k` whose expert `ids[k]` `table` gives a slot below `slots`; then its short convolution with its ring
+    /// and weights, each `[n][4]`, `(w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale`, added to `x`. The output joins the ring.
+    /// A thread a channel.
+    #[instances(1, 2, 4, 8)]
+    pub extern "ptx-kernel" fn moe_res<const PARTS: usize>(
         y: *const f32,
         wts: *const f32,
         ids: *const u32,
@@ -758,9 +760,13 @@ pub mod kernels {
             ld.global.nc.f32(wt, [at]);
             fma.rn.f32(a, wt, v, a);
         }
-        mad.wide.u32(at, i, 4, cpu);
-        ld.global.nc.f32(c, [at]);
-        add.rn.f32(a, a, c);
+        for p in 0..PARTS {
+            mov.u32(k, p as u32);
+            mad.lo.u32(e, k, n, i);
+            mad.wide.u32(at, e, 4, cpu);
+            ld.global.nc.f32(c, [at]);
+            add.rn.f32(a, a, c);
+        }
         let (h, wq): ([f32; 3], [f32; 4]);
         mad.wide.u32(at, i, 16, w);
         ld.global.nc.v4.f32((wq[0], wq[1], wq[2], wq[3]), [at]);

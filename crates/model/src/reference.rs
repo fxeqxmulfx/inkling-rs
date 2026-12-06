@@ -62,12 +62,12 @@ pub struct Expert {
 /// The controllers of a layer of the loop: of the q, k and v inputs and of the experts', in that order.
 #[derive(Clone, Debug)]
 pub struct LoopWeights {
-    /// the down products, [64][2n] each
+    /// the down products, `[64][2n]` each
     pub down: [Mat; 4],
-    /// the gain and forget products, [n][64] each
+    /// the gain and forget products, `[n][64]` each
     pub gain: [Mat; 4],
     pub forget: [Mat; 4],
-    /// the queries of the messages: of the q input and the experts', [2][n], and of the k and v inputs, [2][n]
+    /// the queries of the messages: of the q input and the experts', `[2][n]`, and of the k and v inputs, `[2][n]`
     pub q_mlp: Vec<f32>,
     pub k_v: Vec<f32>,
 }
@@ -76,21 +76,21 @@ pub struct LoopWeights {
 pub struct LayerWeights {
     /// the norms of the q, k and v inputs: one on a sliding-window layer
     pub in_norms: Vec<Vec<f32>>,
-    /// the queries of the attention's inputs, [1 or 3][n]; none on layer 0
+    /// the queries of the attention's inputs, `[1 or 3][n]`; none on layer 0
     pub attn_q: Option<Vec<f32>>,
     pub ffn_q: Vec<f32>,
     pub ffn_norm: Vec<f32>,
-    /// the projections of the q input: queries [nh][n], the output gate [nh][n], the relative states [heads * 16][n],
-    /// the sinks [heads][n]
+    /// the projections of the q input: queries `[nh][n]`, the output gate `[nh][n]`, the relative states `[heads *
+    /// 16][n]`, the sinks `[heads][n]`
     pub wq: Mat,
     pub gate: Mat,
     pub wr: Mat,
     pub sink: Mat,
-    /// of the k and v inputs [kv][n], and on a full-attention layer their convolutions' taps [kv heads * 4][n]
+    /// of the k and v inputs `[kv][n]`, and on a full-attention layer their convolutions' taps `[kv heads * 4][n]`
     pub wk: Mat,
     pub wv: Mat,
     pub taps: Option<[Mat; 2]>,
-    /// the short convolutions' weights, [4][c], the oldest input's first
+    /// the short convolutions' weights, `[4][c]`, the oldest input's first
     pub k_conv: Vec<f32>,
     pub v_conv: Vec<f32>,
     pub post_conv: Vec<f32>,
@@ -98,10 +98,10 @@ pub struct LayerWeights {
     pub wo: Mat,
     pub router: Mat,
     pub router_bias: Vec<f32>,
-    /// the clips' scales, [heads][128] and [heads][16]
+    /// the clips' scales, `[heads][128]` and `[heads][16]`
     pub q_clip: Vec<f32>,
     pub rel_clip: Vec<f32>,
-    /// the relative bias profiles, [16][extent]
+    /// the relative bias profiles, `[16][extent]`
     pub rel_proj: Vec<f32>,
     pub experts: Vec<Expert>,
     pub lp: Option<LoopWeights>,
@@ -110,12 +110,12 @@ pub struct LayerWeights {
 #[derive(Clone, Debug)]
 pub struct Weights {
     pub layers: Vec<LayerWeights>,
-    /// [vocab (padded)][n]
+    /// `[vocab (padded)][n]`
     pub embed: Mat,
     pub tok_norm: Vec<f32>,
     pub out_norm: Vec<f32>,
     pub out_q: Vec<f32>,
-    /// [vocab][n]
+    /// `[vocab][n]`
     pub unembed: Mat,
 }
 

@@ -1,4 +1,5 @@
-//! Byte-level BPE tokenizer of Inkling-2 (pre-tokenizer "inkling2": the GPT-4o split, merges ignored for whole-word tokens, no BOS).
+//! Byte-level BPE tokenizer of Inkling-2 (pre-tokenizer "inkling2": the GPT-4o split, merges ignored for whole-word
+//! tokens, no BOS).
 
 use std::collections::HashMap;
 

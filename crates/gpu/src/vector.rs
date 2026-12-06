@@ -81,8 +81,8 @@ pub mod kernels {
         label(done);
     }
 
-    /// The weights of a mix of `S` states, into `c`: each state's score `(x . q) rs / sqrt(n)` from its sums `ss[j] = x .
-    /// x` and `dq[j] = x . q`, `rs` the inverse of the state's rms, then the softmax of the scores, times `rs`.
+    /// The weights of a mix of `S` states, into `c`: each state's score `(x . q) rs / sqrt(n)` from its sums `ss[j] = x
+    /// . x` and `dq[j] = x . q`, `rs` the inverse of the state's rms, then the softmax of the scores, times `rs`.
     fn mix_weights<const S: usize>(c: [f32; S], ss: [f32; S], dq: [f32; S], n: u32) {
         let (nf, root, best, sum, e): (f32, f32, f32, f32, f32);
         cvt.rn.f32.u32(nf, n);
@@ -113,9 +113,9 @@ pub mod kernels {
         }
     }
 
-    /// `out`, the mix of the `S` states of `stack` by query `ctaid.y` of `q`, for token `ctaid.z` of `tokens`: state `j`
-    /// of the token is row `j * tokens + ctaid.z` of `stack`, the query's output row `ctaid.y * tokens + ctaid.z` of
-    /// `out`, of `n` floats each.
+    /// `out`, the mix of the `S` states of `stack` by query `ctaid.y` of `q`, for token `ctaid.z` of `tokens`: state
+    /// `j` of the token is row `j * tokens + ctaid.z` of `stack`, the query's output row `ctaid.y * tokens + ctaid.z`
+    /// of `out`, of `n` floats each.
     #[instances(1, 2, 3, 4, 5, 6)]
     pub extern "ptx-kernel" fn mix<const S: usize>(
         stack: *const f32,
@@ -232,8 +232,8 @@ pub mod kernels {
     }
 
     /// A controller of the loop: `out = cur - tanh(f) cur + tanh(g) msg` of each of the `n` channels, where `f` and `g`
-    /// are the channel's rows of `fg`, BF16 [2][n][64], forget's then gain's, times the 64 floats of `gate`, summed in
-    /// order. A thread a channel.
+    /// are the channel's rows of `fg`, BF16 `[2][n][64]`, forget's then gain's, times the 64 floats of `gate`, summed
+    /// in order. A thread a channel.
     pub extern "ptx-kernel" fn control(
         cur: *const f32,
         msg: *const f32,
@@ -306,9 +306,9 @@ pub mod kernels {
         mul.rn.f32(y, y, scale);
     }
 
-    /// The short convolution of `a`, [n], with its ring of the 3 inputs before, oldest first, and its 4 weights, each
-    /// [n][4], `(w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale`, added to `x` where `add` is 1 and written over it where it is
-    /// 0. `a` joins the ring. A thread a channel.
+    /// The short convolution of `a`, `[n]`, with its ring of the 3 inputs before, oldest first, and its 4 weights, each
+    /// `[n][4]`, `(w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale`, added to `x` where `add` is 1 and written over it where it
+    /// is 0. `a` joins the ring. A thread a channel.
     pub extern "ptx-kernel" fn conv_res(
         a: *const f32,
         w: *const f32,
@@ -353,9 +353,9 @@ pub mod kernels {
     }
 
     /// The K or V of a token, of kv head `ctaid.x` of 8, a thread a channel of its 128: the short convolution of `proj`
-    /// [1024] with its ring and weights, [1024][4], and the head's 4 `taps` [8][4], times `scale`; then the
+    /// `[1024]` with its ring and weights, `[1024][4]`, and the head's 4 `taps` `[8][4]`, times `scale`; then the
     /// head's K clipped to the norm `clip`, where `values` is 0, or its V over its rms, where 1; into row `row` of
-    /// `cache` [.][1024] as f16. The token's input joins the ring.
+    /// `cache` `[.][1024]` as f16. The token's input joins the ring.
     pub extern "ptx-kernel" fn kv_prep(
         proj: *const f32,
         taps: *const f32,
