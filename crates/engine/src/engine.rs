@@ -30,11 +30,13 @@ pub struct Options {
     pub slots: Option<usize>,
     /// How often each expert of each layer was routed to, `[layers][128]`: the cache holds the most used of each layer.
     pub counts: Option<Vec<Vec<u64>>>,
+    /// The most tokens of a prompt that a step takes at once, a multiple of 16.
+    pub batch: usize,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { ctx: 16384, nodes: None, reserve: 512 << 20, slots: None, counts: None }
+        Options { ctx: 16384, nodes: None, reserve: 512 << 20, slots: None, counts: None, batch: 1024 }
     }
 }
 
@@ -46,8 +48,8 @@ pub struct Engine {
     given: Given,
     gpu: QueuePlace<Gpu>,
     cpus: Vec<(CpuPlace, usize)>,
-    /// Whether the graph has the step's calls: a save or its restore has others for a run.
-    written: bool,
+    /// The tokens of the step whose calls the graph has: a save or its restore has others for a run.
+    written: Option<usize>,
     /// The tokens of the sequence, and the most it may have.
     tokens: Vec<u32>,
     ctx: usize,
@@ -92,7 +94,7 @@ impl Engine {
         shape::check(&hp)?;
         let cuda = Cuda::new().map_err(text)?;
         let kernels = Rc::new(Kernels::load(&cuda)?);
-        let weights = Loader { ck: &ck, hp: &hp, cuda: &cuda }.weights()?;
+        let weights = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: options.batch }.weights()?;
         let embed = ck.bf16("model.llm.embed.weight", &[hp.n_vocab_padded, hp.n_embd])?;
         // A node has whole groups of 64 of each expert's pairs, one at least.
         let count = match options.nodes.unwrap_or_else(machine_nodes).min(hp.n_ff_exp / 64) {
@@ -108,7 +110,7 @@ impl Engine {
             _ => places::<1>()?,
         };
         let gpu = graph.queue(Gpu::new(&cuda));
-        let mut memory = Memory::new(&mut graph, &hp, &cuda, &weights, options.ctx, nodes.len())?;
+        let mut memory = Memory::new(&mut graph, &hp, &cuda, &weights, options.ctx, nodes.len(), options.batch)?;
         // The cache takes what the GPU has left, as much for each layer.
         let free = cuda.memory().map_err(text)?.0.saturating_sub(options.reserve);
         let (mut cached, mut at_nodes) = (vec![], vec![]);
@@ -128,35 +130,37 @@ impl Engine {
             cached: Rc::new(cached),
             at_nodes,
             embed: Arc::new(embed),
-            ctx: options.ctx,
         };
-        memory.write(&mut graph, &given, gpu, &cpus)?;
-        let (written, tokens, ctx, saved) = (true, vec![], options.ctx, [None, None]);
+        memory.write(&mut graph, &given, gpu, &cpus, 1)?;
+        let (written, tokens, ctx, saved) = (Some(1), vec![], options.ctx, [None, None]);
         Ok(Engine { hp, graph, memory, given, gpu, cpus, written, tokens, ctx, saved })
     }
 
-    /// The step of `token`, which joins the sequence; its logits where they are `wanted`.
-    fn step(&mut self, token: u32, wanted: bool) -> Result<()> {
+    /// The step of `tokens`, at most a batch's, which join the sequence; the last one's logits where they are `wanted`.
+    /// The graph has the calls of a step of as many tokens, which it is written with where it has not.
+    fn step(&mut self, tokens: &[u32], wanted: bool) -> Result<()> {
         let pos = self.tokens.len();
-        if pos >= self.ctx {
-            return Err(format!("the sequence has {} tokens, the most the engine was made for", self.ctx));
+        if pos + tokens.len() > self.ctx {
+            return Err(format!("a sequence of {} tokens; the engine was made for {}", pos + tokens.len(), self.ctx));
         }
-        if !self.written {
-            self.memory.write(&mut self.graph, &self.given, self.gpu, &self.cpus)?;
-            self.written = true;
+        if self.written != Some(tokens.len()) {
+            self.graph.clear();
+            self.written = None;
+            self.memory.write(&mut self.graph, &self.given, self.gpu, &self.cpus, tokens.len())?;
+            self.written = Some(tokens.len());
         }
-        self.memory.token.host_mut(&self.graph).map_err(text)?[0] = token;
+        self.memory.token.host_mut(&self.graph).map_err(text)?[..tokens.len()].copy_from_slice(tokens);
         self.memory.pos.host_mut(&self.graph).map_err(text)?[0] = pos as u32;
         self.memory.want.host_mut(&self.graph).map_err(text)?[0] = u32::from(wanted);
         self.graph.run().map_err(text)?;
-        self.tokens.push(token);
+        self.tokens.extend_from_slice(tokens);
         Ok(())
     }
 
     /// Saves what `saved` is of the sequence, or with `back` brings it back, at `pos`, in a run of its own.
     fn save(&mut self, saved: Saved, pos: usize, back: bool) -> Result<()> {
         self.graph.clear();
-        self.written = false;
+        self.written = None;
         self.memory.save(&mut self.graph, &self.given, self.gpu, saved, pos, back);
         self.graph.run().map_err(text)?;
         self.graph.clear();
@@ -204,9 +208,11 @@ impl Decoder for Engine {
         Ok((logits, reused))
     }
 
+    /// The tokens, in steps of a batch's most at once, the last one's logits.
     fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
-        for (k, &token) in tokens.iter().enumerate() {
-            self.step(token, k + 1 == tokens.len())?;
+        let batch = self.memory.batch();
+        for (k, step) in tokens.chunks(batch).enumerate() {
+            self.step(step, (k + 1) * batch >= tokens.len())?;
             progress(self.tokens.len());
         }
         if tokens.is_empty() {

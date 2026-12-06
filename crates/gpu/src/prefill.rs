@@ -186,7 +186,7 @@ pub mod kernels {
         q: *const f32,
         r: *const f32,
         qp: *const f32,
-        k: *const u32,
+        k: *const u16,
         v: *const u16,
         proj: *const u32,
         out: *mut f32,
@@ -410,6 +410,7 @@ pub mod kernels {
                 }
                 for ks in 0..8 {
                     let b: [f16x2; 2];
+                    let pair: [b16; 2];
                     for half in 0..2 {
                         cvt.rn.f16x2.f32(b[half], 0.0, 0.0);
                         mad.lo.u32(col, kvh, 64, c);
@@ -418,7 +419,8 @@ pub mod kernels {
                         setp.lt.u32(inside, e, ce);
                         mad.wide.u32(at, e, 4, k);
                         if inside {
-                            ld.global.nc.b32(b[half], [at]);
+                            ld.global.nc.v2.b16((pair[0], pair[1]), [at]);
+                            mov.b32(b[half], (pair[0], pair[1]));
                         }
                     }
                     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(

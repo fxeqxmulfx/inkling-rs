@@ -27,7 +27,8 @@ fn arg(a: &[String], k: &str) -> Option<String> {
 
 fn main() -> Result<(), String> {
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: inkling-server <checkpoint dir> [--host H] [--port P] [--ctx N] [--nodes N] [--slots N]";
+    let usage =
+        "usage: inkling-server <checkpoint dir> [--host H] [--port P] [--ctx N] [--nodes N] [--slots N] [--batch N]";
     let model = a.get(1).ok_or(usage)?.clone();
     let host = arg(&a, "--host").unwrap_or("127.0.0.1".into());
     let port = arg(&a, "--port").unwrap_or("8080".into());
@@ -44,6 +45,7 @@ fn main() -> Result<(), String> {
         nodes: arg(&a, "--nodes").map(|v| v.parse().map_err(|_| format!("--nodes {v}: not a number"))).transpose()?,
         slots: arg(&a, "--slots").map(|v| v.parse().map_err(|_| format!("--slots {v}: not a number"))).transpose()?,
         reserve: num("--reserve", o.reserve >> 20)? << 20,
+        batch: num("--batch", o.batch)?,
         ..o
     };
     let ui = arg(&a, "--ui").map(PathBuf::from);

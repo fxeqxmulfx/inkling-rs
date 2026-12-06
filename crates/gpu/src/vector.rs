@@ -14,11 +14,19 @@ pub mod kernels {
         }
     }
 
-    /// `y = x / sqrt(mean(x²) + eps) w` of the `ctaid.z`th vector of `n` floats of `x` and `y`, of `tokens`, by a block
-    /// of 256.
-    pub extern "ptx-kernel" fn rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: u32, tokens: u32, eps: f32) {
+    /// `y = x / sqrt(mean(x²) + eps) w` of the `ctaid.z`th vector of `n` floats of `x`, of `tokens`, into `y` at
+    /// `stride` floats from the vector before's, `n` at least, by a block of 256.
+    pub extern "ptx-kernel" fn rms_norm(
+        x: *const f32,
+        w: *const f32,
+        y: *mut f32,
+        n: u32,
+        tokens: u32,
+        stride: u32,
+        eps: f32,
+    ) {
         let sums: shared<[f32; 256]>;
-        let (t, s, i, e, base, mine): (u32, u32, u32, u32, u32, u32);
+        let (t, s, i, e, base, out, mine): (u32, u32, u32, u32, u32, u32, u32);
         let (v, ss, f, g): (f32, f32, f32, f32);
         let (at, at_w): (u64, u64);
         let past: pred;
@@ -29,6 +37,7 @@ pub mod kernels {
         if past {
             ret();
         }
+        mul.lo.u32(out, base, stride);
         mul.lo.u32(base, base, n);
         mov.f32(ss, 0.0);
         mov.u32(i, t);
@@ -67,6 +76,10 @@ pub mod kernels {
         if past {
             bra(done);
         }
+        setp.ge.u32(past, i, stride);
+        if past {
+            bra(done);
+        }
         add.u32(e, base, i);
         mad.wide.u32(at, e, 4, x);
         mad.wide.u32(at_w, i, 4, w);
@@ -74,6 +87,7 @@ pub mod kernels {
         ld.global.nc.f32(g, [at_w]);
         mul.rn.f32(v, v, f);
         mul.rn.f32(v, v, g);
+        add.u32(e, out, i);
         mad.wide.u32(at, e, 4, y);
         st.global.f32([at], v);
         add.u32(i, i, s);

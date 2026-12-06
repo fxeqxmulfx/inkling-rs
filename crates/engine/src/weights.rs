@@ -52,9 +52,11 @@ pub struct Layer {
     /// The clips' scales, `[heads][128]` and `[heads][16]`.
     pub q_clip: Buffer<f32>,
     pub rel_clip: Buffer<f32>,
-    /// The relative bias profiles, BF16 `[16][extent]`, and the extent.
+    /// The relative bias profiles, BF16 `[16][extent]`, and the extent; and the same as `flash` reads them, `[pad +
+    /// extent][16]` as words, the first `pad` rows 0.
     pub rel_proj: Buffer<u16>,
     pub extent: usize,
+    pub profiles: Buffer<u32>,
     /// Of a layer of the loop's core: its controllers, of the q, k and v inputs and the experts', and the queries of
     /// its messages, `[4][n]`.
     pub controllers: Option<([Controller; 4], Buffer<f32>)>,
@@ -77,6 +79,18 @@ fn att_order(wo: &[u16], n: usize) -> Vec<u32> {
     words
 }
 
+/// The relative profiles `rel`, BF16 `[16][extent]`, as `flash` reads them: `[pad + extent][16]` as words, two values
+/// each, the first in the low half, the first `pad` rows 0.
+fn profiles(rel: &[u16], extent: usize, pad: usize) -> Vec<u32> {
+    let mut words = vec![0u32; (pad + extent) * REL / 2];
+    for (d, row) in words[pad * REL / 2..].as_chunks_mut::<{ REL / 2 }>().0.iter_mut().enumerate() {
+        for (i, w) in row.iter_mut().enumerate() {
+            *w = u32::from(rel[2 * i * extent + d]) | u32::from(rel[(2 * i + 1) * extent + d]) << 16;
+        }
+    }
+    words
+}
+
 /// The GPU's weights but the experts'.
 pub struct Weights {
     pub layers: Vec<Layer>,
@@ -87,6 +101,8 @@ pub struct Weights {
     /// The weights of a norm that has none, 1s, `[n]`, and the taps of a layer that has none, 0s, `[8][4]`.
     pub ones: Buffer<f32>,
     pub no_taps: Buffer<f32>,
+    /// The rows of 0 before each layer's `profiles`: as many as `flash` takes of a batch's most tokens.
+    pub pad: usize,
 }
 
 /// What reads the weights of the checkpoint to the GPU.
@@ -94,6 +110,8 @@ pub(crate) struct Loader<'a> {
     pub ck: &'a Checkpoint,
     pub hp: &'a Hp,
     pub cuda: &'a Cuda,
+    /// The rows of 0 before the relative profiles that `flash` reads.
+    pub pad: usize,
 }
 
 impl Loader<'_> {
@@ -235,6 +253,7 @@ impl Loader<'_> {
             router_bias: self.vector(&name("mlp.gate.bias"), &[hp.n_expert])?,
             q_clip: self.vector(&name("attn.q_l2_clip.scale"), &[HEADS, HEAD])?,
             rel_clip: self.vector(&name("attn.rel_l2_clip.scale"), &[HEADS, REL])?,
+            profiles: self.upload(&profiles(&rel, extent, self.pad))?,
             rel_proj: self.upload(&rel)?,
             extent,
             controllers,
@@ -253,6 +272,7 @@ impl Loader<'_> {
             unembed: self.dense(&[("model.llm.unembed.weight".into(), hp.n_vocab_padded)], n)?,
             ones: self.upload(&vec![1.0; n])?,
             no_taps: self.upload(&[0.0; KV_HEADS * 4])?,
+            pad: self.pad,
         })
     }
 }
@@ -279,5 +299,23 @@ mod tests {
             }
         }
         assert_eq!(att_col(4, 37), 1024 + 128 * 2 + 16 + 5);
+    }
+
+    /// Row `pad + d` of the profiles as `flash` reads them has value `i` of distance `d`, and the rows before are 0.
+    #[test]
+    fn the_profiles_are_by_distance_after_the_pad() {
+        let (extent, pad) = (5, 3);
+        let rel: Vec<u16> = (0..REL * extent).map(|i| i as u16 + 1).collect();
+        let words = profiles(&rel, extent, pad);
+        assert_eq!(words.len(), (pad + extent) * REL / 2);
+        let value = |row: usize, i: usize| (words[row * REL / 2 + i / 2] >> (16 * (i % 2))) as u16;
+        for i in 0..REL {
+            for row in 0..pad {
+                assert_eq!(value(row, i), 0);
+            }
+            for d in 0..extent {
+                assert_eq!(value(pad + d, i), rel[i * extent + d]);
+            }
+        }
     }
 }

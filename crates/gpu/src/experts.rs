@@ -35,7 +35,7 @@ pub mod kernels {
         rcp.rn.f32(y, y);
     }
 
-    /// The 8 experts of token `ctaid.x` of `tokens`, by a block of 128, a thread an expert: those of the largest
+    /// The 8 experts of token `ctaid.y` of `tokens`, by a block of 128, a thread an expert: those of the largest
     /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
     /// and their sigmoids over the 8's sum, times `scale`, into `wts`.
     pub extern "ptx-kernel" fn route(
@@ -53,7 +53,7 @@ pub mod kernels {
         let (past, inside, more, tie): (pred, pred, pred, pred);
         let at: u64;
         mov.u32(t, tid.x);
-        mov.u32(token, ctaid.x);
+        mov.u32(token, ctaid.y);
         setp.ge.u32(past, token, tokens);
         if past {
             ret();
