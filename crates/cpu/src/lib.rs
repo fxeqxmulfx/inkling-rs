@@ -8,14 +8,14 @@
 //! put in the same order first, by [`order`], which the rows share.
 //!
 //! [`Experts`] are a layer's experts at one NUMA node, which has a part of each expert's pairs of gate and up rows,
-//! and a step of theirs gives the node's part of a token's output.
+//! and a step of theirs gives the node's part of a token's output, and a batch the node's part of a batch's outputs.
 
 mod experts;
 pub mod mxfp8;
 pub mod nvfp4;
 mod situ;
 
-pub use experts::{Experts, Source};
+pub use experts::{Experts, Room, Source};
 pub use situ::situ;
 
 /// The format of a layer's experts, as the checkpoint has them.
