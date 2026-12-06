@@ -1079,22 +1079,17 @@ impl Memory {
             Ok(k.vector.rms_norm(norms(t), &x, &w.layers[ip].ffn_norm, &mut y, n32, t32, n32, eps)?)
         });
         let (k, w, scale, e) = (given.kernels.clone(), given.weights.clone(), hp.w_scale, hp.n_expert);
+        // The experts and their weights, on the GPU and for the nodes, with the input.
         let (used, outs) = (m.ids.part_mut(..t * USED), m.wts.part_mut(..t * USED));
-        let access = (m.xn.part(..tn), m.logits_r.part_mut(..t * e), used, outs);
-        gpu.call(g, access, move |(x, mut logits, mut ids, mut wts)| -> Done {
+        let host = (m.xn_host.part_mut(..tn), m.ids_host.part_mut(..t * USED), m.wts_host.part_mut(..t * USED));
+        let access = ((m.xn.part(..tn), m.logits_r.part_mut(..t * e), used, outs), host);
+        gpu.call(g, access, move |((x, mut logits, mut ids, mut wts), (mut xh, mut ih, mut wh))| -> Done {
             let l = &w.layers[ip];
             product(&k, &l.router, &x, &mut logits, t)?;
-            let g = grid([1, t, 1], [128, 1, 1]);
-            Ok(k.experts.route(g, &logits, &l.router_bias, &mut ids, &mut wts, t32, scale)?)
-        });
-        // What the nodes are given.
-        let c = given.cuda.clone();
-        let access = (m.xn.part(..tn), m.ids.part(..t * USED), m.wts.part(..t * USED));
-        let host = (m.xn_host.part_mut(..tn), m.ids_host.part_mut(..t * USED), m.wts_host.part_mut(..t * USED));
-        gpu.call(g, (access, host), move |((xn, ids, wts), (mut xh, mut ih, mut wh))| -> Done {
-            c.copy(&mut xh, &xn)?;
-            c.copy(&mut ih, &ids)?;
-            Ok(c.copy(&mut wh, &wts)?)
+            let (g, quads) = (grid([1, t, 1], [128, 1, 1]), (n / 4) as u32);
+            let bias = &l.router_bias;
+            Ok(k.experts
+                .route(g, &logits, bias, &x, &mut ids, &mut wts, &mut xh, &mut ih, &mut wh, t32, quads, scale)?)
         });
         if t == 1 {
             m.token_experts(g, given, gpu, cpus, v);

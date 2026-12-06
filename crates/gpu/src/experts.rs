@@ -37,13 +37,20 @@ pub mod kernels {
 
     /// The 8 experts of token `ctaid.y` of `tokens`, by a block of 128, a thread an expert: those of the largest
     /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
-    /// and their sigmoids over the 8's sum, times `scale`, into `wts`.
+    /// and their sigmoids over the 8's sum, times `scale`, into `wts`. Each into `ids_h` and `wts_h` too, and the
+    /// token's input to the experts, `x`, `quads` runs of 4 floats, into `x_h`: memory that the host reads, for the
+    /// experts that the CPUs have.
     pub extern "ptx-kernel" fn route(
         logits: *const f32,
         bias: *const f32,
+        x: *const f32,
         ids: *mut u32,
         wts: *mut f32,
+        x_h: *mut f32,
+        ids_h: *mut u32,
+        wts_h: *mut f32,
         tokens: u32,
+        quads: u32,
         scale: f32,
     ) {
         // Keys at 0, sigmoids at 512, ranks at 1024, indexes at 1536, the 8's sigmoids at 2048.
@@ -58,6 +65,24 @@ pub mod kernels {
         if past {
             ret();
         }
+        // The token's input, for the host: runs of 4 floats, each thread's `tid.x` and every `ntid.x` after.
+        let (q, size): (u32, u32);
+        let run: [f32; 4];
+        mov.u32(size, ntid.x);
+        mov.u32(q, t);
+        label(copying);
+        setp.ge.u32(past, q, quads);
+        if past {
+            bra(copied);
+        }
+        mad.lo.u32(e, token, quads, q);
+        mad.wide.u32(at, e, 16, x);
+        ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
+        mad.wide.u32(at, e, 16, x_h);
+        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
+        add.u32(q, q, size);
+        bra(copying);
+        label(copied);
         setp.lt.u32(inside, t, 128);
         mov.f32(l, 0.0);
         mov.f32(b, f32::NEG_INFINITY);
@@ -156,6 +181,10 @@ pub mod kernels {
         mad.wide.u32(at, e, 4, ids);
         st.global.u32([at], id);
         mad.wide.u32(at, e, 4, wts);
+        st.global.f32([at], s);
+        mad.wide.u32(at, e, 4, ids_h);
+        st.global.u32([at], id);
+        mad.wide.u32(at, e, 4, wts_h);
         st.global.f32([at], s);
     }
 
