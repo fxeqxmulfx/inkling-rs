@@ -163,6 +163,10 @@ pub struct Memory {
     qproj: Mem<Buffer<f32>>,
     kproj: Mem<Buffer<f32>>,
     vproj: Mem<Buffer<f32>>,
+    /// What a full-attention layer's clips are times, of each token, which the host writes before a run, and a sliding
+    /// window's, 1s.
+    taus: Mem<Buffer<f32>>,
+    ones: Mem<Buffer<f32>>,
     /// The queries and relative states clipped, the relative biases `[extent][24]`, the partials of each query head of
     /// a kv head and their most scores and sums, `[chunks][8][128]` each, and the attention's output.
     q: Mem<Buffer<f32>>,
@@ -259,6 +263,8 @@ impl Memory {
             qproj: buffer(g, qrows)?,
             kproj: buffer(g, kvrows)?,
             vproj: buffer(g, kvrows)?,
+            taus: buffer(g, 1)?,
+            ones: g.memory(Box::new(cuda.upload(&[1.0f32]).map_err(text)?)).map_err(text)?,
             q: buffer(g, nh)?,
             r: buffer(g, HEADS * REL)?,
             bias: buffer(g, extent * HEADS)?,
@@ -421,6 +427,11 @@ impl Memory {
                 Ok(())
             },
         );
+        // The clips' factor of the token's position.
+        let h = hp.clone();
+        gpu.call(g, (m.pos.part(..), m.taus.part_mut(..)), move |(pos, mut taus)| -> Done {
+            Ok(taus.write(&[h.tau(pos.first().map_or(0, |&p| p as usize))])?)
+        });
         let (k, w) = (given.kernels.clone(), given.weights.clone());
         gpu.call(g, (m.embedded.part(..), m.stack.part_mut(..n)), move |(x, mut y)| -> Done {
             Ok(k.vector.rms_norm(grid([1, 1, 1], [256, 1, 1]), &x, &w.tok_norm, &mut y, n32, 1, eps)?)
@@ -548,10 +559,6 @@ impl Memory {
         let cap = cap(hp, swa, given.ctx);
         let window = if swa { hp.n_swa } else { usize::MAX };
         let (qk_clip, rel_clip) = (hp.qk_clip, hp.rel_clip);
-        let tau = {
-            let hp = hp.clone();
-            move |pos: &[u32]| if swa { 1.0 } else { hp.tau(pos.first().map_or(0, |&p| p as usize)) }
-        };
         let row = move |pos: &[u32]| (cap - 1 - pos.first().map_or(0, |&p| p as usize) % cap) as u32;
         // K and V into the caches.
         let cscale = 1.0 / (((if swa { 1 } else { 2 }) * hp.n_conv + 1) as f32).sqrt();
@@ -583,19 +590,16 @@ impl Memory {
         }
         // The queries and the relative states, clipped, and the relative biases.
         let (qp, gp, rp, sp) = (l.q.parts[0].clone(), l.q.parts[1].clone(), l.q.parts[2].clone(), l.q.parts[3].clone());
-        let (k, w) = (given.kernels.clone(), given.weights.clone());
-        gpu.call(g, (m.pos.part(..), m.qproj.part(qp), m.q.part_mut(..)), move |(pos, x, mut y)| -> Done {
+        let post = || if swa { m.ones.part(..) } else { m.taus.part(..) };
+        let (k, w, qrows) = (given.kernels.clone(), given.weights.clone(), l.q.rows as u32);
+        gpu.call(g, (post(), m.qproj.part(qp), m.q.part_mut(..)), move |(post, x, mut y)| -> Done {
             let g = grid([HEADS, 1, 1], [HEAD, 1, 1]);
-            Ok(k.vector.clip_q(g, &x, &w.layers[ip].q_clip, &mut y, HEADS as u32, qk_clip, tau(pos))?)
+            Ok(k.vector.clip_q(g, &x, &w.layers[ip].q_clip, &post, &mut y, HEADS as u32, 1, qrows, qk_clip)?)
         });
-        let tau = {
-            let hp = hp.clone();
-            move |pos: &[u32]| if swa { 1.0 } else { hp.tau(pos.first().map_or(0, |&p| p as usize)) }
-        };
         let (k, w) = (given.kernels.clone(), given.weights.clone());
-        gpu.call(g, (m.pos.part(..), m.qproj.part(rp), m.r.part_mut(..)), move |(pos, x, mut y)| -> Done {
-            let rels = (HEADS * REL) as u32;
-            Ok(k.vector.clip_r(each(HEADS * REL), &x, &w.layers[ip].rel_clip, &mut y, rels, rel_clip, tau(pos))?)
+        gpu.call(g, (post(), m.qproj.part(rp), m.r.part_mut(..)), move |(post, x, mut y)| -> Done {
+            let (rels, clip) = ((HEADS * REL) as u32, &w.layers[ip].rel_clip);
+            Ok(k.vector.clip_r(each(HEADS * REL), &x, clip, &post, &mut y, rels, 1, qrows, rel_clip)?)
         });
         let (k, w, extent) = (given.kernels.clone(), given.weights.clone(), l.extent);
         gpu.call(g, (m.r.part(..), m.bias.part_mut(..extent * HEADS)), move |(r, mut bias)| -> Done {
@@ -637,18 +641,8 @@ impl Memory {
         );
         gpu.call(g, access, move |((pos, a0, a1, a2), (ml, gate, mut att))| -> Done {
             let (_, chunks) = keys(pos.first().map_or(0, |&p| p as usize), cap, window);
-            for (j, acc) in [a0, a1, a2].iter().enumerate() {
-                k.attention.reduce(
-                    grid([KV_HEADS, 1, 1], [128, 1, 1]),
-                    acc,
-                    &ml,
-                    &gate,
-                    &mut att,
-                    chunks as u32,
-                    j as u32,
-                )?;
-            }
-            Ok(())
+            let g = grid([KV_HEADS, GROUP, 1], [16, 1, HEAD / 16]);
+            Ok(k.attention.reduce(g, &a0, &a1, &a2, &ml, &gate, &mut att, chunks as u32)?)
         });
         // The output's projection, and its convolution onto the stream: a visit that starts a block writes it to the
         // row after its input's.
@@ -909,7 +903,7 @@ impl Memory {
         let access = (src, m.msgs.part(msg * n..(msg + 1) * n), m.gates.part(..), m.ctl.part_mut(c * n..(c + 1) * n));
         gpu.call(g, access, move |(cur, msg, gates, mut out)| -> Done {
             let fg = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.0[c].fg;
-            Ok(k.vector.control(each(n), &cur, &msg, &gates, fg, &mut out, n32)?)
+            Ok(k.vector.control(each(n), &cur, &msg, &gates, fg, &mut out, n32, 1)?)
         });
     }
 }

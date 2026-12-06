@@ -271,33 +271,45 @@ pub mod kernels {
         st.global.f32([at], pick);
     }
 
-    /// Head `3 ctaid.x + j` of the attention: the partials of its `chunks` merged, the term of score 0 added, and the
-    /// output times the sigmoid of `gate`'s, into `out`, `[heads][128]`, a thread a dimension.
+    /// Head `h = 3 ctaid.x + ctaid.y` of the attention: the partials of its `chunks` merged, the term of score 0 added,
+    /// and the output times the sigmoid of `gate`'s, into `out`. The partials of a kv head's query heads are `acc_0`,
+    /// `acc_1` and `acc_2`. A block is `[16][1][8]`, the grid `[8][3]`: a thread has dimension `d = 16 tid.z + tid.x`,
+    /// which goes to `1024 ctaid.y + 128 tid.z + 16 ctaid.x + tid.x` of `out`, the order of the dimensions that the
+    /// output's projection takes, and that `flash` writes.
     pub extern "ptx-kernel" fn reduce(
-        acc: *const f32,
+        acc_0: *const f32,
+        acc_1: *const f32,
+        acc_2: *const f32,
         ml: *const f32,
         gate: *const f32,
         out: *mut f32,
         chunks: u32,
-        j: u32,
     ) {
-        let (t, g, c, e, row, h): (u32, u32, u32, u32, u32, u32);
-        let past: pred;
+        let (t, g, j, c, e, row, h): (u32, u32, u32, u32, u32, u32, u32);
+        let (past, which): (pred, pred);
         let at: u64;
-        mov.u32(t, tid.x);
         mov.u32(g, ctaid.x);
-        setp.ge.u32(past, g, 8);
-        if past {
-            ret();
-        }
+        mov.u32(j, ctaid.y);
         setp.ge.u32(past, j, 3);
         if past {
             ret();
         }
-        setp.ge.u32(past, t, 128);
+        setp.ge.u32(past, g, 8);
         if past {
             ret();
         }
+        // The dimension.
+        mov.u32(t, tid.z);
+        setp.ge.u32(past, t, 8);
+        if past {
+            ret();
+        }
+        mov.u32(e, tid.x);
+        setp.ge.u32(past, e, 16);
+        if past {
+            ret();
+        }
+        mad.lo.u32(t, t, 16, e);
         let (m, l, a, cm, cl, ca, best, x, y): (f32, f32, f32, f32, f32, f32, f32, f32, f32);
         mov.f32(m, f32::NEG_INFINITY);
         mov.f32(l, 0.0);
@@ -314,8 +326,22 @@ pub mod kernels {
         ld.global.nc.f32(cm, [at]);
         ld.global.nc.f32(cl, [at + 12]);
         mad.lo.u32(e, row, 128, t);
-        mad.wide.u32(at, e, 4, acc);
-        ld.global.nc.f32(ca, [at]);
+        mov.f32(ca, 0.0);
+        mad.wide.u32(at, e, 4, acc_0);
+        setp.eq.u32(which, j, 0);
+        if which {
+            ld.global.nc.f32(ca, [at]);
+        }
+        mad.wide.u32(at, e, 4, acc_1);
+        setp.eq.u32(which, j, 1);
+        if which {
+            ld.global.nc.f32(ca, [at]);
+        }
+        mad.wide.u32(at, e, 4, acc_2);
+        setp.eq.u32(which, j, 2);
+        if which {
+            ld.global.nc.f32(ca, [at]);
+        }
         // A chunk of no keys has l = 0, and changes nothing.
         let empty: pred;
         setp.eq.f32(empty, cl, 0.0);
@@ -364,6 +390,14 @@ pub mod kernels {
         ex2.approx.f32(x, x);
         add.rn.f32(x, x, 1.0);
         div.rn.f32(a, a, x);
+        // `tid.x + 16 ctaid.x` along x, `ctaid.y` along y and `tid.z` along z.
+        mov.u32(e, ctaid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(e, e, 16, t);
+        mov.u32(t, ctaid.y);
+        mad.lo.u32(e, t, 1024, e);
+        mov.u32(t, tid.z);
+        mad.lo.u32(e, t, 128, e);
         mad.wide.u32(at, e, 4, out);
         st.global.f32([at], a);
     }

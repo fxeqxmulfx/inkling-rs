@@ -8,7 +8,7 @@ use ik_model::checkpoint::{Checkpoint, Dtype};
 use ik_model::config::Hp;
 use kernite_cuda::{Buffer, Cuda, Plain};
 
-use crate::shape::{GATES, HEAD, HEADS, KV, KV_HEADS, REL, WARP_ROWS};
+use crate::shape::{GATES, HEAD, HEADS, KV, KV_HEADS, REL, WARP_ROWS, att_col};
 use crate::{Result, text};
 
 /// A BF16 matrix, its rows as words of two values, the first in the low half, as `gemv` reads them; made of parts, the
@@ -60,6 +60,23 @@ pub struct Layer {
     pub controllers: Option<([Controller; 4], Buffer<f32>)>,
 }
 
+/// `wo`, the attention's output projection, BF16 `[n][3072]`: each row's columns in the order of [`att_col`], that of
+/// the attention's output.
+fn att_order(wo: &[u16], n: usize) -> Vec<u32> {
+    let nh = HEADS * HEAD;
+    let mut words = vec![0u32; n * nh / 2];
+    let mut row = vec![0u16; nh];
+    for (src, dst) in wo.chunks_exact(nh).zip(words.chunks_exact_mut(nh / 2)) {
+        for (h, d) in (0..HEADS).flat_map(|h| (0..HEAD).map(move |d| (h, d))) {
+            row[att_col(h, d)] = src[h * HEAD + d];
+        }
+        for (w, &[lo, hi]) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
+            *w = u32::from(lo) | u32::from(hi) << 16;
+        }
+    }
+    words
+}
+
 /// The GPU's weights but the experts'.
 pub struct Weights {
     pub layers: Vec<Layer>,
@@ -92,6 +109,13 @@ impl Loader<'_> {
     /// `values` in a buffer of the GPU's.
     pub fn upload<T: Plain>(&self, values: &[T]) -> Result<Buffer<T>> {
         self.cuda.upload(values).map_err(text)
+    }
+
+    /// The attention's output projection of layer `i`, its columns in the order of the attention's output.
+    fn wo(&self, i: usize) -> Result<Dense> {
+        let (n, nh) = (self.hp.n_embd, HEADS * HEAD);
+        let wo: Vec<u16> = self.ck.bf16(&format!("model.llm.layers.{i}.attn.wo_ud.weight"), &[n, nh])?;
+        Ok(Dense { w: self.upload(&att_order(&wo, n))?, rows: n, k: nh, parts: std::iter::once(0..n).collect() })
     }
 
     /// Float tensor `name` of `shape` on the GPU.
@@ -206,7 +230,7 @@ impl Loader<'_> {
             v_conv,
             post_conv: self.conv(&name("attn_sconv.weight"), n, false)?,
             ffn_conv: self.conv(&name("mlp_sconv.weight"), n, false)?,
-            wo: self.dense(&[(attn("wo_ud"), n)], nh)?,
+            wo: self.wo(i)?,
             router: self.dense(&[(name("mlp.gate.weight"), hp.n_expert)], n)?,
             router_bias: self.vector(&name("mlp.gate.bias"), &[hp.n_expert])?,
             q_clip: self.vector(&name("attn.q_l2_clip.scale"), &[HEADS, HEAD])?,
@@ -230,5 +254,30 @@ impl Loader<'_> {
             ones: self.upload(&vec![1.0; n])?,
             no_taps: self.upload(&[0.0; KV_HEADS * 4])?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each value of a row of the output's projection goes to the column of its head's dimension in the attention's
+    /// output, and the columns are each one of them.
+    #[test]
+    fn the_output_projection_takes_the_attention_in_its_order() {
+        let (n, nh) = (2, HEADS * HEAD);
+        let wo: Vec<u16> = (0..n * nh).map(|i| i as u16).collect();
+        let words = att_order(&wo, n);
+        let value = |row: usize, col: usize| (words[(row * nh + col) / 2] >> (16 * (col % 2))) as u16;
+        let mut seen = vec![false; nh];
+        for (h, d) in (0..HEADS).flat_map(|h| (0..HEAD).map(move |d| (h, d))) {
+            let col = att_col(h, d);
+            assert!(!seen[col], "head {h} dimension {d} at column {col} twice");
+            seen[col] = true;
+            for row in 0..n {
+                assert_eq!(value(row, col), (row * nh + h * HEAD + d) as u16);
+            }
+        }
+        assert_eq!(att_col(4, 37), 1024 + 128 * 2 + 16 + 5);
     }
 }

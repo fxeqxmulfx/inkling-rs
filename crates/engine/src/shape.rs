@@ -30,6 +30,13 @@ pub const STATES: usize = 6;
 /// past the window, so that the branch leaves the window's rows of the checkpoint as they are.
 pub const T_MAX: usize = ik_model::decoder::BRANCH;
 
+/// Where the attention's output has dimension `d` of head `h`, as `flash` and `reduce` write it: the heads of a query
+/// head's place in its kv head, `h % 3`, by 1024 floats, then the 16 dimensions of each run of 16 of each kv head, so
+/// that each kernel writes runs of 16 floats.
+pub fn att_col(h: usize, d: usize) -> usize {
+    1024 * (h % GROUP) + 128 * (d / 16) + 16 * (h / GROUP) + d % 16
+}
+
 /// Whether `hp` is of the shape the kernels are written for; an error says what is not.
 pub fn check(hp: &Hp) -> Result<(), String> {
     let fixed = [
