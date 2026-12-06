@@ -23,6 +23,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ik_cpu::{Experts, Room, order};
 use ik_model::config::Hp;
@@ -135,6 +136,11 @@ fn each(n: usize, tokens: usize) -> Grid {
 fn norms(tokens: usize) -> Grid {
     grid([1, 1, tokens], [256, 1, 1])
 }
+
+/// How long a node's threads spin for the next launch before they sleep: longer than a token takes, since a token
+/// misses the GPU's cache at some visits only, and a thread woken from its sleep, once its core has gone idle, costs
+/// the visit about 100 us.
+const NODE_SPIN: Duration = Duration::from_millis(30);
 
 /// The dense product of one token, `y = d x`, as [`gemv`](ik_gpu::dense::kernels) has it: of a block for each 2, 8 or
 /// 32 rows, as many as leave the GPU about 64 blocks at least, and of a warp for each 256 of `k`, 16 at most.
@@ -1327,7 +1333,7 @@ impl Memory {
                     return Ok(());
                 }
                 order(&[xn], &mut ordered);
-                Ok(node.step(place.grid(1, threads), &ordered, &misses[..count], &mut act, out)?)
+                Ok(node.step(place.grid(1, threads).spin(NODE_SPIN), &ordered, &misses[..count], &mut act, out)?)
             });
         }
         // Their sum, convolved, onto the stream.
