@@ -4,7 +4,7 @@
 # Usage:  ./run-inkling-rs.sh [extra args...]
 # Env:    MODEL (~/models/thinkingmachines/Inkling-2-Mini: the safetensors checkpoint, tools/fetch-safetensors.sh)
 #         CTX (131072)  PORT (8080)  HOST (127.0.0.1)
-#         IK_THREADS  expert CPU threads: "8" (default, unpinned) or a CPU list "0,2,4,6,8,10"
+#         GPU (blackwell)  the GPUs the kernels are built for: blackwell (sm_120) or ampere (sm_86)
 #         MEM_MAX (20G)  the server's memory limit: it runs in a systemd scope of its own with this MemoryMax and no
 #                        swap, so that running out of memory stops the server, not the terminal it was started from.
 #                        MEM_MAX= runs it without a limit.
@@ -20,7 +20,7 @@ if [[ ! -f "$MODEL/config.json" ]]; then
   exit 1
 fi
 # rebuild if the sources changed (a no-op otherwise); CPU features are detected at run time
-cargo build --release -q -p ik-engine --bin inkling-server
+cargo build --release -q -p ik-server --bin inkling-server --no-default-features --features "${GPU:-blackwell}"
 # the browser UI: llama.cpp's chat app in ./ui (tools/fetch-ui.sh downloads it); API only without it
 UI_ARGS=()
 if [[ -f ui/index.html ]]; then UI_ARGS=(--ui "$PWD/ui"); fi
