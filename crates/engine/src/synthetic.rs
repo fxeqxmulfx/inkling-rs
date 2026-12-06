@@ -444,6 +444,38 @@ mod tests {
         }
     }
 
+    /// The caches of full attention grow as a sequence does, past their first granule, with its rows where they were,
+    /// and give the memory back to the cache of experts as a shorter one starts, which reads the experts it takes again
+    /// from the checkpoint: the logits are the reference's all the while. The cache of experts leaves free all but a
+    /// little of the GPU's memory, so that the growth takes its slots. It runs where a GPU is.
+    #[test]
+    fn the_caches_grow_with_the_sequence_and_give_back_what_a_shorter_one_does_not_need() {
+        let Ok(cuda) = kernite_cuda::Cuda::new() else {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        };
+        let s = Synthetic::new(5);
+        let dir = Scratch::new("growth");
+        s.write(&dir.0).unwrap();
+        let prompt: Vec<u32> = (0..1100).map(|i| (i * 7 % 50) as u32).collect();
+        let script = |d: &mut dyn Decoder| {
+            let mut out = vec![d.feed(&prompt, &mut |_, _| {}).unwrap().0, d.decode(9).unwrap()];
+            out.push(d.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
+            out
+        };
+        let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 4096));
+        let reserve = cuda.memory().unwrap().0.saturating_sub(48 << 20);
+        let options = Options { ctx: 4096, nodes: Some(1), reserve, batch: 512, ..Options::default() };
+        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        let at_load = engine.slots();
+        let got = script(&mut engine);
+        eprintln!("expert slots: {at_load} at load, {} after the short sequence", engine.slots());
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            let (worst, most) = apart(got, want);
+            assert!(worst <= 2e-3 * most.max(1.0), "logits {k}: {worst} apart");
+        }
+    }
+
     /// The reference's decoder goes back as it starts again: its script's logits are those of the same tokens fed
     /// to a new sequence.
     #[test]

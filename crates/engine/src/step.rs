@@ -12,12 +12,15 @@
 //! again from the prelude's output.
 //!
 //! The caches of K and V hold a position's row before the rows of the positions before it, so that a token's keys are
-//! one run of rows, or two where a sliding window's ring wraps: the row of position `p` is `cap - 1 - p % cap`.
+//! one run of rows, or two where a sliding window's ring wraps: the row of position `p` is `cap - 1 - p % cap`. They
+//! are buffers of [`Kv`]'s, not the graph's memory, so that the full-attention ones are made anew with more rows as the
+//! sequence grows: the calls that reach them are all at the GPU, whose calls run in the order they are written.
 //!
 //! A batch's experts: those that the GPU's cache holds go in items of 32 of a pair of a token and an expert, which the
 //! host groups by slot; the nodes take the others, grouped by expert; and each token's sum is convolved onto its
 //! stream. A batch's short convolutions read the 3 inputs of their rings before the batch's, and leave its last 3.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -136,11 +139,51 @@ fn rows_grid(rows: usize) -> Grid {
     grid([1, rows.div_ceil(4 * 32), 1], [32, 4, 1])
 }
 
-/// The rows of the caches of a slot: a full-attention layer's hold the longest sequence, and the 16 positions after it
-/// that a batch's last block of queries reads; a sliding-window layer's its window, and a branch's tokens after it, or
-/// a batch's, the more.
-fn cap(hp: &Hp, swa: bool, ctx: usize, batch: usize) -> usize {
-    if swa { hp.n_swa + T_MAX.max(batch) } else { ctx + 16 }
+/// The rows of a full-attention slot's caches for a sequence of `len` tokens, of `ctx` at most: the sequence's, and the
+/// 16 positions after it that a batch's last block of queries reads, in whole granules of the GPU's memory, 1024 rows of
+/// 2 KiB, and `ctx + 16` at most.
+pub fn full_rows(len: usize, ctx: usize) -> usize {
+    (len + 16).next_multiple_of(1024).min(ctx + 16)
+}
+
+/// The caches of K and V of each slot, `[rows][1024]` each, f16: a sliding window's hold its window, and a branch's
+/// tokens after it, or a batch's, the more; a full-attention slot's the sequence, as [`full_rows`] gives them. The
+/// calls at the GPU borrow each while they are made.
+pub struct Kv {
+    /// Of each slot, K and V.
+    caches: Vec<[RefCell<Buffer<u16>>; 2]>,
+    /// The rows of each slot's.
+    rows: Vec<usize>,
+    /// The slots of full attention.
+    full: Vec<usize>,
+}
+
+impl Kv {
+    /// The rows of each cache of full attention.
+    fn full_rows(&self) -> Option<usize> {
+        self.full.first().map(|&il| self.rows[il])
+    }
+
+    /// Makes each cache of full attention one of `rows` rows, by `cuda`, with its first `used` positions in the rows
+    /// they are at in the new, and the others zero: a cache at a time, so that the memory it takes beside the new rows
+    /// is one cache's old rows.
+    fn resize(&mut self, cuda: &Cuda, rows: usize, used: usize) -> Result<()> {
+        for &il in &self.full {
+            let old = self.rows[il];
+            for cache in &mut self.caches[il] {
+                let mut new = cuda.alloc::<u16>(rows * KV).map_err(text)?;
+                if used > 0 {
+                    let to = new.part_mut((rows - used) * KV..rows * KV).ok_or("rows past the new cache")?;
+                    let from = cache.get_mut();
+                    let from = from.part((old - used) * KV..old * KV).ok_or("rows past the cache")?;
+                    cuda.copy(&mut { to }, &from).map_err(text)?;
+                }
+                *cache.get_mut() = new;
+            }
+            self.rows[il] = rows;
+        }
+        Ok(())
+    }
 }
 
 /// The most items of 32 pairs of a token and an expert that a batch of `batch` tokens gives the GPU's cache: of each
@@ -224,12 +267,10 @@ pub struct Memory {
     out: Mem<Buffer<f32>>,
     onorm: Mem<Buffer<f32>>,
     logits: Mem<Buffer<f32>>,
-    /// The caches of K and V of each slot, one after the other, and their offsets; the rings of the short convolutions
-    /// of K and V, `[slots][2][1024][4]`, and of the attention's output and the experts', `[slots][2][n][4]`.
-    cache: Mem<Buffer<u16>>,
-    at: Vec<usize>,
-    /// The rows of each slot's caches, and the slots of a sliding window.
-    caps: Vec<usize>,
+    /// The caches of K and V, which only the engine has between steps; the rings of the short convolutions of K and V,
+    /// `[slots][2][1024][4]`, and of the attention's output and the experts', `[slots][2][n][4]`.
+    kv: Rc<Kv>,
+    /// The slots of a sliding window.
     swa: Vec<usize>,
     rings_kv: Mem<Buffer<f32>>,
     rings_n: Mem<Buffer<f32>>,
@@ -288,18 +329,24 @@ impl Memory {
             let st = hp.schedule().into_iter().find(|st| st.il == il);
             st.is_none_or(|st| hp.is_swa[st.ip])
         };
-        let (mut at, mut caps, mut swa) = (vec![], vec![], vec![]);
-        let mut cache_len = 0;
+        // A full-attention slot's caches start with the rows of a batch, and a partial's room is for those of `ctx`.
+        let (mut kv, mut swa) = (Kv { caches: vec![], rows: vec![], full: vec![] }, vec![]);
         let mut chunks = 1;
         for il in 0..slots {
-            let cap = cap(hp, swa_of(il), ctx, b);
-            at.push(cache_len);
-            caps.push(cap);
-            if swa_of(il) {
-                swa.push(il);
-            }
-            cache_len += 2 * cap * KV;
-            chunks = chunks.max(cap.div_ceil(CHUNK) + 1);
+            let (rows, most) = match swa_of(il) {
+                true => {
+                    swa.push(il);
+                    (hp.n_swa + T_MAX.max(b), hp.n_swa + T_MAX.max(b))
+                }
+                false => {
+                    kv.full.push(il);
+                    (full_rows(b, ctx), ctx + 16)
+                }
+            };
+            let cache = || cuda.alloc::<u16>(rows * KV).map(RefCell::new).map_err(text);
+            kv.caches.push([cache()?, cache()?]);
+            kv.rows.push(rows);
+            chunks = chunks.max(most.div_ceil(CHUNK) + 1);
         }
         let extent = w.layers.iter().map(|l| l.extent).max().unwrap_or(1);
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
@@ -345,9 +392,7 @@ impl Memory {
             out: f(g, b * n)?,
             onorm: f(g, n)?,
             logits: f(g, hp.n_vocab_padded)?,
-            cache: buffer(g, cuda, cache_len)?,
-            at,
-            caps,
+            kv: Rc::new(kv),
             rings_kv: f(g, slots * 2 * KV * 4)?,
             rings_n: f(g, slots * 2 * n * 4)?,
             token: g.memory(vec![0u32; b]).map_err(text)?,
@@ -370,6 +415,26 @@ impl Memory {
     /// The most tokens of a step.
     pub fn batch(&self) -> usize {
         self.batch
+    }
+
+    /// The rows of each cache of full attention, where there is one: the sequence it holds, and the 16 positions after
+    /// it, at most.
+    pub fn rows(&self) -> Option<usize> {
+        self.kv.full_rows()
+    }
+
+    /// The bytes of the GPU's memory that making the caches of full attention `rows` rows each takes while they are
+    /// made: the rows they gain, and a cache's old rows beside its new.
+    pub fn growth(&self, rows: usize) -> usize {
+        let (caches, old) = (2 * self.kv.full.len(), self.kv.full_rows().unwrap_or(0));
+        (caches * rows.saturating_sub(old) + old) * KV * size_of::<u16>()
+    }
+
+    /// Makes the caches of full attention `rows` rows each, by `cuda`, with the sequence's first `used` positions as
+    /// they were. The graph has no calls: they would have its caches of before.
+    pub fn resize(&mut self, cuda: &Cuda, rows: usize, used: usize) -> Result<()> {
+        let kv = Rc::get_mut(&mut self.kv).ok_or("the graph has calls that hold the caches of K and V")?;
+        kv.resize(cuda, rows, used)
     }
 }
 
@@ -709,34 +774,31 @@ impl Memory {
         let (n32, t32, tn, nh) = (n as u32, t as u32, t * n, HEADS * HEAD);
         let l = &given.weights.layers[ip];
         let swa = l.swa;
-        let cap = m.caps[il];
+        let cap = m.kv.rows[il];
         let (qk_clip, rel_clip) = (hp.qk_clip, hp.rel_clip);
         // K and V into the caches.
         let cscale = 1.0 / (((if swa { 1 } else { 2 }) * hp.n_conv + 1) as f32).sqrt();
-        let slot = m.at[il];
         for (values, proj, d) in [(0u32, &mut m.kproj, &l.k), (1, &mut m.vproj, &l.v)] {
-            let (k, w, stride) = (given.kernels.clone(), given.weights.clone(), d.rows);
+            let (k, w, stride, kv) = (given.kernels.clone(), given.weights.clone(), d.rows, m.kv.clone());
             let ring = (2 * il + values as usize) * KV * 4;
-            let cache = slot + values as usize * cap * KV;
             let taps = d.parts.get(1).cloned();
             let has_taps = taps.is_some();
             if t == 1 {
                 let row = move |pos: &[u32]| (cap - 1 - pos.first().map_or(0, |&p| p as usize) % cap) as u32;
                 let access = (
                     (m.pos.part(..), proj.part(..KV), proj.part(taps.unwrap_or(0..0))),
-                    (m.rings_kv.part_mut(ring..ring + KV * 4), m.cache.part_mut(cache..cache + cap * KV)),
+                    m.rings_kv.part_mut(ring..ring + KV * 4),
                 );
-                gpu.call(g, access, move |((pos, head, taps), (mut ring, mut cache))| -> Done {
-                    let l = &w.layers[ip];
+                gpu.call(g, access, move |((pos, head, taps), mut ring)| -> Done {
+                    let (l, mut cache) = (&w.layers[ip], kv.caches[il][values as usize].borrow_mut());
+                    let cache = &mut *cache;
                     let conv = if values == 0 { &l.k_conv } else { &l.v_conv };
                     let (row, g, clip, v) = (row(pos), grid([KV_HEADS, 1, 1], [HEAD, 1, 1]), qk_clip, &k.vector);
                     match has_taps {
-                        true => {
-                            v.kv_prep(g, &head, &taps, conv, &mut ring, &mut cache, row, cscale, clip, eps, values)?
+                        true => v.kv_prep(g, &head, &taps, conv, &mut ring, cache, row, cscale, clip, eps, values)?,
+                        false => {
+                            v.kv_prep(g, &head, &w.no_taps, conv, &mut ring, cache, row, cscale, clip, eps, values)?
                         }
-                        false => v.kv_prep(
-                            g, &head, &w.no_taps, conv, &mut ring, &mut cache, row, cscale, clip, eps, values,
-                        )?,
                     }
                     Ok(())
                 });
@@ -752,10 +814,10 @@ impl Memory {
                 move |(r, mut a)| -> Done { Ok(k3.vector.unring(each(KV, 3), &r, &mut a, KV as u32, s32)?) },
             );
             let taps = taps.map_or(0..0, |p| 3 * stride + p.start..rows + stride);
-            let access =
-                ((m.pos.part(..), proj.part(..rows), proj.part(taps)), m.cache.part_mut(cache..cache + cap * KV));
-            gpu.call(g, access, move |((pos, proj, taps), mut cache)| -> Done {
-                let l = &w.layers[ip];
+            let access = (m.pos.part(..), proj.part(..rows), proj.part(taps));
+            gpu.call(g, access, move |(pos, proj, taps)| -> Done {
+                let (l, mut cache) = (&w.layers[ip], kv.caches[il][values as usize].borrow_mut());
+                let cache = &mut *cache;
                 let conv = if values == 0 { &l.k_conv } else { &l.v_conv };
                 let first = pos.first().map_or(0, |&p| p as usize);
                 for (from, count, low) in runs(first, t, cap) {
@@ -766,11 +828,10 @@ impl Memory {
                     let [low, from, count] = [low, from, count].map(|x| x as u32);
                     match has_taps {
                         true => v.kv_batch(
-                            g, &proj, &taps, conv, &mut cache, s32, s32, low, from, count, cscale, qk_clip, eps, values,
+                            g, &proj, &taps, conv, cache, s32, s32, low, from, count, cscale, qk_clip, eps, values,
                         )?,
                         false => v.kv_batch(
-                            g, &proj, &w.no_taps, conv, &mut cache, s32, 0, low, from, count, cscale, qk_clip, eps,
-                            values,
+                            g, &proj, &w.no_taps, conv, cache, s32, 0, low, from, count, cscale, qk_clip, eps, values,
                         )?,
                     }
                 }
@@ -798,7 +859,6 @@ impl Memory {
             Ok(k.vector.clip_r(each(HEADS * REL, t), &x, clip, &post, &mut y, rels, t32, q32, rel_clip)?)
         });
         let scale = 1.0 / (HEAD as f32).sqrt();
-        let (kc, vc) = (slot..slot + cap * KV, slot + cap * KV..slot + 2 * cap * KV);
         let extent = l.extent;
         if t == 1 {
             // The relative biases, the partials of the token's keys, and their merge, gated.
@@ -808,13 +868,15 @@ impl Memory {
                 let g = grid([extent.div_ceil(128), HEADS, 1], [128, 1, 1]);
                 Ok(k.attention.rel_bias(g, &r, &w.layers[ip].rel_proj, &mut bias, extent as u32)?)
             });
-            let k = given.kernels.clone();
+            let (k, kv) = (given.kernels.clone(), m.kv.clone());
             let [a0, a1, a2] = &mut m.acc;
             let access = (
-                (m.pos.part(..), m.cache.part(kc), m.cache.part(vc), m.q.part(..nh), m.bias.part(..extent * HEADS)),
+                (m.pos.part(..), m.q.part(..nh), m.bias.part(..extent * HEADS)),
                 (m.qproj.part(sp), a0.part_mut(..), a1.part_mut(..), a2.part_mut(..), m.ml.part_mut(..)),
             );
-            gpu.call(g, access, move |((pos, kc, vc, q, bias), (sink, mut a0, mut a1, mut a2, mut ml))| -> Done {
+            gpu.call(g, access, move |((pos, q, bias), (sink, mut a0, mut a1, mut a2, mut ml))| -> Done {
+                let [kc, vc] = &kv.caches[il];
+                let (kc, vc) = (kc.borrow(), vc.borrow());
                 let (launches, _) = keys(pos.first().map_or(0, |&p| p as usize), cap, window);
                 for (row0, count, dist, chunk0) in launches {
                     if count == 0 {
@@ -823,7 +885,7 @@ impl Memory {
                     let g = grid([KV_HEADS, count.div_ceil(CHUNK), 1], [128, 1, 1]);
                     let at = [row0, count, dist, extent, chunk0].map(|x| x as u32);
                     let quads = (KV / 8) as u32;
-                    let (kc, vc) = (&kc, &vc);
+                    let (kc, vc) = (&*kc, &*vc);
                     k.attention.partials(
                         g, kc, vc, &q, &bias, &sink, &mut a0, &mut a1, &mut a2, &mut ml, quads, at[0], at[1], at[2],
                         at[3], at[4], scale,
@@ -847,12 +909,14 @@ impl Memory {
             let window = if swa { hp.n_swa } else { cap };
             let pad = given.weights.pad;
             for j in 0..GROUP {
-                let (k, w) = (given.kernels.clone(), given.weights.clone());
+                let (k, w, kv) = (given.kernels.clone(), given.weights.clone(), m.kv.clone());
                 let access = (
                     (m.pos.part(..), m.q.part(..t * nh), m.r.part(..t * HEADS * REL), m.qproj.part(..t * qrows)),
-                    (m.cache.part(kc.clone()), m.cache.part(vc.clone()), m.att.part_mut(..t * nh)),
+                    m.att.part_mut(..t * nh),
                 );
-                gpu.call(g, access, move |((pos, q, r, qp), (kc, vc, mut out))| -> Done {
+                gpu.call(g, access, move |((pos, q, r, qp), mut out)| -> Done {
+                    let [kc, vc] = &kv.caches[il];
+                    let (kc, vc) = (kc.borrow(), vc.borrow());
                     let first = pos.first().map_or(0, |&p| p as usize);
                     let g = grid([KV_HEADS, t.div_ceil(16), 1], [4, 8, 1]);
                     let [first, cap, window, extent, pad] = [first, cap, window, extent, pad].map(|x| x as u32);
@@ -862,8 +926,8 @@ impl Memory {
                         &q,
                         &r,
                         &qp,
-                        &kc,
-                        &vc,
+                        &*kc,
+                        &*vc,
                         &w.layers[ip].profiles,
                         &mut out,
                         t32,
@@ -1304,16 +1368,23 @@ impl Memory {
         }
         // The rows of each window that the token at `pos` reads, but its own: those of the keys of the token before.
         for (k, &il) in m.swa.iter().enumerate() {
-            let cap = m.caps[il];
+            let cap = m.kv.rows[il];
             let mut done = 0;
             for (row, count, _, _) in keys(pos - 1, cap, window).0.into_iter().filter(|l| l.1 > 0) {
                 for values in 0..2 {
-                    let live = m.at[il] + (values * cap + row) * KV;
-                    let kept = ((2 * k + values) * window + done) * KV;
+                    let (c, kv) = (cuda.clone(), m.kv.clone());
+                    let (live, kept) = (row * KV, ((2 * k + values) * window + done) * KV);
                     let (live, kept) = (live..live + count * KV, kept..kept + count * KV);
+                    let rows = "rows past the cache";
                     match back {
-                        true => copy!(g, gpu, cuda, m.windows, kept, m.cache, live),
-                        false => copy!(g, gpu, cuda, m.cache, live, m.windows, kept),
+                        true => gpu.call(g, m.windows.part(kept), move |w| -> Done {
+                            let mut cache = kv.caches[il][values].borrow_mut();
+                            Ok(c.copy(&mut cache.part_mut(live.clone()).ok_or(rows)?, &w)?)
+                        }),
+                        false => gpu.call(g, m.windows.part_mut(kept), move |mut w| -> Done {
+                            let cache = kv.caches[il][values].borrow();
+                            Ok(c.copy(&mut w, &cache.part(live.clone()).ok_or(rows)?)?)
+                        }),
                     }
                 }
                 done += count;

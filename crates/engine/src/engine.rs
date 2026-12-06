@@ -11,16 +11,17 @@ use kernite_cuda::Cuda;
 use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
 use kernite_graph_engine::{Node, nodes};
 
-use crate::experts;
+use crate::experts::{self, Cached};
 use crate::shape::{self, EXPERTS, T_MAX};
-use crate::step::{Given, Kernels, Memory, Saved};
+use crate::step::{Given, Kernels, Memory, Saved, full_rows};
 use crate::text;
 use crate::weights::Loader;
 
 /// How the engine is made.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// The longest sequence: the rows of a full-attention layer's caches.
+    /// The longest sequence. The caches of full attention have the rows of the sequence, and the cache of experts the
+    /// rest of the GPU's memory.
     pub ctx: usize,
     /// The NUMA nodes whose cores and memory the engine takes, 1, 2, 4 or 8; the machine's, where none.
     pub nodes: Option<usize>,
@@ -43,6 +44,11 @@ impl Default for Options {
 /// The engine of a sequence, a [`Decoder`]: a token fed gives the logits of the next, and joins the sequence.
 pub struct Engine {
     pub hp: Hp,
+    /// The checkpoint, which the cache of experts reads the experts it takes again from.
+    ck: Checkpoint,
+    /// The bytes of the GPU's memory that the cache of experts leaves free, and the most experts of a layer it holds.
+    reserve: usize,
+    most: usize,
     graph: Graph<'static>,
     memory: Memory,
     given: Given,
@@ -113,13 +119,15 @@ impl Engine {
         let mut memory = Memory::new(&mut graph, &hp, &cuda, &weights, options.ctx, nodes.len(), options.batch)?;
         // The cache takes what the GPU has left, as much for each layer.
         let free = cuda.memory().map_err(text)?.0.saturating_sub(options.reserve);
+        let most = options.slots.unwrap_or(EXPERTS).min(EXPERTS);
         let (mut cached, mut at_nodes) = (vec![], vec![]);
         for i in 0..hp.n_phys {
             let layer = experts::read(&ck, &hp, i)?;
-            let each = free / hp.n_phys / experts::slot_bytes(&hp, layer.format);
             let counts = options.counts.as_ref().and_then(|c| c.get(i)).map(Vec::as_slice);
-            let held = experts::chosen(each.min(options.slots.unwrap_or(EXPERTS)).min(EXPERTS), counts);
-            cached.push(experts::cache(&cuda, &hp, &layer, &held)?);
+            let mut cache = Cached::new(&cuda, &hp, layer.format, &layer.factors, experts::order(counts))?;
+            let slots = free / hp.n_phys / cache.slot_bytes(&hp);
+            cache.grow(&hp, slots.min(most), &mut |e, m, codes, scales| layer.fill(e, m, codes, scales))?;
+            cached.push(cache);
             at_nodes.push(experts::at_nodes(&hp, &layer, &nodes)?);
         }
         let given = Given {
@@ -132,8 +140,47 @@ impl Engine {
             embed: Arc::new(embed),
         };
         memory.write(&mut graph, &given, gpu, &cpus, 1)?;
-        let (written, tokens, ctx, saved) = (Some(1), vec![], options.ctx, [None, None]);
-        Ok(Engine { hp, graph, memory, given, gpu, cpus, written, tokens, ctx, saved })
+        let (written, tokens, ctx, saved, reserve) = (Some(1), vec![], options.ctx, [None, None], options.reserve);
+        Ok(Engine { hp, ck, reserve, most, graph, memory, given, gpu, cpus, written, tokens, ctx, saved })
+    }
+
+    /// The experts that the GPU's cache holds, of all the layers.
+    pub fn slots(&self) -> usize {
+        self.given.cached.iter().map(|c| c.slots).sum()
+    }
+
+    /// Makes the caches of full attention `rows` rows each, with the sequence's positions where they were, and the
+    /// cache of experts as many slots as the GPU's memory then holds: fewer where the caches take more, and more,
+    /// read again from the checkpoint, where they take less.
+    fn fit(&mut self, rows: usize) -> Result<()> {
+        self.graph.clear();
+        self.written = None;
+        let (cuda, hp, old) = (self.given.cuda.clone(), &self.hp, self.memory.rows().unwrap_or(rows));
+        let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
+        if rows > old {
+            // The least used experts of each layer, as many bytes of each, until the growth has the memory.
+            let need = self.memory.growth(rows) + self.reserve;
+            loop {
+                let free = cuda.memory().map_err(text)?.0;
+                if free >= need || cached.iter().all(|c| c.slots == 0) {
+                    break;
+                }
+                let each = (need - free).div_ceil(cached.len());
+                for c in cached.iter_mut() {
+                    let fewer = each.div_ceil(c.slot_bytes(hp)).max(1);
+                    c.shrink(hp, c.slots.saturating_sub(fewer))?;
+                }
+            }
+        }
+        self.memory.resize(&cuda, rows, self.tokens.len())?;
+        if rows < old {
+            let free = cuda.memory().map_err(text)?.0.saturating_sub(self.reserve) / cached.len();
+            for (i, c) in cached.iter_mut().enumerate() {
+                let (slots, format, ck) = (c.slots + free / c.slot_bytes(hp), c.format, &self.ck);
+                c.grow(hp, slots.min(self.most), &mut |e, m, q, s| experts::fill(ck, hp, i, format, e, m, q, s))?;
+            }
+        }
+        Ok(())
     }
 
     /// The step of `tokens`, at most a batch's, which join the sequence; the last one's logits where they are `wanted`.
@@ -142,6 +189,12 @@ impl Engine {
         let pos = self.tokens.len();
         if pos + tokens.len() > self.ctx {
             return Err(format!("a sequence of {} tokens; the engine was made for {}", pos + tokens.len(), self.ctx));
+        }
+        // The caches of full attention grow by a quarter at least, so that a long sequence copies its rows few times.
+        if let Some(rows) = self.memory.rows()
+            && pos + tokens.len() + 16 > rows
+        {
+            self.fit(full_rows((pos + tokens.len()).max(rows + rows / 4), self.ctx))?;
         }
         if self.written != Some(tokens.len()) {
             self.graph.clear();
@@ -198,7 +251,15 @@ impl Decoder for Engine {
                 self.back(Saved::Prompt, p)?;
                 self.saved[1] = None;
             }
-            Reuse::None => self.reset()?,
+            Reuse::None => {
+                self.reset()?;
+                // A sequence that needs less than half the rows of the caches of full attention gives the rest back to
+                // the cache of experts.
+                let rows = full_rows(prompt.len().max(self.memory.batch()), self.ctx);
+                if self.memory.rows().is_some_and(|old| 2 * rows <= old) {
+                    self.fit(rows)?;
+                }
+            }
         }
         let reused = self.tokens.len();
         let logits = self.extend(&prompt[reused..], &mut |fed| progress(fed, reused))?;
