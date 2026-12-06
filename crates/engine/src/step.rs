@@ -1245,7 +1245,7 @@ impl Memory {
             gpu.call(g, (m.ids.part(..USED), m.xn.part(..n), m.act.part_mut(..)), move |(ids, x, mut act)| -> Done {
                 let c = &e[ip];
                 let (rows, blocks) = (2 * nff, 2 * nff / EXPERT_ROWS);
-                let g = grid([1, 1, USED * blocks], [4, 8, EXPERT_ROWS / 32]);
+                let g = grid([1, 1, USED * blocks], [16, 2, EXPERT_ROWS / 8]);
                 let [rows, k32, slots, blocks, outs] = [rows, n / 32, c.slots, blocks, nff].map(|x| x as u32);
                 match &c.gate_up {
                     Bank::Nvfp4(codes, scales) => k.experts.nvfp4::<1>(
@@ -1276,7 +1276,7 @@ impl Memory {
             gpu.call(g, (m.ids.part(..USED), m.act.part(..), m.y.part_mut(..)), move |(ids, act, mut y)| -> Done {
                 let c = &e[ip];
                 let blocks = n / EXPERT_ROWS;
-                let g = grid([1, 1, USED * blocks], [4, 8, EXPERT_ROWS / 32]);
+                let g = grid([1, 1, USED * blocks], [16, 2, EXPERT_ROWS / 8]);
                 let [rows, k32, slots, blocks, outs] = [n, nff / 32, c.slots, blocks, n].map(|x| x as u32);
                 match &c.down {
                     Bank::Nvfp4(codes, scales) => k.experts.nvfp4::<0>(

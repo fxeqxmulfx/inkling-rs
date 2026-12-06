@@ -195,9 +195,10 @@ pub mod kernels {
     /// The products of the token's experts that the cache holds, in NVFP4: expert `ids[ctaid.y]`, of the 8, where
     /// `table` gives it a slot below `slots`, times its input, the `quads` runs of 32 floats at run `k * xstride` of
     /// `x`; with `UP` its gate and up rows, interleaved, into the SITU of each pair, else its rows: into row `k` of `y`
-    /// `[8][.]`. `factors` `[128]` are the layer's experts' factors. A block is `[4][8][warps]` and the grid `[1][1][8
-    /// blocks]`: block `ctaid.z` is block `ctaid.z - k blocks` of expert `k`'s, and a warp has 32 rows, which the 4
-    /// threads along x share. Row `k` of `y` is the `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0,
+    /// `[8][.]`. `factors` `[128]` are the layer's experts' factors. A block is `[16][2][warps]` and the grid `[1][1][8
+    /// blocks]`: block `ctaid.z` is block `ctaid.z - k blocks` of expert `k`'s, and a warp has 8 rows, which the 16
+    /// threads along x share, so that a row's runs are read 256 bytes at once and the GPU has warps enough to wait for
+    /// memory with. Row `k` of `y` is the `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0,
     /// `rows / 2` where it is 1.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn nvfp4<const UP: usize>(
@@ -271,7 +272,7 @@ pub mod kernels {
             ret();
         }
         mad.lo.u32(base, b, size, e);
-        shl.b32(base, base, 5);
+        shl.b32(base, base, 3);
         let acc: [f32; 4];
         for r in 0..4 {
             mov.f32(acc[r], 0.0);
@@ -279,12 +280,12 @@ pub mod kernels {
         mov.u32(ok, 0);
         mov.f32(f, 0.0);
         // The warp's rows, the expert's slot: where any is not there, the thread sums nothing, and writes nothing.
-        add.u32(e, base, 31);
+        add.u32(e, base, 7);
         setp.ge.u32(past, e, rows);
         if past {
             bra(summed);
         }
-        setp.ge.u32(past, grp, 8);
+        setp.ge.u32(past, grp, 2);
         if past {
             bra(summed);
         }
@@ -347,7 +348,7 @@ pub mod kernels {
             fma.rn.f32(acc[r], part[0], s0, acc[r]);
             fma.rn.f32(acc[r], part[1], s1, acc[r]);
         }
-        add.u32(q, q, 4);
+        add.u32(q, q, 16);
         bra(each_run);
         label(summed);
         // The codes' values are times 2^-14.
@@ -356,7 +357,7 @@ pub mod kernels {
         let (bit, out): (u32, u32);
         if UP == 1 {
             // Rows 4 grp .. 4 grp + 4 are the gate and up rows of pairs 2 grp and 2 grp + 1: lane sub keeps the pair
-            // sub & 1, summed over the lanes sub and sub ^ 1, then sub ^ 2's sums of it.
+            // sub & 1, summed over the lanes sub and sub ^ 1, then the sums of it of sub ^ 2, 4 and 8.
             let pair: [f32; 2];
             and.b32(bit, sub, 1);
             setp.ne.u32(mine, bit, 0);
@@ -367,8 +368,10 @@ pub mod kernels {
                 add.rn.f32(pair[p], keep, got);
             }
             for p in 0..2 {
-                shfl.sync.bfly.b32(got, pair[p], 2, 31, 0xffffffff);
-                add.rn.f32(pair[p], pair[p], got);
+                for apart in [2u32, 4, 8] {
+                    shfl.sync.bfly.b32(got, pair[p], apart, 31, 0xffffffff);
+                    add.rn.f32(pair[p], pair[p], got);
+                }
                 mul.rn.f32(pair[p], pair[p], f);
             }
             // SITU: beta tanh(g / beta) sigmoid(g) lb tanh(u / lb).
@@ -390,12 +393,12 @@ pub mod kernels {
             if past {
                 ret();
             }
-            // Pair 2 grp + sub of the warp's 16.
-            setp.ge.u32(past, grp, 8);
+            // Pair 2 grp + sub of the warp's 4.
+            setp.ge.u32(past, grp, 2);
             if past {
                 ret();
             }
-            mad.lo.u32(out, warp, 16, sub);
+            mad.lo.u32(out, warp, 4, sub);
             mad.lo.u32(out, grp, 2, out);
             mul.lo.u32(e, outs, 8);
             setp.ge.u32(past, out, e);
@@ -405,7 +408,8 @@ pub mod kernels {
             mad.wide.u32(at, out, 4, y);
             st.global.f32([at], g);
         } else {
-            // Lane sub keeps rows sub & 2 and the next, summed over the lanes sub and sub ^ 2, then row sub of them.
+            // Lane sub keeps rows sub & 2 and the next, summed over the lanes sub and sub ^ 2, then row sub of them,
+            // and adds those of sub ^ 4 and 8.
             let two: [f32; 2];
             let v: f32;
             and.b32(bit, sub, 2);
@@ -422,6 +426,10 @@ pub mod kernels {
             selp.f32(give, two[0], two[1], mine);
             shfl.sync.bfly.b32(got, give, 1, 31, 0xffffffff);
             add.rn.f32(v, keep, got);
+            for apart in [4u32, 8] {
+                shfl.sync.bfly.b32(got, v, apart, 31, 0xffffffff);
+                add.rn.f32(v, v, got);
+            }
             mul.rn.f32(v, v, f);
             setp.ge.u32(past, sub, 4);
             if past {
@@ -431,11 +439,11 @@ pub mod kernels {
             if past {
                 ret();
             }
-            setp.ge.u32(past, grp, 8);
+            setp.ge.u32(past, grp, 2);
             if past {
                 ret();
             }
-            mad.lo.u32(out, warp, 32, sub);
+            mad.lo.u32(out, warp, 8, sub);
             mad.lo.u32(out, grp, 4, out);
             mul.lo.u32(e, outs, 8);
             setp.ge.u32(past, out, e);
@@ -469,8 +477,8 @@ pub mod kernels {
     /// where `table` gives it a slot below `slots`, times its input, the `runs` runs of 32 floats at run `k * xstride`
     /// of `x`, each the run of 32 codes of a scale's; with `UP` its gate and up rows, interleaved, into the SITU of
     /// each pair, else its rows: into row `k` of `y` `[8][.]`. `factors` `[128]` are the layer's experts' factors. A
-    /// block is `[4][8][warps]` and the grid `[1][1][8 blocks]`: block `ctaid.z` is block `ctaid.z - k blocks` of
-    /// expert `k`'s, and a warp has 32 rows, which the 4 threads along x share. Row `k` of `y` is the `outs` of the
+    /// block is `[16][2][warps]` and the grid `[1][1][8 blocks]`: block `ctaid.z` is block `ctaid.z - k blocks` of
+    /// expert `k`'s, and a warp has 8 rows, which the 16 threads along x share. Row `k` of `y` is the `outs` of the
     /// expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn mxfp8<const UP: usize>(
@@ -543,7 +551,7 @@ pub mod kernels {
             ret();
         }
         mad.lo.u32(base, b, size, e);
-        shl.b32(base, base, 5);
+        shl.b32(base, base, 3);
         let acc: [f32; 4];
         for r in 0..4 {
             mov.f32(acc[r], 0.0);
@@ -551,12 +559,12 @@ pub mod kernels {
         mov.u32(ok, 0);
         mov.f32(f, 0.0);
         // The warp's rows, the expert's slot: where any is not there, the thread sums nothing, and writes nothing.
-        add.u32(e, base, 31);
+        add.u32(e, base, 7);
         setp.ge.u32(past, e, rows);
         if past {
             bra(summed);
         }
-        setp.ge.u32(past, grp, 8);
+        setp.ge.u32(past, grp, 2);
         if past {
             bra(summed);
         }
@@ -622,7 +630,7 @@ pub mod kernels {
             mov.b32(sf, bits);
             fma.rn.f32(acc[r], part, sf, acc[r]);
         }
-        add.u32(q, q, 4);
+        add.u32(q, q, 16);
         bra(each_run);
         label(summed);
         // The codes' values are times 2^-8.
@@ -631,7 +639,7 @@ pub mod kernels {
         let (bit, out): (u32, u32);
         if UP == 1 {
             // Rows 4 grp .. 4 grp + 4 are the gate and up rows of pairs 2 grp and 2 grp + 1: lane sub keeps the pair
-            // sub & 1, summed over the lanes sub and sub ^ 1, then sub ^ 2's sums of it.
+            // sub & 1, summed over the lanes sub and sub ^ 1, then the sums of it of sub ^ 2, 4 and 8.
             let pair: [f32; 2];
             and.b32(bit, sub, 1);
             setp.ne.u32(mine, bit, 0);
@@ -642,8 +650,10 @@ pub mod kernels {
                 add.rn.f32(pair[p], keep, got);
             }
             for p in 0..2 {
-                shfl.sync.bfly.b32(got, pair[p], 2, 31, 0xffffffff);
-                add.rn.f32(pair[p], pair[p], got);
+                for apart in [2u32, 4, 8] {
+                    shfl.sync.bfly.b32(got, pair[p], apart, 31, 0xffffffff);
+                    add.rn.f32(pair[p], pair[p], got);
+                }
                 mul.rn.f32(pair[p], pair[p], f);
             }
             // SITU: beta tanh(g / beta) sigmoid(g) lb tanh(u / lb).
@@ -665,12 +675,12 @@ pub mod kernels {
             if past {
                 ret();
             }
-            // Pair 2 grp + sub of the warp's 16.
-            setp.ge.u32(past, grp, 8);
+            // Pair 2 grp + sub of the warp's 4.
+            setp.ge.u32(past, grp, 2);
             if past {
                 ret();
             }
-            mad.lo.u32(out, warp, 16, sub);
+            mad.lo.u32(out, warp, 4, sub);
             mad.lo.u32(out, grp, 2, out);
             mul.lo.u32(e, outs, 8);
             setp.ge.u32(past, out, e);
@@ -680,7 +690,8 @@ pub mod kernels {
             mad.wide.u32(at, out, 4, y);
             st.global.f32([at], g);
         } else {
-            // Lane sub keeps rows sub & 2 and the next, summed over the lanes sub and sub ^ 2, then row sub of them.
+            // Lane sub keeps rows sub & 2 and the next, summed over the lanes sub and sub ^ 2, then row sub of them,
+            // and adds those of sub ^ 4 and 8.
             let two: [f32; 2];
             let v: f32;
             and.b32(bit, sub, 2);
@@ -697,6 +708,10 @@ pub mod kernels {
             selp.f32(give, two[0], two[1], mine);
             shfl.sync.bfly.b32(got, give, 1, 31, 0xffffffff);
             add.rn.f32(v, keep, got);
+            for apart in [4u32, 8] {
+                shfl.sync.bfly.b32(got, v, apart, 31, 0xffffffff);
+                add.rn.f32(v, v, got);
+            }
             mul.rn.f32(v, v, f);
             setp.ge.u32(past, sub, 4);
             if past {
@@ -706,11 +721,11 @@ pub mod kernels {
             if past {
                 ret();
             }
-            setp.ge.u32(past, grp, 8);
+            setp.ge.u32(past, grp, 2);
             if past {
                 ret();
             }
-            mad.lo.u32(out, warp, 32, sub);
+            mad.lo.u32(out, warp, 8, sub);
             mad.lo.u32(out, grp, 4, out);
             mul.lo.u32(e, outs, 8);
             setp.ge.u32(past, out, e);

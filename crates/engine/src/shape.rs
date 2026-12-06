@@ -22,8 +22,8 @@ pub const USED: usize = 8;
 pub const CHUNK: usize = 128;
 /// Rows of a warp of a dense product, which the matrices' row counts are rounded up to.
 pub const WARP_ROWS: usize = 32;
-/// Rows of a block of the GPU's experts: 4 warps of 32.
-pub const EXPERT_ROWS: usize = 128;
+/// Rows of a block of the GPU's experts: 4 warps of 8.
+pub const EXPERT_ROWS: usize = 32;
 /// The most states that a mix takes.
 pub const STATES: usize = 6;
 /// The most tokens of a branch that a checkpoint comes back from: the caches of a sliding window have as many rows
