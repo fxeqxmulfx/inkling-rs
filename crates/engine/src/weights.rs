@@ -1,0 +1,234 @@
+//! The weights that the GPU has, but the experts': of each layer the norms, the queries of the mixes, the dense matrices
+//! in BF16, the short convolutions' weights, the clips' scales and the relative profiles, and the controllers of the
+//! loop; and the output's.
+
+use std::ops::Range;
+
+use ik_model::checkpoint::{Checkpoint, Dtype};
+use ik_model::config::Hp;
+use kernite_cuda::{Buffer, Cuda, Plain};
+
+use crate::shape::{GATES, HEAD, HEADS, KV, KV_HEADS, REL, WARP_ROWS};
+use crate::{Result, text};
+
+/// A BF16 matrix, its rows as words of two values, the first in the low half, as `gemv` reads them; made of parts, the
+/// rows of tensors one after another, each part's rounded up to a warp's 32 with rows of 0.
+pub struct Dense {
+    pub w: Buffer<u32>,
+    pub rows: usize,
+    pub k: usize,
+    /// The rows of each part.
+    pub parts: Vec<Range<usize>>,
+}
+
+/// A controller of the loop: its down product, `[64][2n]`, and its forget and gain rows, `[2][n][64]`.
+pub struct Controller {
+    pub down: Dense,
+    pub fg: Buffer<u32>,
+}
+
+/// A layer's weights on the GPU.
+pub struct Layer {
+    pub swa: bool,
+    /// The norms of the q, k and v inputs: one on a sliding-window layer.
+    pub in_norms: Vec<Buffer<f32>>,
+    /// The queries of the attention's inputs, `[1 or 3][n]`, and how many; none on layer 0.
+    pub attn_q: Option<(Buffer<f32>, usize)>,
+    pub ffn_q: Buffer<f32>,
+    pub ffn_norm: Buffer<f32>,
+    /// The projections of the q input: queries, output gates, relative states and sinks, a part each.
+    pub q: Dense,
+    /// Of the k and v inputs, and on a full-attention layer their convolutions' taps, a second part.
+    pub k: Dense,
+    pub v: Dense,
+    /// The short convolutions' weights, `[c][4]`, the oldest input's first.
+    pub k_conv: Buffer<f32>,
+    pub v_conv: Buffer<f32>,
+    pub post_conv: Buffer<f32>,
+    pub ffn_conv: Buffer<f32>,
+    pub wo: Dense,
+    pub router: Dense,
+    pub router_bias: Buffer<f32>,
+    /// The clips' scales, `[heads][128]` and `[heads][16]`.
+    pub q_clip: Buffer<f32>,
+    pub rel_clip: Buffer<f32>,
+    /// The relative bias profiles, BF16 `[16][extent]`, and the extent.
+    pub rel_proj: Buffer<u16>,
+    pub extent: usize,
+    /// Of a layer of the loop's core: its controllers, of the q, k and v inputs and the experts', and the queries of
+    /// its messages, `[4][n]`.
+    pub controllers: Option<([Controller; 4], Buffer<f32>)>,
+}
+
+/// The GPU's weights but the experts'.
+pub struct Weights {
+    pub layers: Vec<Layer>,
+    pub tok_norm: Buffer<f32>,
+    pub out_q: Buffer<f32>,
+    pub out_norm: Buffer<f32>,
+    pub unembed: Dense,
+    /// The weights of a norm that has none, 1s, `[n]`, and the taps of a layer that has none, 0s, `[8][4]`.
+    pub ones: Buffer<f32>,
+    pub no_taps: Buffer<f32>,
+}
+
+/// What reads the weights of the checkpoint to the GPU.
+pub(crate) struct Loader<'a> {
+    pub ck: &'a Checkpoint,
+    pub hp: &'a Hp,
+    pub cuda: &'a Cuda,
+}
+
+impl Loader<'_> {
+    /// The values of float tensor `name`, which must be of `shape`.
+    pub fn floats(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+        let t = self.ck.tensor(name)?;
+        if t.shape != shape {
+            return Err(format!("{name} is {:?}, not {shape:?}", t.shape));
+        }
+        self.ck.floats(name)
+    }
+
+    /// `values` in a buffer of the GPU's.
+    pub fn upload<T: Plain>(&self, values: &[T]) -> Result<Buffer<T>> {
+        self.cuda.upload(values).map_err(text)
+    }
+
+    /// Float tensor `name` of `shape` on the GPU.
+    fn vector(&self, name: &str, shape: &[usize]) -> Result<Buffer<f32>> {
+        self.upload(&self.floats(name, shape)?)
+    }
+
+    /// The BF16 matrix of the tensors `parts`, each its name and rows, of `k` values each.
+    pub fn dense(&self, parts: &[(String, usize)], k: usize) -> Result<Dense> {
+        let (mut words, mut ranges) = (vec![], vec![]);
+        for (name, rows) in parts {
+            let bytes = self.ck.bytes(name, Dtype::BF16, &[*rows, k])?;
+            let first = words.len() / (k / 2);
+            words.extend(bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)));
+            words.resize(rows.next_multiple_of(WARP_ROWS) * k / 2 + first * k / 2, 0);
+            ranges.push(first..first + rows);
+        }
+        let rows = words.len() / (k / 2);
+        Ok(Dense { w: self.upload(&words)?, rows, k, parts: ranges })
+    }
+
+    /// The weights of a short convolution of `c` channels, `[c][4]` oldest first: of a conv1d's `[c][1][4]`, oldest
+    /// first, or of a static one's `[4][c]`, whose first is of the token's own input.
+    fn conv(&self, name: &str, c: usize, is_static: bool) -> Result<Buffer<f32>> {
+        let w = match is_static {
+            true => {
+                let w = self.floats(name, &[4, c])?;
+                (0..c).flat_map(|ch| (0..4).map(move |j| (ch, j))).map(|(ch, j)| w[(3 - j) * c + ch]).collect()
+            }
+            false => self.floats(name, &[c, 1, 4])?,
+        };
+        self.upload(&w)
+    }
+
+    /// The words of BF16 tensor `name` of `shape`, two values each.
+    fn words(&self, name: &str, shape: &[usize]) -> Result<Vec<u32>> {
+        let bytes = self.ck.bytes(name, Dtype::BF16, shape)?;
+        Ok(bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect())
+    }
+
+    /// Controller `c` of layer `i`.
+    fn controller(&self, i: usize, c: &str) -> Result<Controller> {
+        let n = self.hp.n_embd;
+        let name = |s: &str| format!("model.llm.layers.{i}.controllers.{c}.{s}");
+        let down = self.dense(&[(name("down_weight"), GATES)], 2 * n)?;
+        let mut fg = self.words(&name("forget_weight"), &[n, GATES])?;
+        fg.extend(self.words(&name("gain_weight"), &[n, GATES])?);
+        Ok(Controller { down, fg: self.upload(&fg)? })
+    }
+
+    /// The GPU's weights of layer `i`.
+    pub fn layer(&self, i: usize) -> Result<Layer> {
+        let (hp, n) = (self.hp, self.hp.n_embd);
+        let name = |s: &str| format!("model.llm.layers.{i}.{s}");
+        let swa = hp.is_swa[i];
+        let norm = |s: &str| self.vector(&name(s), &[n]);
+        let in_norms = match swa {
+            true => vec![norm("attn_norm.weight")?],
+            false => vec![norm("q_input_norm.weight")?, norm("k_input_norm.weight")?, norm("v_input_norm.weight")?],
+        };
+        let queries = if swa { 1 } else { 3 };
+        let attn_q = match i {
+            0 => None,
+            _ => {
+                let shape = if swa { vec![n] } else { vec![3, n] };
+                Some((self.vector(&format!("model.llm.attn_res.attn_queries.{}", i - 1), &shape)?, queries))
+            }
+        };
+        let nh = HEADS * HEAD;
+        let attn = |s: &str| name(&format!("attn.{s}.weight"));
+        let q = [("wq_du", nh), ("gate_attn", nh), ("wr_du", HEADS * REL), ("attn_sink_proj", HEADS)];
+        let q = self.dense(&q.map(|(s, rows)| (attn(s), rows)), n)?;
+        let taps = KV_HEADS * hp.n_conv;
+        let kv = |c: &str| -> Result<(Dense, Buffer<f32>)> {
+            let (proj, sconv) = (attn(&format!("w{c}_dv")), name(&format!("attn.{c}_sconv")));
+            Ok(match swa {
+                true => (self.dense(&[(proj, KV)], n)?, self.conv(&format!("{sconv}.weight"), KV, false)?),
+                false => (
+                    self.dense(&[(proj, KV), (format!("{sconv}.weight_proj"), taps)], n)?,
+                    self.conv(&format!("{sconv}.static_w"), KV, true)?,
+                ),
+            })
+        };
+        let ((k, k_conv), (v, v_conv)) = (kv("k")?, kv("v")?);
+        let extent = if swa { hp.n_swa } else { hp.rel_extent };
+        let rel: Vec<u16> = self.ck.bf16(&name("attn.rel_logits_proj.proj"), &[REL, extent])?;
+        let controllers = match (hp.loop_start..hp.loop_end).contains(&i) {
+            false => None,
+            true => {
+                let (j, core) = (i - hp.loop_start, hp.loop_end - hp.loop_start);
+                let rows = |s: &str| -> Result<Vec<f32>> {
+                    let q = self.floats(&format!("model.llm.middle_cycle_cross_pass_{s}"), &[2 * core, n])?;
+                    Ok(q[2 * j * n..(2 * j + 2) * n].to_vec())
+                };
+                let mut msg_q = rows("queries")?;
+                msg_q.extend(rows("kv_queries")?);
+                let c = ["attn", "k", "v", "mlp"].map(|c| self.controller(i, c));
+                let [a, b, c, d] = c;
+                Some(([a?, b?, c?, d?], self.upload(&msg_q)?))
+            }
+        };
+        Ok(Layer {
+            swa,
+            in_norms,
+            attn_q,
+            ffn_q: self.vector(&format!("model.llm.attn_res.mlp_queries.{i}"), &[n])?,
+            ffn_norm: norm("mlp_norm.weight")?,
+            q,
+            k,
+            v,
+            k_conv,
+            v_conv,
+            post_conv: self.conv(&name("attn_sconv.weight"), n, false)?,
+            ffn_conv: self.conv(&name("mlp_sconv.weight"), n, false)?,
+            wo: self.dense(&[(attn("wo_ud"), n)], nh)?,
+            router: self.dense(&[(name("mlp.gate.weight"), hp.n_expert)], n)?,
+            router_bias: self.vector(&name("mlp.gate.bias"), &[hp.n_expert])?,
+            q_clip: self.vector(&name("attn.q_l2_clip.scale"), &[HEADS, HEAD])?,
+            rel_clip: self.vector(&name("attn.rel_l2_clip.scale"), &[HEADS, REL])?,
+            rel_proj: self.upload(&rel)?,
+            extent,
+            controllers,
+        })
+    }
+
+    /// The GPU's weights but the experts'.
+    pub fn weights(&self) -> Result<Weights> {
+        let (hp, n) = (self.hp, self.hp.n_embd);
+        let layers = (0..hp.n_phys).map(|i| self.layer(i)).collect::<Result<_>>()?;
+        Ok(Weights {
+            layers,
+            tok_norm: self.vector("model.llm.embed_norm.weight", &[n])?,
+            out_q: self.vector("model.llm.attn_res.output_query", &[n])?,
+            out_norm: self.vector("model.llm.norm.weight", &[n])?,
+            unembed: self.dense(&[("model.llm.unembed.weight".into(), hp.n_vocab_padded)], n)?,
+            ones: self.upload(&vec![1.0; n])?,
+            no_taps: self.upload(&[0.0; KV_HEADS * 4])?,
+        })
+    }
+}

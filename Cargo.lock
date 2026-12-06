@@ -85,6 +85,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ik-engine"
+version = "0.1.0"
+dependencies = [
+ "ik-cpu",
+ "ik-gpu",
+ "ik-model",
+ "kernite-cpu",
+ "kernite-cuda",
+ "kernite-graph",
+ "kernite-graph-engine",
+]
+
+[[package]]
 name = "ik-gpu"
 version = "0.1.0"
 dependencies = [
@@ -149,6 +162,23 @@ name = "kernite-cuda"
 version = "0.9.0"
 dependencies = [
  "kernite-launch",
+]
+
+[[package]]
+name = "kernite-graph"
+version = "0.9.0"
+dependencies = [
+ "kernite-cpu",
+ "kernite-cuda",
+]
+
+[[package]]
+name = "kernite-graph-engine"
+version = "0.9.0"
+dependencies = [
+ "kernite-cpu",
+ "kernite-cuda",
+ "kernite-graph",
 ]
 
 [[package]]
