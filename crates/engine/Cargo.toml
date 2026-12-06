@@ -3,7 +3,7 @@ name = "ik-engine"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-description = "The Inkling-2-Mini engine: a decode step as a graph of calls, on a GPU and the CPU's NUMA nodes"
+description = "The Inkling-2-Mini engine: a step as a graph of calls, on a GPU and the CPU's NUMA nodes"
 
 # The GPUs the engine is built for, as ik-gpu's features say.
 [features]

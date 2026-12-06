@@ -1,23 +1,28 @@
 # inkling-rs
 
 An inference engine for [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) that runs the
-checkpoint as Thinking Machines publish it, from its original weights, on one laptop: RTX 3070 Ti Laptop (8 GB) +
-i7-12700H + 64 GB DDR4-3200. Written from scratch in Rust on [kernite](https://github.com/fxeqxmulfx/kernite): the
-GPU kernels and the CPU's AVX2 kernels are written in it, the GPU is driven by kernite-cuda, and the CPU threads are
-a grid of kernite-cpu. It serves an OpenAI-compatible API and llama.cpp's chat UI.
+checkpoint as Thinking Machines publish it, from its original weights, on one NVIDIA GPU and the CPU beside it. Written
+from scratch in Rust with no `unsafe` code: every crate forbids it. The GPU kernels and the CPU's AVX2 kernels are safe
+kernels of [kernite](https://github.com/fxeqxmulfx/kernite), which proves at compile time that the threads of each
+reach only the memory its launch lends it and that none writes what another reaches; the launch checks what the proof
+leaves to it. A step of the model is one graph of kernite-graph: calls at the GPU and at each NUMA node of the CPU. It
+serves an OpenAI-compatible API and llama.cpp's chat UI.
 
 The model is a mixture of experts (128 experts, 8 per token) whose middle layers run three times per token; its
-checkpoint is 19 GB, so it does not fit in 8 GB of VRAM. The speeds below were measured before the engine moved to the
-original checkpoint and are to be measured again.
+checkpoint is 19 GB, more than most GPUs hold. The GPU keeps the dense weights, the caches of K and V, and as many
+experts as the rest of its memory holds; the CPU runs the others. This engine replaces the one before it, whose speeds
+the README gave; its own are to be measured.
 
 ## Requirements
 
-- Linux on x86-64 with AVX2, FMA and F16C.
-- An NVIDIA GPU with 8 GB and a driver for CUDA 12 (tested: sm_86, driver 550). The kernels are PTX for sm_70 and
-  later, built with the crate; no CUDA toolkit is needed.
-- RAM for the experts. Their copy takes 14.6 GiB, and the whole engine runs within a 20 GB memory limit (tested on
-  30 GB). `IK_MAP_EXPERTS=1` needs less: it leaves the experts in the page cache, but the CPU experts run slower.
+- Linux on x86-64 with AVX2 and FMA: each CPU kernel checks them where it is called.
+- An NVIDIA GPU, Ampere (`sm_86`) or Blackwell (`sm_120`), and its driver. The engine is built for one of the two:
+  the kernels of a decode step, which wait for memory, are the same for both, and those of the tensor cores are each
+  one's own. The kernels are PTX built with the crate, ISA 7.0 at most: no CUDA toolkit is needed.
+- RAM for the experts: the NUMA nodes hold all of them, 14.6 GiB, each node a part of each expert in its own memory.
 - Rust through rustup: `rust-toolchain.toml` pins 1.100.0, which kernite needs.
+- kernite as its `sm120` branch has it, which is not published yet: `[workspace.dependencies]` in `Cargo.toml` points at
+  a checkout of it, which the build needs at that path, or at the one written there instead.
 - The checkpoint [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): the
   safetensors weights (BF16 and F32 dense tensors, ModelOpt NVFP4 experts in layers 0-19, MXFP8 experts in 20-23),
   `config.json`, `tokenizer.json` and `chat_template.jinja`. The engine reads the tensors as the files store them;
@@ -32,10 +37,14 @@ tools/fetch-ui.sh           # llama.cpp's chat UI, into ./ui (optional)
 ```
 
 Open http://127.0.0.1:8080 to chat. `run-inkling-rs.sh` reads `MODEL` (the checkpoint's directory), `CTX` (131072),
-`PORT`, `HOST`, `IK_THREADS` (the CPU expert threads: a count, or a list of CPUs to pin) and `MEM_MAX` (20G). The
-server runs in a systemd scope of its own, with that memory limit and no swap. If memory runs out, the server stops,
-not the terminal it was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the limit off. The
-script passes its arguments on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below).
+`PORT`, `HOST`, `GPU` (`blackwell`, or `ampere`: the GPUs the build is for) and `MEM_MAX` (20G). The server runs in a
+systemd scope of its own, with that memory limit and no swap. If memory runs out, the server stops, not the terminal it
+was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the limit off. The script passes its arguments
+on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below).
+
+The server's engine flags: `--ctx N` the longest sequence (16384); `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8
+(the machine's); `--batch N` the most tokens of a prompt a step takes at once, a multiple of 16 (1024); `--reserve
+MiB` the GPU's memory that the cache of experts leaves free (512); `--slots N` the most experts of a layer it holds.
 
 ## API
 
@@ -123,110 +132,64 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 
 ## Design
 
-- Attention, router and output head stay on the GPU. The 3072 routed experts live in host RAM, on huge pages.
-  - They are copied at load from the checkpoint as it stores them, and the file's pages are dropped from the page
-    cache as they are copied.
-  - The GPU and CPU kernels read the stored formats:
-    - ModelOpt NVFP4: E2M1 pairs (element 2j in the low nibble of byte j), an E4M3 scale per 16, and a factor per
-      expert (`weight_amax` over the denominator).
-    - MXFP8: E4M3 values with a UE8M0 scale per 32.
-  - A VRAM cache holds the hot experts, with LFU admission.
-    - It has a bank of slots per format; the MXFP8 bank takes `IK_MX_SHARE` (0.15) of the VRAM.
-    - It is keyed by physical layer, so the three loop passes share it.
-    - A slot holds an expert's codes, then its scales, copied as they are.
-  - Uploads copy between tokens. The copy is never page-locked: on a Ryzen 5 5600H laptop, locking its 15 GB stalled
-    the kernel in reclaim for minutes, until systemd-oomd killed the terminal.
-- The dense weights stay as the checkpoint stores them: BF16, and F32 for the residual-mix queries and the router
-  bias. The GEMVs read BF16. The embedding stays in the mapped file; a token's row is converted on the host.
-- Decode is one CUDA graph per token. At each MoE layer the GPU posts the routing to the CPU through pinned memory
-  (`router_dispatch`), computes the cached experts while the CPU threads compute the misses (AVX2, in f32), and waits
-  on a flag (`moe_wait`). No host round trip per layer.
-- The CPU threads take work from shared counters with no barrier; each gate/up chunk also applies the activation to
-  its block, which the down projection reads.
-- Prefill runs ubatches of up to 1024 tokens. The dense matrices run as a tiled BF16 GEMM and attention by tiles of 16
-  tokens and 32 keys, on the GPU, and so do the pairs of the cached experts: a cached expert with at least 12 of the
-  ubatch's tokens runs them in one kernel by tiles of 128 rows and 32 tokens, each weight decoded once a tile, and the
-  others a pair at a time. The other experts are grouped by expert, each read once per ubatch for all its tokens.
-  The CPU threads take most of them; an expert stream takes those with the most tokens, as many as it can upload in
-  the time the CPU takes for the rest. The host copies each to a small page-locked slot, the copy stream uploads it
-  from there to a staging slot in VRAM, and the GPU runs its pairs by the same tiles and adds their outputs to its
-  tokens' rows in VRAM; only the CPU's outputs cross PCIe back to the GPU. On an RTX 3050 Laptop one NVFP4 expert's
-  gate_up and down take 381 us on 64 tokens (2.7 TFLOPS) and 1128 us on 256 (3.6), against 748 and 3001 us a pair at
-  a time; an MXFP8 expert's 399 and 1226 us, against 861 and 3443. 8 experts on 12 tokens each take 1145 us by tiles
-  and 1177 us a pair at a time (NVFP4), 1172 and 1392 us (MXFP8). `IK_PF_STREAM=0` turns the stream off.
-- Activations stay f32; the engine adds no quantization. The KV caches hold K and V in f16, as the reference code keeps
-  them in BF16: the f32 values the kernels compute, rounded once (2048 bytes each per position and layer pass). The
-  sliding-window passes' caches are rings of 2048 positions (the window and a ubatch). Perplexity over the first 2048
-  tokens of `/usr/share/common-licenses/GPL-3` is 1.5174, against 1.5265 with the int8 and int4 caches of before; but
-  a new order of f32 sums alone moves it 0.3% on this text, so it does not tell the two apart. The kernels are checked
-  against f64 instead (`ik-wcheck`).
-- Decode attention splits the keys into chunks, a block per (kv head, chunk): 64 keys in the sliding-window passes,
-  256 in the full ones. Scores are f32 FMAs against K converted from f16 (exactly); in the V pass a warp takes every
-  4th key and a lane 4 dimensions, with 8 rows in flight. On an RTX 3050 Laptop (192 GB/s) attention over 1024 keys
-  takes 36 us per layer pass, over 8192 keys 210 us (160 GB/s).
-- The GPU expert kernels decode E2M1 exactly, two values at a time into an f16 pair by shifts and masks, and multiply
-  in f32. In decode a warp reads 128 contiguous bytes of each of 4 rows and a thread keeps 4 rows; x is staged in
-  shared memory, padded so that the 8 lanes of a row read different banks, and each chunk's codes load while the one
-  before is summed. On an RTX 3050 Laptop the gate_up, activation and down of 8 NVFP4 experts take 218 us (165 GB/s).
-- Kernels follow Marlin where it applies at these batch sizes: 16-byte loads and one pass over each weight byte. Here
-  they read the weights in the checkpoint's own layouts.
+- Crates: `ik-model` (the configuration, the checkpoint read by plain reads, the tokenizer, the sampler, and the
+  model's forward pass in plain Rust, the reference the kernels are checked against), `ik-gpu` (the GPU kernels),
+  `ik-cpu` (the CPU kernels of the experts), `ik-engine` (the engine) and `ik-server`.
+- A step is one graph of kernite-graph's calls: the GPU's kernels and copies, on its null stream, and a call at each
+  NUMA node, a kernite-cpu grid of the node's cores, for its part of the experts that the GPU's cache does not hold.
+  Each call waits for the calls before it that write what it reads or read what it writes, and for no other. A step is
+  of one token, a decode step, or of a prompt's batch, which the attention, the dense products and the experts take at
+  once; the graph is written once for a number of tokens and run for each step of that many.
+- The weights stay as the checkpoint stores them: BF16 dense matrices, F32 where it has F32, NVFP4 experts (E2M1
+  pairs, an E4M3 scale per 16 values and a factor per expert) and MXFP8 experts (E4M3 values, a UE8M0 scale per 32).
+  Activations are f32; the engine adds no quantization.
+- Decode: the dense products are GEMVs whose threads each sum a part of a row and scatter it to the row's other
+  threads, so each writes its own outputs. The router runs on the GPU; the experts it picks that the GPU's cache holds
+  run there, by a table of each layer's slots, and the routing is copied to page-locked memory, from which the nodes
+  run the others. The GPU sums the nodes' parts with its own.
+- Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
+  f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot. The nodes take
+  the others grouped by expert, 4, 2 or 1 tokens at once.
+- The CPU's experts: each NUMA node holds, in its own memory, a range of each expert's pairs of gate and up rows, whole
+  groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
+  exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its
+  pairs of every expert of a token that the GPU does not, so the nodes' work is even, and their parts add up.
+- The GPU's cache of experts holds the checkpoint's bytes of each expert, in slots of each layer, as many of each
+  layer's bytes as the GPU's free memory past `--reserve` holds. The first node counts how often the routing chooses
+  each expert, and every 64 tokens the engine puts the most used experts the cache does not hold, read from the
+  checkpoint, in the slots of the least used it holds: where the first were used half again as often, up to 4 a layer.
+  The counts are halved every 4096 tokens.
+- The caches of K and V hold f16, as the reference code keeps them in BF16: the f32 values the kernels compute,
+  rounded once. A position's row comes before the rows of the positions before it, so a token's keys are one run of
+  rows. A sliding window's caches are rings of its 1024 positions and of a batch's or a branch's, 1024 at least. A
+  full-attention slot's caches have the rows of the sequence, in granules of 1024 rows (2 MiB): they start with a
+  batch's, and as the sequence passes them they are made anew a quarter bigger at least, the rows in use copied over,
+  and the cache of experts gives back its least used slots for the memory. A new prompt that needs less than half the
+  rows makes them smaller again, and the cache takes the experts back, from the checkpoint. A short chat runs with all
+  of the GPU's memory for experts, whatever `--ctx` is.
+- At the end of a prompt the engine saves the rings of the short convolutions and the sliding windows' rows, in
+  page-locked memory, so that a chat UI's history sent again goes back to it with no prefill; and at a checkpoint the
+  rings, for a branch of up to 1024 tokens that is dropped after (the progress notes of the API).
 - Serving follows mini-SGLang: HTTP front end, chat template and tokenizer, a scheduler thread that owns the engine, an
   incremental detokenizer and a reply parser (thinking, text, tool calls), SSE.
 
-## Context
+## Tests
 
-The model has 8 full-attention layer passes per token; the other 40 use a sliding window of 1024 tokens. The full
-passes' KV cache takes 32 KiB per token (f16 K and V). It has addresses for all of `--ctx` from the start but memory
-only for the tokens in use, mapped in 2 MiB pages (CUDA virtual memory) as the context grows: the expert cache gets the
-rest, so a short chat runs with the whole budget whatever `--ctx` is, and each 1024 tokens of context take about 7
-slots back. A new chat that is shorter than the last gives the pages back to the expert cache. Prefill's buffers (a
-ubatch's activations, the expert stream's staging slots) are mapped the same way, only while prefill runs: decode
-gets their pages as expert slots (49 more on an RTX 3050 Laptop), which fill at its first token. They are laid out for
-each prompt, for the least power of two from 32 tokens that holds it in one ubatch, up to 1024: a short chat message
-maps 52 MiB, a 1024-token ubatch 482 MiB. The KV rows in VRAM leave room for the 1024-token layout, or for 512 or 256
-tokens where the whole `--ctx` would not fit beside it, so the longest context stays as long. At 8k of context
-1024-token ubatches prefill about 1.5 times as fast as 256-token ones.
+`cargo test` runs the CPU's tests, and with a GPU the engine's: a checkpoint of the engine's shape made from a seed,
+whose logits the engine gives as the reference does, decoded and prefilled, with its experts on the GPU, on the nodes
+and on both, and as its caches of full attention grow and shrink.
 
-Decode slows as the context fills, from fewer expert slots and from attention over more keys. The table was measured
-with the int4 caches of before, when full attention took about 0.22 ms per token for each 8k tokens; the f16 caches
-take 3.6 times the bytes, and with them a context fills the VRAM 3.6 times sooner:
-
-| Context in use | Expert slots | Decode | Prefill |
-|---|---|---|---|
-| 1k | 1267 | 51 t/s | |
-| 16k | 1238 | 44 t/s | 94 t/s |
-| 32k | 1203 | 38 t/s | 113 t/s |
-| 98k | 1079 | 40 t/s | 82 t/s |
-
-Measured with `ik-ctx` on one long text (code and the model's reasoning), 512 tokens decoded at each depth, prefill
-the average up to it; the hit rate changes with the text, and runs vary 10-20% with load and heat. The server takes
-`--ctx` up to what the VRAM holds (by the cache size, about 180k tokens with no expert cache left).
-
-## Tools
-
-| Binary | What it does |
-|---|---|
-| `ik-bench <model> [n_gen]` | decode speed and expert cache hit rate; `IK_PROF=1` adds the GPU time of each kernel kind, `IK_PREFILL=1` prefills the prompt |
-| `ik-ctx <model> <text> <n_ctx> [n_gen] [max depth]` | prefill and decode speed as the context grows |
-| `ik-ppl <model> <text> [n]` | perplexity |
-| `ik-pfcheck <model> <text> [n]` | prefill against decode |
-| `ik-rollback <model> [repeats]` | KV cache rollback against a fresh prefill |
-| `ik-branch <model> [tokens]` | a branch taken at a checkpoint and dropped, against no branch |
-| `ik-kbench`, `ik-kcmp` | GPU kernel timings; new kernels against the ones they replace |
-| `ik-cpubench <model>` | CPU expert kernels on real rows, one token and batched |
-| `ik-wcheck <model>` | the GPU kernels that read the checkpoint's weights, on its real tensors, against f64 references on the CPU |
-| `ik-attnmass <model> <text> <n>` | how much of the context full attention needs at depth n |
-
-`tools/agentic-check.py [--url U] [--until 90000]` drives one long tool-using turn against a running server and
-checks that it compacts without closing the thinking, that each call after the first reuses 95% of its prompt from the
-cache, and that a malformed tool call in the history is accepted.
-
-`IK_FAKE_CPU=1` skips the CPU experts and so measures the GPU path alone; `IK_NO_GRAPH=1` (`ik-bench`) launches each
-kernel instead of one CUDA graph per token.
+`ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--slots N] [--nodes N]` prefills a
+chat's question, or the first `--depth` tokens of a text, and decodes; it says the speed, and the share of the routing's
+experts that the GPU's cache held, every 32 tokens. `tools/ab.sh` runs it on variants of the environment, interleaved.
+`tools/agentic-check.py [--url U] [--until 90000]` drives one long tool-using turn against a running server and checks
+that it compacts without closing the thinking, that each call after the first reuses 95% of its prompt from the cache,
+and that a malformed tool call in the history is accepted.
 
 ## Limits
 
-One sequence at a time: requests are served in order. No image input. The context size is fixed at start.
+One sequence at a time: requests are served in order. No image input. The longest sequence is fixed at start
+(`--ctx`).
 
 ## License
 

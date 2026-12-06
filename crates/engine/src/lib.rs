@@ -1,5 +1,5 @@
-//! The Inkling-2-Mini engine: a decode step as a graph of calls of safe kernels, kernite-graph's, on a GPU and on the
-//! CPU's NUMA nodes.
+//! The Inkling-2-Mini engine: a step of a token, or of a prompt's batch, as a graph of calls of safe kernels,
+//! kernite-graph's, on a GPU and on the CPU's NUMA nodes.
 
 mod engine;
 mod experts;
