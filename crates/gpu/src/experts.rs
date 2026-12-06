@@ -786,6 +786,74 @@ pub mod kernels {
         st.global.f32([at], old);
     }
 
+    /// The experts' outputs of a batch, before their short convolution: of token `ctaid.y` and channel `i`, the sum of
+    /// `wts[t][k]` times row `pos[t][k]` of `y` `[rows][n]`, for each `k` whose pair the GPU worked out, its row below
+    /// `rows`, and of the `PARTS` rows `cpu[p][t]`, `[PARTS][tokens][n]`, which the NUMA nodes worked out, each times
+    /// its weight; into row `t + 3` of `a`, after the 3 of the ring that `unring` writes. `wts` and `pos` are `[tokens]
+    /// [8]`, `a` `[tokens + 3][n]`. A thread a channel, the token along y.
+    #[instances(1, 2, 4, 8)]
+    pub extern "ptx-kernel" fn moe_sum<const PARTS: usize>(
+        y: *const f32,
+        wts: *const f32,
+        pos: *const u32,
+        cpu: *const f32,
+        a: *mut f32,
+        n: u32,
+        tokens: u32,
+        rows: u32,
+    ) {
+        let (block, size, t, i, e, row, k, total): (u32, u32, u32, u32, u32, u32, u32, u32);
+        let (past, inside): (pred, pred);
+        let at: u64;
+        mov.u32(block, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, block, size, t);
+        setp.ge.u32(past, i, n);
+        if past {
+            ret();
+        }
+        mov.u32(t, ctaid.y);
+        setp.ge.u32(past, t, tokens);
+        if past {
+            ret();
+        }
+        let (sum, v, wt, c): (f32, f32, f32, f32);
+        mov.f32(sum, 0.0);
+        mul.lo.u32(total, rows, n);
+        for j in 0..8 {
+            mad.lo.u32(k, t, 8, j as u32);
+            mad.wide.u32(at, k, 4, wts);
+            ld.global.nc.f32(wt, [at]);
+            mad.wide.u32(at, k, 4, pos);
+            ld.global.nc.u32(row, [at]);
+            mov.f32(v, 0.0);
+            setp.ge.u32(past, row, rows);
+            if past {
+                bra(summed);
+            }
+            mad.lo.u32(e, row, n, i);
+            setp.lt.u32(inside, e, total);
+            mad.wide.u32(at, e, 4, y);
+            if inside {
+                ld.global.nc.f32(v, [at]);
+            }
+            label(summed);
+            fma.rn.f32(sum, wt, v, sum);
+        }
+        for p in 0..PARTS {
+            mad.lo.u32(k, tokens, p as u32, t);
+            mad.lo.u32(e, k, n, i);
+            mad.wide.u32(at, e, 4, cpu);
+            ld.global.nc.f32(c, [at]);
+            add.rn.f32(sum, sum, c);
+        }
+        add.u32(e, t, 3);
+        mad.lo.u32(e, e, n, i);
+        mad.wide.u32(at, e, 4, a);
+        st.global.f32([at], sum);
+    }
+
     /// The f16 pair of the E2M1 codes of byte `B` of `w`, the low nibble's in the low half, times `sc`'s: a code `s e1
     /// e0 m` at bits 12..9 of a half is the half of its value times 2^-14, but for the sign, which `+ 7 s` moves to bit
     /// 15.
