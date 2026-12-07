@@ -974,7 +974,7 @@ impl Memory {
                     if count == 0 {
                         continue;
                     }
-                    let g = grid([KV_HEADS, count.div_ceil(CHUNK), 1], [128, 1, 1]);
+                    let g = grid([1, KV_HEADS, count.div_ceil(CHUNK)], [32, 4, 1]);
                     let at = [row0, count, dist, extent, chunk0].map(|x| x as u32);
                     let quads = (KV / 8) as u32;
                     let (kc, vc) = (&*kc, &*vc);
