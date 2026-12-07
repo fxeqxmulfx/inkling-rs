@@ -321,8 +321,8 @@ pub struct Memory {
     swa: Vec<usize>,
     rings_kv: Mem<Buffer<f32>>,
     rings_n: Mem<Buffer<f32>>,
-    /// The tokens, the first one's position, and whether the last one's logits are wanted, which the host writes before
-    /// a run.
+    /// The tokens, the first one's position, and what the host wants of the last one, as [`Want`] numbers it, which the
+    /// host writes before a run.
     pub token: Mem<[u32]>,
     pub pos: Mem<[u32]>,
     pub want: Mem<[u32]>,
@@ -339,6 +339,8 @@ pub struct Memory {
     wts_host: Mem<Common<f32>>,
     parts: Mem<Common<f32>>,
     pub logits_host: Mem<Common<f32>>,
+    /// The index of the greatest logit, of a step that wants it alone.
+    pub best_host: Mem<Common<u32>>,
     /// Each node's room for its part of a batch's experts, which its calls of all the visits share, one at a time.
     rooms: Vec<Arc<Mutex<Room>>>,
 }
@@ -454,6 +456,7 @@ impl Memory {
             wts_host: common(g, cuda, b * USED)?,
             parts: common(g, cuda, nodes * b * n)?,
             logits_host: common(g, cuda, hp.n_vocab_padded)?,
+            best_host: common(g, cuda, 1)?,
             rooms: (0..nodes).map(|_| Arc::default()).collect(),
         })
     }
@@ -482,6 +485,17 @@ impl Memory {
         let kv = Rc::get_mut(&mut self.kv).ok_or("the graph has calls that hold the caches of K and V")?;
         kv.resize(cuda, rows, used)
     }
+}
+
+/// What the host wants of the last token of a step, which it writes in [`Memory::want`] as this numbers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    /// Nothing: of a step of a prompt but its last.
+    Nothing,
+    /// The logits, in [`Memory::logits_host`].
+    Logits,
+    /// The index of the greatest logit, the most likely token, in [`Memory::best_host`], and not the logits.
+    Best,
 }
 
 /// What a call gives the graph.
@@ -793,16 +807,26 @@ impl Memory {
         let (k, w, cap) = (given.kernels.clone(), given.weights.clone(), hp.softcap);
         let access = (m.want.part(..), m.out.part(tn - n..tn), m.logits.part_mut(..));
         gpu.call(g, access, move |(want, x, mut y)| -> Done {
-            if want.first() == Some(&0) {
+            if want.first() == Some(&(Want::Nothing as u32)) {
                 return Ok(());
             }
             gemv_normed(&k, &w.unembed, &x, &w.out_norm, &mut y, eps)?;
             Ok(k.vector.softcap(each(w.unembed.rows, 1), &mut y, w.unembed.rows as u32, cap)?)
         });
+        // Of a step that wants the most likely token alone, its index, and not the logits.
+        let (k, vocab) = (given.kernels.clone(), hp.n_vocab);
+        let access = (m.want.part(..), m.logits.part(..), m.best_host.part_mut(..));
+        gpu.call(g, access, move |(want, logits, mut best)| -> Done {
+            if want.first() != Some(&(Want::Best as u32)) {
+                return Ok(());
+            }
+            let block = grid([1, 1, 1], [1024, 1, 1]);
+            Ok(k.vector.argmax(block, &logits, vocab.div_ceil(4) as u32, vocab as u32, &mut best)?)
+        });
         let c = given.cuda.clone();
         let access = (m.want.part(..), m.logits.part(..), m.logits_host.part_mut(..));
         gpu.call(g, access, move |(want, from, mut to)| -> Done {
-            if want.first() == Some(&0) {
+            if want.first() != Some(&(Want::Logits as u32)) {
                 return Ok(());
             }
             Ok(c.copy(&mut to, &from)?)

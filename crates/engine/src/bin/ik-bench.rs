@@ -48,18 +48,18 @@ fn main() -> Result<(), String> {
     let mut e = Engine::load(dir, &options)?;
     eprintln!("loaded in {:.1}s: {} experts in the GPU's cache, context {ctx}", t0.elapsed().as_secs_f64(), e.slots());
     let t1 = Instant::now();
-    let (mut logits, _) = e.feed(&prompt, &mut |_, _| {})?;
+    let (logits, _) = e.feed(&prompt, &mut |_, _| {})?;
     let dt = t1.elapsed().as_secs_f64();
     let (n, hits) = (prompt.len(), e.hits());
     eprintln!("prefill: {n} tokens in {dt:.2}s = {:.1} t/s; the cache held {:.1}%", n as f64 / dt, rate((0, 0), hits));
     let (t2, mut lap, mut at, mut out) = (Instant::now(), Instant::now(), hits, vec![]);
+    let mut next = argmax(&logits);
     for i in 0..n_gen {
-        let next = argmax(&logits);
         out.push(next);
         if tok.eos.contains(&next) {
             break;
         }
-        logits = e.decode(next)?;
+        next = e.decode_greedy(next)?;
         if (i + 1) % 32 == 0 {
             let now = e.hits();
             let (tps, held) = (32.0 / lap.elapsed().as_secs_f64(), rate(at, now));

@@ -939,4 +939,148 @@ pub mod kernels {
         mul.rn.f32(v, v, cap);
         st.global.f32([at], v);
     }
+
+    /// Of the `n` floats of `x`, the index of the greatest by `f32::total_cmp`, the last of those equal, into `best`:
+    /// the logits' most likely token, as `argmax` of the sampler gives it. `x` has `quads` runs of 4, which hold the
+    /// `n`. A block of whole warps, 1024 threads at most, of which thread `tid.x` keeps the greatest of its runs, the
+    /// `tid.x`th and every `ntid.x`th after, 8 runs at once; then the lanes keep the greater of each two, and each
+    /// thread the greatest of the warps', which it reads from shared memory, and the first thread writes its index.
+    ///
+    /// A float's key is its bits as an `i32`, the bits below the sign flipped where it is set, so that the keys are in
+    /// the order of `total_cmp`; each thread compares its keys and indices, the greater key or, of two equal keys, the
+    /// greater index.
+    pub extern "ptx-kernel" fn argmax(x: *const f32, quads: u32, n: u32, best: *mut u32) {
+        let keys: shared<[u32; 1024]>;
+        let indices: shared<[u32; 1024]>;
+        let (t, size, q, e, i, k, s, key, index): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let (past, take, tie): (pred, pred, pred);
+        let at: u64;
+        mov.u32(t, tid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(key, 0x8000_0000);
+        mov.u32(index, 0);
+        mov.u32(q, t);
+        label(scanning);
+        setp.ge.u32(past, q, quads);
+        if past {
+            bra(scanned);
+        }
+        let vs: [f32; 32];
+        let has: [pred; 8];
+        for r in 0..8 {
+            mad.lo.u32(e, size, r as u32, q);
+            setp.lt.u32(has[r], e, quads);
+            mad.wide.u32(at, e, 16, x);
+            for j in 0..4 {
+                mov.f32(vs[4 * r + j], 0.0);
+            }
+            if has[r] {
+                ld.global.nc.v4.f32((vs[4 * r], vs[4 * r + 1], vs[4 * r + 2], vs[4 * r + 3]), [at]);
+            }
+        }
+        for r in 0..8 {
+            mad.lo.u32(e, size, r as u32, q);
+            for j in 0..4 {
+                // Of a float past the `n`, none.
+                mad.lo.u32(i, e, 4, j as u32);
+                setp.lt.and.u32(take, i, n, has[r]);
+                mov.b32(k, vs[4 * r + j]);
+                shr.s32(s, k, 31);
+                shr.u32(s, s, 1);
+                xor.b32(k, k, s);
+                setp.ge.and.s32(take, k, key, take);
+                selp.b32(key, k, key, take);
+                selp.b32(index, i, index, take);
+            }
+        }
+        mad.lo.u32(q, size, 8, q);
+        bra(scanning);
+        label(scanned);
+        // The greater of each two lanes', and then of the warps', which each thread reads.
+        let (base_k, base_i, mine, other_k, other_i): (u32, u32, u32, u32, u32);
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(other_k, key, half, 31, 0xffffffff);
+            shfl.sync.bfly.b32(other_i, index, half, 31, 0xffffffff);
+            setp.gt.s32(take, other_k, key);
+            setp.eq.s32(tie, other_k, key);
+            setp.gt.and.u32(tie, other_i, index, tie);
+            or.pred(take, take, tie);
+            selp.b32(key, other_k, key, take);
+            selp.b32(index, other_i, index, take);
+        }
+        mov.u32(base_k, keys);
+        mov.u32(base_i, indices);
+        mad.lo.u32(mine, t, 4, base_k);
+        st.shared.u32([mine], key);
+        mad.lo.u32(mine, t, 4, base_i);
+        st.shared.u32([mine], index);
+        bar.sync(0);
+        for warp in 1..32u32 {
+            let has: pred;
+            setp.lt.u32(has, 32 * warp, size);
+            mov.u32(other_k, 0x8000_0000);
+            mov.u32(other_i, 0);
+            if has {
+                ld.shared.u32(other_k, [base_k + 128 * warp]);
+                ld.shared.u32(other_i, [base_i + 128 * warp]);
+            }
+            setp.gt.and.s32(take, other_k, key, has);
+            setp.eq.and.s32(tie, other_k, key, has);
+            setp.gt.and.u32(tie, other_i, index, tie);
+            or.pred(take, take, tie);
+            selp.b32(key, other_k, key, take);
+            selp.b32(index, other_i, index, take);
+        }
+        setp.ge.u32(past, t, 1);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, t, 4, best);
+        st.global.u32([at], index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernite_cuda::{Cuda, Grid};
+
+    use super::kernels::Kernels;
+
+    /// The index that `argmax` gives is that of the greatest of the floats by `total_cmp`, the last of those equal, as
+    /// `max_by` gives it: of floats spread, tied, of zeros of both signs, infinities and NaNs, past which are NaNs that
+    /// it does not read as floats; of counts that are not whole runs of 4, and of fewer than its threads. It runs where
+    /// a GPU is.
+    #[test]
+    fn argmax_gives_the_last_greatest() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernel is not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let mut s = 7u64;
+        let mut u = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for n in [1, 3, 5, 1000, 4099, 200_058] {
+            let spread: Vec<f32> = (0..n).map(|_| (u() - 0.5) * 10.0).collect();
+            let ties: Vec<f32> = (0..n).map(|_| (u() * 4.0).floor()).collect();
+            let mut odd = spread.clone();
+            for (i, v) in odd.iter_mut().enumerate().step_by(7) {
+                *v = [f32::INFINITY, f32::NAN, -0.0, f32::NEG_INFINITY, -f32::NAN][i % 5];
+            }
+            for x in [spread, ties, odd, vec![-0.0; n], vec![f32::NEG_INFINITY; n]] {
+                let quads = n.div_ceil(4);
+                let mut runs = x.clone();
+                runs.resize(4 * quads, f32::NAN);
+                let mut best = cuda.alloc::<u32>(1).unwrap();
+                let block = Grid { blocks: [1, 1, 1], threads: [1024, 1, 1], shared: 0 };
+                k.argmax(block, &cuda.upload(&runs).unwrap(), quads as u32, n as u32, &mut best).unwrap();
+                let want = (0..n).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap();
+                assert_eq!(best.read().unwrap()[0] as usize, want, "of {n} floats");
+            }
+        }
+    }
 }

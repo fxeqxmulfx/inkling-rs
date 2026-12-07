@@ -366,6 +366,7 @@ mod tests {
     use ik_model::Decoder;
     use ik_model::checkpoint::Checkpoint;
     use ik_model::reference::{Model, Run, situ};
+    use ik_model::sampler::argmax;
 
     use super::*;
     use crate::shape::{self, USED};
@@ -432,7 +433,12 @@ mod tests {
         d.checkpoint().unwrap();
         out.push(d.extend(&[1, 2, 3], &mut |_| {}).unwrap());
         d.back_to_checkpoint().unwrap();
+        // The most likely token after 7 is the greatest of the logits after it.
+        d.checkpoint().unwrap();
+        let best = d.decode_greedy(7).unwrap();
+        d.back_to_checkpoint().unwrap();
         out.push(d.decode(7).unwrap());
+        assert_eq!(best, argmax(out.last().unwrap()), "the most likely token after 7");
         assert_eq!(d.rollback(0).unwrap(), 10);
         out.push(d.decode(6).unwrap());
         d.reset().unwrap();

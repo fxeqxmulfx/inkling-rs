@@ -97,6 +97,13 @@ impl Sampler {
         Sampler { p, state: seed | 1 }
     }
 
+    /// Whether [`sample`](Sampler::sample) gives the greatest of the logits as they are, the greedy choice: of a
+    /// temperature of 0 or less, and no penalties.
+    pub fn is_greedy(&self) -> bool {
+        let p = &self.p;
+        p.temperature <= 0.0 && p.repeat_penalty == 1.0 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0
+    }
+
     fn uniform(&mut self) -> f32 {
         // splitmix64
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -201,6 +208,25 @@ mod tests {
             *v = if i % 2 == 0 { f32::NEG_INFINITY } else { -0.0 };
         }
         vec![spread, flat, ties, odd, vec![-3.0; n]]
+    }
+
+    /// A sampler is greedy of a temperature of 0 and no penalties, and then gives the greatest logit, as `argmax`
+    /// does; of any penalty, or a temperature, it is not.
+    #[test]
+    fn a_greedy_sampler_gives_the_greatest() {
+        let greedy = SamplingParams { temperature: 0.0, seed: 1, ..SamplingParams::default() };
+        let mut sampler = Sampler::new(greedy.clone());
+        assert!(sampler.is_greedy());
+        for logits in kinds(5000, 3) {
+            assert_eq!(sampler.sample(&logits, &[1, 2], &[]), argmax(&logits));
+        }
+        let others = [
+            SamplingParams { temperature: 0.7, ..greedy.clone() },
+            SamplingParams { repeat_penalty: 1.1, ..greedy.clone() },
+            SamplingParams { presence_penalty: 0.5, ..greedy.clone() },
+            SamplingParams { frequency_penalty: 0.5, ..greedy },
+        ];
+        assert!(others.into_iter().all(|p| !Sampler::new(p).is_greedy()));
     }
 
     /// The greatest is the one `max_by` of `total_cmp` gives, the last of those equal.

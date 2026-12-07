@@ -13,7 +13,7 @@ use kernite_graph_engine::{Node, nodes};
 
 use crate::experts::{self, Cached, Uses};
 use crate::shape::{self, EXPERTS, T_MAX};
-use crate::step::{Given, Kernels, Memory, Saved, full_rows};
+use crate::step::{Given, Kernels, Memory, Saved, Want, full_rows};
 use crate::text;
 use crate::weights::Loader;
 
@@ -265,9 +265,9 @@ impl Engine {
         Ok(())
     }
 
-    /// The step of `tokens`, at most a batch's, which join the sequence; the last one's logits where they are `wanted`.
-    /// The graph has the calls of a step of as many tokens, which it is written with where it has not.
-    fn step(&mut self, tokens: &[u32], wanted: bool) -> Result<()> {
+    /// The step of `tokens`, at most a batch's, which join the sequence, and what is wanted of the last one. The graph
+    /// has the calls of a step of as many tokens, which it is written with where it has not.
+    fn step(&mut self, tokens: &[u32], want: Want) -> Result<()> {
         let pos = self.tokens.len();
         if pos + tokens.len() > self.ctx {
             return Err(format!("a sequence of {} tokens; the engine was made for {}", pos + tokens.len(), self.ctx));
@@ -286,7 +286,7 @@ impl Engine {
         }
         self.memory.token.host_mut(&self.graph).map_err(text)?[..tokens.len()].copy_from_slice(tokens);
         self.memory.pos.host_mut(&self.graph).map_err(text)?[0] = pos as u32;
-        self.memory.want.host_mut(&self.graph).map_err(text)?[0] = u32::from(wanted);
+        self.memory.want.host_mut(&self.graph).map_err(text)?[0] = want as u32;
         self.graph.run().map_err(text)?;
         self.tokens.extend_from_slice(tokens);
         self.since += tokens.len();
@@ -330,6 +330,13 @@ impl Decoder for Engine {
         self.extend(&[token], &mut |_| {})
     }
 
+    /// The GPU finds the greatest logit, and copies its index alone to the host.
+    fn decode_greedy(&mut self, token: u32) -> Result<u32> {
+        self.step(&[token], Want::Best)?;
+        let best = self.memory.best_host.host(&self.graph).map_err(text)?;
+        best.first().copied().ok_or_else(|| "no most likely token".into())
+    }
+
     fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize)> {
         match Reuse::of(&self.tokens, self.saved[0], prompt) {
             Reuse::All => {}
@@ -359,7 +366,8 @@ impl Decoder for Engine {
     fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
         let batch = self.memory.batch();
         for (k, step) in tokens.chunks(batch).enumerate() {
-            self.step(step, (k + 1) * batch >= tokens.len())?;
+            let last = (k + 1) * batch >= tokens.len();
+            self.step(step, if last { Want::Logits } else { Want::Nothing })?;
             progress(self.tokens.len());
         }
         if tokens.is_empty() {

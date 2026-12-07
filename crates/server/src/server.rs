@@ -165,6 +165,21 @@ impl Noter {
     }
 }
 
+/// What the server holds of the token after the sequence: its logits, or of a greedy sampler with no tokens banned, the
+/// most likely token alone, which the engine finds without giving the host the logits.
+enum Next {
+    Logits(Vec<f32>),
+    Best(u32),
+}
+
+/// The token after `token`, which joins the sequence of `eng`, as `greedy` says the server holds it.
+fn decode_next(eng: &mut dyn Decoder, token: u32, greedy: bool) -> Result<Next, String> {
+    match greedy {
+        true => eng.decode_greedy(token).map(Next::Best),
+        false => eng.decode(token).map(Next::Logits),
+    }
+}
+
 /// Generates text after `logits` until a control token or `cap` tokens; the last is not decoded, so the sequence
 /// grows by `cap` tokens at most. Sampled as the request asks but no hotter than 0.6 (at 1.0 a summary went on solving,
 /// at 0.3 it looped); a line that repeats an earlier one is dropped, and after 4 such the text ends. `on(piece, tokens
@@ -735,7 +750,7 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
             let hist_s = if summarized > 0 { th.elapsed().as_secs_f64() } else { 0.0 };
             (eng.feed(&prompt, &mut on_progress), prompt, summarized, hist_s)
         };
-        let (mut logits, reused) = match fed {
+        let (logits, reused) = match fed {
             Ok(r) => r,
             Err(e) => {
                 let _ = job.tx.send(Event::Error(e));
@@ -772,6 +787,7 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
         let (mut n, mut n_think, mut closed, mut line_end) = (0, 0, false, true);
         let mut finish = "length";
         let banned: Vec<u32> = vec![];
+        let (greedy, mut next) = (sampler.is_greedy() && banned.is_empty(), Next::Logits(logits));
         let mut notes = Noter { cfg: job.notes.clone(), system: system_role, since: 0, wait: 0, count: 0, secs: 0.0 };
         // the reply's tool calls (name, arguments), to store the sequence by the message a client sends back
         let calls = std::cell::RefCell::new(Vec::<(String, String)>::new());
@@ -817,7 +833,7 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
                     comp.secs += tc.elapsed().as_secs_f64();
                     match r {
                         Compacted::Done(l) => {
-                            logits = l;
+                            next = Next::Logits(l);
                             line_end = true;
                             continue;
                         }
@@ -864,7 +880,11 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
                 // the thinking is closed at the reserve, uncompacted (no room for a summary, or max_compactions reached)
                 let _ = job.tx.send(Event::Compaction { stage: "closed", done: comp.count, total: comp.cfg.max });
             }
-            let t = if closing { None } else { Some(sampler.sample(&logits, eng.tokens(), &banned)) };
+            let t = match &next {
+                _ if closing => None,
+                Next::Logits(logits) => Some(sampler.sample(logits, eng.tokens(), &banned)),
+                &Next::Best(t) => Some(t),
+            };
             // the thinking ends (closed, or the model ends it): the last note, before the end goes into the cache
             if thinking && notes.last_due() && (closing || t == end_message) {
                 match take_note(&mut *eng, &tok, &mut notes, &job.params, &job.tx) {
@@ -895,8 +915,8 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
                         }
                     }
                     n += 1;
-                    logits = match eng.decode(t) {
-                        Ok(l) => l,
+                    next = match decode_next(&mut *eng, t, greedy) {
+                        Ok(next) => next,
                         Err(e) => {
                             let _ = job.tx.send(Event::Error(e));
                             let _ = eng.reset();
@@ -948,8 +968,8 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
                 finish = "stop";
                 break;
             }
-            logits = match eng.decode(t) {
-                Ok(l) => l,
+            next = match decode_next(&mut *eng, t, greedy) {
+                Ok(next) => next,
                 Err(e) => {
                     let _ = job.tx.send(Event::Error(e));
                     let _ = eng.reset();
