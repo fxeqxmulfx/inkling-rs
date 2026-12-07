@@ -19,8 +19,9 @@ the README gave; its own are to be measured.
 - An NVIDIA GPU, Ampere (`sm_86`) or Blackwell (`sm_120`), and its driver. The engine is built for one of the two,
   which differ in the experts' FP4: Blackwell's kernels decode it by the instruction for it, Ampere's by arithmetic,
   and the driver runs Ampere's on Ada and Hopper too. The kernels are PTX built with the crate, ISA 7.0 at most: no
-  CUDA toolkit is needed. The GPU holds the dense weights, 2.2 GiB, beside the driver's 0.2: 4 GB at least. Its
-  other memory is the caches of K and V, which a longer sequence takes more of, and the experts'.
+  CUDA toolkit is needed. The GPU holds the dense weights, 1.4 GiB, beside the driver's 0.2, and of the vocabulary
+  head's 0.9 GiB as many rows as leave room for the caches of K and V of 8192 tokens, the nodes holding the others:
+  3 GB at least. Its other memory is the caches of K and V, which a longer sequence takes more of, and the experts'.
 - RAM for the experts: the NUMA nodes hold all of them, 14.6 GiB, each node a part of each expert in its own memory.
 - Rust through rustup: `rust-toolchain.toml` pins 1.100.0, which kernite needs.
 - kernite as its `sm120` branch has it, which is not published yet: `[workspace.dependencies]` in `Cargo.toml` points at
@@ -159,6 +160,9 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
   exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its
   pairs of every expert of a token that the GPU does not, so the nodes' work is even, and their parts add up.
+- The vocabulary head: where the GPU's memory has no room for all of it beside the caches of K and V of 8192 tokens
+  (or of a shorter `--ctx`), the GPU holds its first rows and each node a part of the others, which its AVX2 kernel
+  multiplies by the output that the GPU norms into page-locked memory; the GPU takes their logits back and caps them.
 - The GPU's cache of experts holds the checkpoint's bytes of each expert, in slots of each layer, of the GPU's free
   memory past `--reserve` each layer as much as each after it of what those before leave, counted in the driver's
   granules. The context is at most the sequence whose caches of K and V that memory holds with no expert in it: the
@@ -168,7 +172,7 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   The counts are halved every 4096 tokens.
 - The caches of K and V hold f16, as the reference code keeps them in BF16: the f32 values the kernels compute,
   rounded once. A position's row comes before the rows of the positions before it, so a token's keys are one run of
-  rows. A sliding window's caches are rings of its 1024 positions and of a batch's or a branch's, 1024 at least. A
+  rows. A sliding window's caches are rings of its 1024 positions and of a batch's or a branch's, 256 at least. A
   full-attention slot's caches have the rows of the sequence, in granules of 1024 rows (2 MiB): they start with a
   batch's, and as the sequence passes them they are made anew a quarter bigger at least, the rows in use copied over,
   and the cache of experts gives back its least used slots for the memory. A new prompt that needs less than half the
@@ -176,7 +180,7 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   of the GPU's memory for experts, whatever `--ctx` is.
 - At the end of a prompt the engine saves the rings of the short convolutions and the sliding windows' rows, in
   page-locked memory, so that a chat UI's history sent again goes back to it with no prefill; and at a checkpoint the
-  rings, for a branch of up to 1024 tokens that is dropped after (the progress notes of the API).
+  rings, for a branch of up to 256 tokens that is dropped after (the progress notes of the API).
 - Serving follows mini-SGLang: HTTP front end, chat template and tokenizer, a scheduler thread that owns the engine, an
   incremental detokenizer and a reply parser (thinking, text, tool calls), SSE.
 

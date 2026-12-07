@@ -62,8 +62,8 @@ pub struct Checkpointed {
 
 /// The codes and scales of the experts of a matrix that the cache holds, `[slots][rows][.]`: the codes as words, and
 /// the scales as the kernel of the format reads them, two E4M3 in a `u16` and a UE8M0 a byte. Its buffers are reserved
-/// for all of a layer's experts, and have memory for the slots it has, one element at least, as the kernels are lent
-/// them where it has none.
+/// for all of a layer's experts, and have memory for the slots it has: none where it has none, as a step then lends
+/// them to no kernel.
 pub enum Bank {
     Nvfp4(Buffer<u32>, Buffer<u16>),
     Mxfp8(Buffer<u32>, Buffer<u8>),
@@ -85,7 +85,6 @@ impl Bank {
     /// Makes it have `slots` slots, each of `each` codes and scales; those it keeps are as they were.
     fn resize(&mut self, slots: usize, each: [usize; 2]) -> Result<()> {
         fn set<T: Plain>(buffer: &mut Buffer<T>, len: usize) -> Result<()> {
-            let len = len.max(1);
             match len > buffer.len() {
                 true => buffer.grow(len).map_err(text),
                 false => buffer.shrink(len).map_err(text),
@@ -163,7 +162,7 @@ impl Cached {
         let ([gu, d], scale) = (self.each(hp), if self.format == Format::Nvfp4 { 2 } else { 1 });
         let mapped = |slots: usize| -> usize {
             let buffers = [(gu[0], 4), (gu[1], scale), (d[0], 4), (d[1], scale)];
-            buffers.iter().map(|&(each, size)| ((slots * each).max(1) * size).next_multiple_of(granule)).sum()
+            buffers.iter().map(|&(each, size)| (slots * each * size).next_multiple_of(granule)).sum()
         };
         let now = mapped(self.slots);
         (self.slots..=EXPERTS).take_while(|&s| mapped(s) <= now + bytes).last().unwrap_or(self.slots)

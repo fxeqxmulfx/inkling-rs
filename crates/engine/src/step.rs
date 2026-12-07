@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ik_cpu::{Experts, Room, order};
+use ik_cpu::{Experts, Matrix, Room, order};
 use ik_model::config::Hp;
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Plain};
 use kernite_graph::{Common, CpuPlace, Gpu, Graph, Mem, QueuePlace, Read};
@@ -69,6 +69,8 @@ pub struct Given {
     pub cached: Rc<Vec<RefCell<experts::Cached>>>,
     /// Each layer's experts at each node.
     pub at_nodes: Vec<Vec<Arc<Experts<Near<u8>>>>>,
+    /// The rows of the vocabulary head past the GPU's, a part at each node, none where the GPU has them all.
+    pub head: Vec<Arc<Matrix<Near<u16>>>>,
     /// The embedding, BF16 `[vocab][n]`, which the host has.
     pub embed: Arc<Vec<u16>>,
     /// How often the routing chose each expert, which the first node counts.
@@ -465,10 +467,20 @@ pub struct Memory {
     wts_host: Mem<Common<f32>>,
     parts: Mem<Common<f32>>,
     pub logits_host: Mem<Common<f32>>,
+    /// The last token's output normed, which the nodes' rows of the vocabulary head take, and their logits.
+    head_x: Mem<Common<f32>>,
+    head_y: Mem<Common<f32>>,
     /// The index of the greatest logit, of a step that wants it alone.
     pub best_host: Mem<Common<u32>>,
     /// Each node's room for its part of a batch's experts, which its calls of all the visits share, one at a time.
     rooms: Vec<Arc<Mutex<Room>>>,
+}
+
+/// The rows of node `p` of `nodes` of the vocabulary head's `rows` past the GPU's, a multiple of 16 at least as many as
+/// the nodes: as many groups of 16 as another, or one more.
+pub fn head_part(rows: usize, p: usize, nodes: usize) -> Range<usize> {
+    let groups = rows / 16;
+    16 * (p * groups / nodes)..16 * ((p + 1) * groups / nodes)
 }
 
 /// A buffer of the GPU's of `len` elements, one at least, all zero, in `g`.
@@ -584,6 +596,8 @@ impl Memory {
             wts_host: common(g, cuda, b * USED)?,
             parts: common(g, cuda, nodes * b * n)?,
             logits_host: common(g, cuda, hp.n_vocab_padded)?,
+            head_x: common(g, cuda, n)?,
+            head_y: common(g, cuda, hp.n_vocab_padded)?,
             best_host: common(g, cuda, 1)?,
             rooms: (0..nodes).map(|_| Arc::default()).collect(),
         })
@@ -978,16 +992,60 @@ impl Memory {
         gpu.call(g, (m.stack.part(..s * tn), m.out.part_mut(..tn)), move |(stack, mut out)| -> Done {
             mix(&k, s, &stack, &w.out_q, &mut out, n, 1, t)
         });
-        // A step of a prompt but its last makes no logits.
-        let (k, w, cap) = (given.kernels.clone(), given.weights.clone(), hp.softcap);
-        let access = (m.want.part(..), m.out.part(tn - n..tn), m.logits.part_mut(..));
+        // A step of a prompt but its last makes no logits. The GPU's rows of the vocabulary head, and the nodes' of the
+        // others, of the output normed, which the GPU then has: the soft cap of all.
+        let (k, w, cap, vocab) = (given.kernels.clone(), given.weights.clone(), hp.softcap, hp.n_vocab_padded);
+        let (rows, nodes) = (given.weights.unembed.rows, given.head.len());
+        let nothing = |want: &[u32]| want.first() == Some(&(Want::Nothing as u32));
+        let access = (m.want.part(..), m.out.part(tn - n..tn), m.logits.part_mut(..rows.max(1)));
         gpu.call(g, access, move |(want, x, mut y)| -> Done {
-            if want.first() == Some(&(Want::Nothing as u32)) {
+            if nothing(want) || w.unembed.rows == 0 {
                 return Ok(());
             }
             gemv_normed(&k, &w.unembed, &x, &w.out_norm, &mut y, eps)?;
-            Ok(k.vector.softcap(each(w.unembed.rows, 1), &mut y, w.unembed.rows as u32, cap)?)
+            if rows < vocab {
+                return Ok(());
+            }
+            Ok(k.vector.softcap(each(vocab, 1), &mut y, vocab as u32, cap)?)
         });
+        if rows < vocab {
+            let (k, w) = (given.kernels.clone(), given.weights.clone());
+            gpu.call(
+                g,
+                (m.want.part(..), m.out.part(tn - n..tn), m.head_x.part_mut(..)),
+                move |(want, x, mut y)| -> Done {
+                    if nothing(want) {
+                        return Ok(());
+                    }
+                    Ok(k.vector.rms_norm(norms(1), &x, &w.out_norm, &mut y, n32, 1, n32, eps)?)
+                },
+            );
+            for (p, &(place, threads)) in cpus.iter().enumerate() {
+                let head = given.head.get(p).ok_or("a node of no rows of the vocabulary head")?.clone();
+                let to = m.head_y.part_mut(head_part(vocab - rows, p, nodes));
+                place.call(g, (m.want.part(..), m.head_x.part(..), to), move |(want, x, y)| -> Done {
+                    if nothing(want) {
+                        return Ok(());
+                    }
+                    Ok(head.product(place.grid(1, threads), x, y)?)
+                });
+            }
+            let c = given.cuda.clone();
+            let access = (m.want.part(..), m.head_y.part(..vocab - rows), m.logits.part_mut(rows..vocab));
+            gpu.call(g, access, move |(want, from, mut y)| -> Done {
+                if nothing(want) {
+                    return Ok(());
+                }
+                Ok(c.copy(&mut y, &from)?)
+            });
+            let k = given.kernels.clone();
+            gpu.call(g, (m.want.part(..), m.logits.part_mut(..)), move |(want, mut y)| -> Done {
+                if nothing(want) {
+                    return Ok(());
+                }
+                Ok(k.vector.softcap(each(vocab, 1), &mut y, vocab as u32, cap)?)
+            });
+        }
         // Of a step that wants the most likely token alone, its index, and not the logits.
         let (k, vocab) = (given.kernels.clone(), hp.n_vocab);
         let access = (m.want.part(..), m.logits.part(..), m.best_host.part_mut(..));

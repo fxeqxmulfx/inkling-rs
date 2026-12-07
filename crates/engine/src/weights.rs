@@ -108,6 +108,7 @@ pub struct Weights {
     pub tok_norm: Buffer<f32>,
     pub out_q: Buffer<f32>,
     pub out_norm: Buffer<f32>,
+    /// The vocabulary head's first rows, as many as the GPU's memory has room for: the nodes have the others.
     pub unembed: Dense,
     /// The weights of a norm that has none, 1s, `[n]`, and the taps of a layer that has none, 0s, `[8][4]`.
     pub ones: Buffer<f32>,
@@ -164,6 +165,16 @@ impl Loader<'_> {
         }
         let rows = words.len() / (k / 2);
         Ok(Dense { w: self.upload(&words)?, rows, k, parts: ranges })
+    }
+
+    /// The first rows of the vocabulary head, of `values`, `[rows][n]`: a [`Dense`] of no rows where it has none.
+    pub fn head(&self, values: &[u16]) -> Result<Dense> {
+        let n = self.hp.n_embd;
+        let mut words: Vec<u32> =
+            values.as_chunks::<2>().0.iter().map(|&[a, b]| u32::from(a) | u32::from(b) << 16).collect();
+        let rows = words.len() / (n / 2);
+        words.resize(words.len().max(1), 0);
+        Ok(Dense { w: self.upload(&words)?, rows, k: n, parts: std::iter::once(0..rows).collect() })
     }
 
     /// The weights of a short convolution of `c` channels, `[c][4]` oldest first: of a conv1d's `[c][1][4]`, oldest
@@ -301,7 +312,7 @@ impl Loader<'_> {
             tok_norm: self.vector("model.llm.embed_norm.weight", &[n])?,
             out_q: self.vector("model.llm.attn_res.output_query", &[n])?,
             out_norm: self.vector("model.llm.norm.weight", &[n])?,
-            unembed: self.dense(&[("model.llm.unembed.weight".into(), hp.n_vocab_padded)], n)?,
+            unembed: self.head(&[])?,
             ones: self.upload(&vec![1.0; n])?,
             no_taps: self.upload(&[0.0; KV_HEADS * 4])?,
             pad: self.pad,

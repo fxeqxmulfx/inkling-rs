@@ -10,11 +10,13 @@
 //! [`Experts`] are a layer's experts at one NUMA node, which has a part of each expert's pairs of gate and up rows,
 //! and a step of theirs gives the node's part of a token's output, and a batch the node's part of a batch's outputs.
 
+mod dense;
 mod experts;
 pub mod mxfp8;
 pub mod nvfp4;
 mod situ;
 
+pub use dense::Matrix;
 pub use experts::{Experts, Room, Source};
 pub use situ::situ;
 

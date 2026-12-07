@@ -463,7 +463,7 @@ mod tests {
 
     /// The engine's logits are the reference's: of single tokens with a random router, close to the sums' order; of a
     /// server's operations, batches among them, with a router of no near ties, close to BF16's rounding. With the
-    /// experts on the GPU, on the nodes, and on both. It runs where a GPU is.
+    /// experts on the GPU, on the nodes, and on both, and the vocabulary head's rows likewise. It runs where a GPU is.
     #[test]
     fn the_engine_gives_the_references_logits() {
         if kernite_cuda::Cuda::new().is_err() {
@@ -476,14 +476,14 @@ mod tests {
             let dir = Scratch::new("engine");
             s.write(&dir.0).unwrap();
             let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 64));
-            for (nodes, slots) in [(1, None), (2, Some(0)), (2, Some(40))] {
-                let options = Options { ctx: 64, nodes: Some(nodes), slots, ..Options::default() };
+            for (nodes, slots, head) in [(1, None, None), (2, Some(0), Some(0)), (2, Some(40), Some(32))] {
+                let options = Options { ctx: 64, nodes: Some(nodes), slots, head, ..Options::default() };
                 let got = script(&mut Engine::load(&dir.0, &options).unwrap());
                 for (k, (got, want)) in got.iter().zip(&want).enumerate() {
                     let (worst, most) = apart(got, want);
                     assert!(
                         worst <= close * most.max(1.0),
-                        "{nodes} nodes, {slots:?} slots, logits {k}: {worst} apart"
+                        "{nodes} nodes, {slots:?} slots, {head:?} rows of the head, logits {k}: {worst} apart"
                     );
                 }
             }
@@ -510,8 +510,14 @@ mod tests {
         let mut want = vec![reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.decode(9).unwrap()];
         want.push(reference.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
         // What the engine leaves free with no experts, and with all of them.
-        let options =
-            |slots, reserve| Options { ctx: 4096, nodes: Some(1), reserve: Some(reserve), slots, batch: Some(512) };
+        let options = |slots, reserve| Options {
+            ctx: 4096,
+            nodes: Some(1),
+            reserve: Some(reserve),
+            slots,
+            batch: Some(512),
+            head: None,
+        };
         let free = || cuda.memory().unwrap().0;
         let left = Engine::load(&dir.0, &options(Some(0), 0)).map(|_engine| free()).unwrap();
         let all = Engine::load(&dir.0, &options(None, 0)).map(|engine| (left - free(), engine.slots())).unwrap();

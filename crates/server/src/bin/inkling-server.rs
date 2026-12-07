@@ -49,6 +49,7 @@ fn main() -> Result<(), String> {
         slots: given("--slots")?,
         reserve: given("--reserve")?.map(|mib| mib << 20),
         batch: given("--batch")?,
+        head: None,
     };
     let ui = arg(&a, "--ui").map(PathBuf::from);
     let mut notes = compact::Notes { every: num("--summary-every", 1024)?, ..Default::default() };

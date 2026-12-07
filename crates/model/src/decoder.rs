@@ -6,8 +6,9 @@ use crate::sampler::argmax;
 /// What an engine's calls give: an error's words.
 pub type Result<T> = std::result::Result<T, String>;
 
-/// The tokens of a branch that a decoder comes back from to its checkpoint, at most.
-pub const BRANCH: usize = 1024;
+/// The tokens of a branch that a decoder comes back from to its checkpoint, at most: the server's progress notes'. A
+/// decoder keeps as many rows past each sliding window, which a small GPU has little room for.
+pub const BRANCH: usize = 256;
 
 /// A model's sequence of tokens.
 pub trait Decoder {

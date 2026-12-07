@@ -26,6 +26,10 @@ pub const WARP_ROWS: usize = 32;
 pub const EXPERT_ROWS: usize = 32;
 /// The most states that a mix takes.
 pub const STATES: usize = 6;
+/// The context that the GPU keeps room for the caches of before it gives the nodes rows of its vocabulary head: a
+/// small GPU gives some speed for it.
+pub const KEPT_CTX: usize = 8192;
+
 /// The most tokens of a branch that a checkpoint comes back from: the caches of a sliding window have as many rows
 /// past the window, so that the branch leaves the window's rows of the checkpoint as they are.
 pub const T_MAX: usize = ik_model::decoder::BRANCH;

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use ik_cpu::Matrix;
 use ik_model::checkpoint::Checkpoint;
 use ik_model::config::Hp;
 use ik_model::decoder::{Decoder, Result, Reuse};
@@ -13,8 +14,8 @@ use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
 use kernite_graph_engine::{Node, nodes};
 
 use crate::experts::{self, Cached, Uses};
-use crate::shape::{self, EXPERTS, T_MAX};
-use crate::step::{Given, Kernels, Memory, Saved, Want, full_rows};
+use crate::shape::{self, EXPERTS, KEPT_CTX, T_MAX, WARP_ROWS};
+use crate::step::{Given, Kernels, Memory, Saved, Want, full_rows, head_part};
 use crate::text;
 use crate::weights::Loader;
 
@@ -35,11 +36,14 @@ pub struct Options {
     /// start: 512 from 11 GiB, 256 from 5 GiB, else 128. A step's memory is the experts' it is not: a smaller batch
     /// leaves more of them on the GPU, which outweighs its larger one's speed on all but the largest GPUs.
     pub batch: Option<usize>,
+    /// The rows of the vocabulary head that the GPU holds, the nodes holding the others; where none, as many as leave
+    /// room for the caches of K and V of [`KEPT_CTX`] tokens, or of the context where it is shorter.
+    pub head: Option<usize>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { ctx: 16384, nodes: None, reserve: None, slots: None, batch: None }
+        Options { ctx: 16384, nodes: None, reserve: None, slots: None, batch: None, head: None }
     }
 }
 
@@ -139,7 +143,8 @@ impl Engine {
         });
         let reserve = options.reserve.unwrap_or((free / 32).clamp(128 << 20, 512 << 20));
         let kernels = Rc::new(Kernels::load(&cuda)?);
-        let weights = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: batch }.weights()?;
+        let loader = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: batch };
+        let mut weights = loader.weights()?;
         let embed = ck.bf16("model.llm.embed.weight", &[hp.n_vocab_padded, hp.n_embd])?;
         // A node has whole groups of 64 of each expert's pairs, one at least.
         let count = match options.nodes.unwrap_or_else(machine_nodes).min(hp.n_ff_exp / 64) {
@@ -164,6 +169,30 @@ impl Engine {
             let (format, factors) = experts::kind(&ck, &hp, i)?;
             cached.push(Cached::new(&cuda, &hp, format, &factors, (0..EXPERTS).collect())?);
         }
+        // The vocabulary head: the GPU takes as many of its rows as leave room for the caches of K and V of
+        // `KEPT_CTX` tokens, or of the context where it is shorter, and the nodes the others, as many each.
+        let (vocab, n) = (hp.n_vocab_padded, hp.n_embd);
+        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+        let keep = memory.growth(full_rows(options.ctx.min(KEPT_CTX), options.ctx));
+        let fits = options.head.unwrap_or(free.saturating_sub(keep) / (2 * n)) / WARP_ROWS * WARP_ROWS;
+        // The nodes' rows are 16 at least each, and 128 where the memory chooses.
+        let least = if options.head.is_some() { 16 } else { 128 } * nodes.len();
+        let rows =
+            if fits >= vocab { vocab } else { fits.min(vocab.saturating_sub(least.next_multiple_of(WARP_ROWS))) };
+        let all = ck.bf16("model.llm.unembed.weight", &[vocab, n])?;
+        let (on_gpu, past) = all.split_at(rows * n);
+        weights.unembed = loader.head(on_gpu)?;
+        let mut head = vec![];
+        if rows < vocab {
+            for (p, node) in nodes.iter().enumerate() {
+                let at = head_part(vocab - rows, p, nodes.len());
+                let part = past.get(at.start * n..at.end * n).ok_or("a node past the head's rows")?;
+                let mut near = node.zeros::<u16>(part.len()).map_err(text)?;
+                near.copy_from_slice(part);
+                head.push(Arc::new(Matrix::new(near, n)));
+            }
+        }
+        drop(all);
         let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
         let ctx = options.ctx.min(memory.longest(free));
         if ctx < options.ctx.min(batch) {
@@ -187,6 +216,7 @@ impl Engine {
             weights: Rc::new(weights),
             cached: Rc::new(cached),
             at_nodes,
+            head,
             embed: Arc::new(embed),
             uses: Arc::new(Uses::new(hp.n_phys)),
         };
