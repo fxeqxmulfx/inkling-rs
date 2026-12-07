@@ -29,6 +29,59 @@ impl Default for SamplingParams {
     }
 }
 
+/// A key of `v` whose order as an `i32` is the order of `f32::total_cmp`.
+fn key(v: f32) -> i32 {
+    let bits = v.to_bits() as i32;
+    bits ^ (((bits >> 31) as u32) >> 1) as i32
+}
+
+/// The index of the greatest of `logits` by `f32::total_cmp`, the last of those equal, as `Iterator::max_by` gives
+/// it; 0 if there are none. Each of 8 lanes keeps its own greatest, so that the compiler makes vector code of it.
+pub fn argmax(logits: &[f32]) -> u32 {
+    let (chunks, rest) = logits.as_chunks::<8>();
+    let (mut lanes, mut at) = ([i32::MIN; 8], [0u32; 8]);
+    for (c, chunk) in chunks.iter().enumerate() {
+        for j in 0..8 {
+            let k = key(chunk[j]);
+            let take = k >= lanes[j];
+            lanes[j] = if take { k } else { lanes[j] };
+            at[j] = if take { (8 * c + j) as u32 } else { at[j] };
+        }
+    }
+    let lanes = lanes.into_iter().zip(at);
+    let rest = rest.iter().enumerate().map(|(i, &v)| (key(v), (8 * chunks.len() + i) as u32));
+    lanes.chain(rest).max().map_or(0, |(_, i)| i)
+}
+
+/// The indices of the `k` greatest of `logits` by `f32::total_cmp`, the greatest first. It keeps those at least the
+/// least it holds, up to `4k`, then the `k` greatest of them, which raises that least: after the first thousands of a
+/// model's logits few come near it, and it skips 16 at a time where none does.
+fn top(logits: &[f32], k: usize) -> Vec<u32> {
+    let k = k.min(logits.len());
+    let by = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
+    let mut near: Vec<u32> = Vec::with_capacity(4 * k + 16);
+    let mut floor = i32::MIN;
+    let (chunks, _) = logits.as_chunks::<16>();
+    for (c, chunk) in chunks.iter().enumerate() {
+        if k == 0 || chunk.iter().fold(i32::MIN, |m, &v| m.max(key(v))) < floor {
+            continue;
+        }
+        near.extend((16 * c..16 * c + 16).filter(|&i| key(logits[i]) >= floor).map(|i| i as u32));
+        if near.len() >= 4 * k {
+            near.select_nth_unstable_by(k - 1, by);
+            near.truncate(k);
+            floor = key(logits[near[k - 1] as usize]);
+        }
+    }
+    near.extend((16 * chunks.len()..logits.len()).filter(|&i| key(logits[i]) >= floor).map(|i| i as u32));
+    if k < near.len() {
+        near.select_nth_unstable_by(k - 1, by);
+    }
+    near.truncate(k);
+    near.sort_unstable_by(by);
+    near
+}
+
 pub struct Sampler {
     pub p: SamplingParams,
     state: u64,
@@ -84,16 +137,11 @@ impl Sampler {
                 logits
             };
         if p.temperature <= 0.0 {
-            return src.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+            return argmax(src);
         }
         // top-k (0 = all, capped for speed)
         let k = if p.top_k == 0 { 1000 } else { p.top_k.min(1000) };
-        let mut idx: Vec<u32> = (0..src.len() as u32).collect();
-        if k < idx.len() {
-            idx.select_nth_unstable_by(k - 1, |&a, &b| src[b as usize].total_cmp(&src[a as usize]));
-            idx.truncate(k);
-        }
-        idx.sort_unstable_by(|&a, &b| src[b as usize].total_cmp(&src[a as usize]));
+        let idx = top(src, k);
         let max = src[idx[0] as usize];
         let mut sum = 0.0;
         for &i in &idx {
@@ -124,5 +172,63 @@ impl Sampler {
             r -= w;
         }
         cand.last().map(|c| c.0).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers that are the same on every run, by xorshift, in [0, 1).
+    fn numbers(seed: u64) -> impl FnMut() -> f32 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    /// Logits of `n` of a few kinds: spread, flat, with ties, with infinities.
+    fn kinds(n: usize, seed: u64) -> Vec<Vec<f32>> {
+        let mut u = numbers(seed);
+        let spread: Vec<f32> = (0..n).map(|i| (u() - 0.5) * 10.0 + if i % 997 == 0 { 20.0 } else { 0.0 }).collect();
+        let flat: Vec<f32> = (0..n).map(|_| u() * 1e-3).collect();
+        let ties: Vec<f32> = (0..n).map(|_| (u() * 8.0).floor() - 30.0).collect();
+        let mut odd = spread.clone();
+        for (i, v) in odd.iter_mut().enumerate().step_by(101) {
+            *v = if i % 2 == 0 { f32::NEG_INFINITY } else { -0.0 };
+        }
+        vec![spread, flat, ties, odd, vec![-3.0; n]]
+    }
+
+    /// The greatest is the one `max_by` of `total_cmp` gives, the last of those equal.
+    #[test]
+    fn argmax_is_the_last_greatest_as_max_by_gives_it() {
+        for n in [1, 15, 16, 17, 1000, 201_024] {
+            for logits in kinds(n, n as u64) {
+                let want = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32);
+                assert_eq!(argmax(&logits), want, "{n}");
+            }
+        }
+        assert_eq!(argmax(&[]), 0);
+    }
+
+    /// The `k` greatest are those a partition and sort of all of them give, greatest first.
+    #[test]
+    fn top_has_the_k_greatest_in_order() {
+        for n in [1, 15, 16, 33, 1000, 201_024] {
+            for logits in kinds(n, 7 + n as u64) {
+                for k in [1, 40, 1000] {
+                    let mut all: Vec<f32> = logits.clone();
+                    all.sort_unstable_by(|a, b| b.total_cmp(a));
+                    all.truncate(k);
+                    let got: Vec<f32> = top(&logits, k).iter().map(|&i| logits[i as usize]).collect();
+                    let same = got.iter().zip(&all).all(|(a, b)| a.total_cmp(b).is_eq());
+                    assert!(got.len() == all.len() && same, "{n} logits, top {k}");
+                }
+            }
+        }
     }
 }

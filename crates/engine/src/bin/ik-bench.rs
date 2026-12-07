@@ -9,14 +9,11 @@ use std::time::Instant;
 
 use ik_engine::{Decoder, Engine, Options};
 use ik_model::Checkpoint;
+use ik_model::sampler::argmax;
 
 const QUESTION: &str = "<|message_user|><|content_text|>Write a detailed technical explanation of how a CPU cache \
                         hierarchy works, including L1, L2 and L3 caches, cache lines, associativity, and replacement \
                         policies.<|end_message|><|message_model|><|content_text|>";
-
-fn argmax(v: &[f32]) -> u32 {
-    v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32)
-}
 
 /// The share of the routing's experts that the cache held between two counts of `Engine::hits`, in percent.
 fn rate((chosen0, held0): (u64, u64), (chosen, held): (u64, u64)) -> f64 {
