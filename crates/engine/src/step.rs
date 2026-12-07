@@ -319,12 +319,13 @@ pub struct Memory {
     /// The output's mixes, and the logits.
     out: Mem<Buffer<f32>>,
     logits: Mem<Buffer<f32>>,
-    /// The caches of K and V, which only the engine has between steps; the rings of the short convolutions of K and V,
-    /// `[slots][2][1024][4]`, and of the attention's output and the experts', `[slots][2][n][4]`.
+    /// The caches of K and V, which only the engine has between steps; the rings of the short convolutions of K, and of
+    /// V, `[slots][1024][4]`, and of the attention's output and the experts', `[slots][2][n][4]`.
     kv: Rc<Kv>,
     /// The slots of a sliding window.
     swa: Vec<usize>,
-    rings_kv: Mem<Buffer<f32>>,
+    rings_k: Mem<Buffer<f32>>,
+    rings_v: Mem<Buffer<f32>>,
     rings_n: Mem<Buffer<f32>>,
     /// The tokens, the first one's position, and what the host wants of the last one, as [`Want`] numbers it, which the
     /// host writes before a run.
@@ -447,7 +448,8 @@ impl Memory {
             out: f(g, b * n)?,
             logits: f(g, hp.n_vocab_padded)?,
             kv: Rc::new(kv),
-            rings_kv: f(g, slots * 2 * KV * 4)?,
+            rings_k: f(g, slots * KV * 4)?,
+            rings_v: f(g, slots * KV * 4)?,
             rings_n: f(g, slots * 2 * n * 4)?,
             token: g.memory(vec![0u32; b]).map_err(text)?,
             pos: g.memory(vec![0u32]).map_err(text)?,
@@ -684,18 +686,16 @@ impl Memory {
             Ok(())
         });
         // A sequence starts with its rings at 0.
-        let zeros = (vec![0.0f32; m.rings_kv.len()], vec![0.0f32; m.rings_n.len()]);
-        gpu.call(
-            g,
-            (m.pos.part(..), m.rings_kv.part_mut(..), m.rings_n.part_mut(..)),
-            move |(pos, mut kv, mut rn)| -> Done {
-                if pos.first() == Some(&0) {
-                    kv.write(&zeros.0)?;
-                    rn.write(&zeros.1)?;
-                }
-                Ok(())
-            },
-        );
+        let zeros = (vec![0.0f32; m.rings_k.len()], vec![0.0f32; m.rings_n.len()]);
+        let rings = (m.rings_k.part_mut(..), m.rings_v.part_mut(..), m.rings_n.part_mut(..));
+        gpu.call(g, (m.pos.part(..), rings), move |(pos, (mut rk, mut rv, mut rn))| -> Done {
+            if pos.first() == Some(&0) {
+                rk.write(&zeros.0)?;
+                rv.write(&zeros.0)?;
+                rn.write(&zeros.1)?;
+            }
+            Ok(())
+        });
         // The clips' factor of each token's position.
         let (h, mut taus) = (hp.clone(), vec![0.0; t]);
         gpu.call(g, (m.pos.part(..), m.taus.part_mut(..t)), move |(pos, mut out)| -> Done {
@@ -868,98 +868,118 @@ impl Memory {
         let swa = l.swa;
         let cap = m.kv.rows[il];
         let (qk_clip, rel_clip) = (hp.qk_clip, hp.rel_clip);
-        // K and V into the caches.
+        // K and V into the caches, and the queries and the relative states, clipped.
         let cscale = 1.0 / (((if swa { 1 } else { 2 }) * hp.n_conv + 1) as f32).sqrt();
-        for (values, proj, d) in [(0u32, &mut m.kproj, &l.k), (1, &mut m.vproj, &l.v)] {
-            let (k, w, stride, kv) = (given.kernels.clone(), given.weights.clone(), d.rows, m.kv.clone());
-            let ring = (2 * il + values as usize) * KV * 4;
-            let taps = d.parts.get(1).cloned();
-            let has_taps = taps.is_some();
-            if t == 1 {
-                let row = move |pos: &[u32]| (cap - 1 - pos.first().map_or(0, |&p| p as usize) % cap) as u32;
-                let access = (
-                    (m.pos.part(..), proj.part(..KV), proj.part(taps.unwrap_or(0..0))),
-                    m.rings_kv.part_mut(ring..ring + KV * 4),
-                );
-                gpu.call(g, access, move |((pos, head, taps), mut ring)| -> Done {
+        let (qp, gp, rp, sp) = (l.q.parts[0].clone(), l.q.parts[1].clone(), l.q.parts[2].clone(), l.q.parts[3].clone());
+        let qrows = l.q.rows;
+        let post = || if swa { m.ones.part(..t) } else { m.taus.part(..t) };
+        let extent = l.extent;
+        let ring = il * KV * 4..(il + 1) * KV * 4;
+        if t == 1 {
+            // A token's in one launch, which takes the relative biases straight from the relative states.
+            let row = move |pos: &[u32]| (cap - 1 - pos.first().map_or(0, |&p| p as usize) % cap) as u32;
+            let (k, w, kv) = (given.kernels.clone(), given.weights.clone(), m.kv.clone());
+            let (kt, vt) = (l.k.parts.get(1).cloned(), l.v.parts.get(1).cloned());
+            let (has_kt, has_vt) = (kt.is_some(), vt.is_some());
+            let heads = (
+                m.pos.part(..),
+                (m.kproj.part(..KV), m.kproj.part(kt.unwrap_or(0..0))),
+                (m.vproj.part(..KV), m.vproj.part(vt.unwrap_or(0..0))),
+            );
+            let rings = (m.rings_k.part_mut(ring.clone()), m.rings_v.part_mut(ring));
+            let (q, bias) = (m.q.part_mut(..nh), m.bias.part_mut(..extent * HEADS));
+            let queries = (post(), m.qproj.part(qp), m.qproj.part(rp), q, bias);
+            let access = (heads, rings, queries);
+            gpu.call(
+                g,
+                access,
+                move |((pos, (kh, kt), (vh, vt)), (mut kr, mut vr), (post, qx, rx, mut q, mut bias))| -> Done {
+                    if extent > 1024 {
+                        return Err(
+                            format!("relative biases of {extent} distances; the engine takes 1024 at most").into()
+                        );
+                    }
+                    let (l, [kc, vc]) = (&w.layers[ip], &kv.caches[il]);
+                    let (mut kc, mut vc) = (kc.borrow_mut(), vc.borrow_mut());
+                    let none = || w.no_taps.part(..).ok_or("no taps");
+                    let kt = if has_kt { kt } else { none()? };
+                    let vt = if has_vt { vt } else { none()? };
+                    let (g, row) = (grid([11, HEADS, 1], [128, 1, 1]), row(pos));
+                    let (kc, vc, (kw, vw)) = (&mut *kc, &mut *vc, (&l.k_conv, &l.v_conv));
+                    let (qs, rs, rproj) = (&l.q_clip, &l.rel_clip, &l.rel_proj);
+                    let (e32, clips) = (extent as u32, (qk_clip, rel_clip));
+                    k.vector.prep(
+                        g, &kh, &kt, kw, &mut kr, kc, &vh, &vt, vw, &mut vr, vc, &qx, qs, &rx, rs, &post, &mut q,
+                        rproj, &mut bias, row, e32, cscale, clips.0, clips.1, eps,
+                    )?;
+                    Ok(())
+                },
+            );
+        } else {
+            for (values, proj, d, rings) in
+                [(0u32, &mut m.kproj, &l.k, &mut m.rings_k), (1, &mut m.vproj, &l.v, &mut m.rings_v)]
+            {
+                let (k, w, stride, kv) = (given.kernels.clone(), given.weights.clone(), d.rows, m.kv.clone());
+                let taps = d.parts.get(1).cloned();
+                let has_taps = taps.is_some();
+                // The ring's 3 inputs before the batch's rows, the batch's tokens a run at a time, and the last 3
+                // inputs into the ring.
+                let (s32, rows) = (stride as u32, (3 + t) * stride);
+                let k3 = given.kernels.clone();
+                gpu.call(g, (rings.part(ring.clone()), proj.part_mut(..3 * stride)), move |(r, mut a)| -> Done {
+                    Ok(k3.vector.unring(each(KV, 3), &r, &mut a, KV as u32, s32)?)
+                });
+                let taps = taps.map_or(0..0, |p| 3 * stride + p.start..rows + stride);
+                let access = (m.pos.part(..), proj.part(..rows), proj.part(taps));
+                gpu.call(g, access, move |(pos, proj, taps)| -> Done {
                     let (l, mut cache) = (&w.layers[ip], kv.caches[il][values as usize].borrow_mut());
                     let cache = &mut *cache;
                     let conv = if values == 0 { &l.k_conv } else { &l.v_conv };
-                    let (row, g, clip, v) = (row(pos), grid([KV_HEADS, 1, 1], [HEAD, 1, 1]), qk_clip, &k.vector);
-                    match has_taps {
-                        true => v.kv_prep(g, &head, &taps, conv, &mut ring, cache, row, cscale, clip, eps, values)?,
-                        false => {
-                            v.kv_prep(g, &head, &w.no_taps, conv, &mut ring, cache, row, cscale, clip, eps, values)?
+                    let first = pos.first().map_or(0, |&p| p as usize);
+                    for (from, count, low) in runs(first, t, cap) {
+                        if count == 0 {
+                            continue;
+                        }
+                        let (g, v) = (grid([KV_HEADS, count, 1], [HEAD, 1, 1]), &k.vector);
+                        let [low, from, count] = [low, from, count].map(|x| x as u32);
+                        match has_taps {
+                            true => v.kv_batch(
+                                g, &proj, &taps, conv, cache, s32, s32, low, from, count, cscale, qk_clip, eps, values,
+                            )?,
+                            false => v.kv_batch(
+                                g, &proj, &w.no_taps, conv, cache, s32, 0, low, from, count, cscale, qk_clip, eps,
+                                values,
+                            )?,
                         }
                     }
                     Ok(())
                 });
-                continue;
+                let k = given.kernels.clone();
+                gpu.call(g, (proj.part(..rows), rings.part_mut(ring.clone())), move |(a, mut r)| -> Done {
+                    Ok(k.vector.ring(each(KV, 1), &a, &mut r, KV as u32, s32, t32)?)
+                });
             }
-            // The ring's 3 inputs before the batch's rows, the batch's tokens a run at a time, and the last 3 inputs
-            // into the ring.
-            let (s32, rows) = (stride as u32, (3 + t) * stride);
-            let k3 = given.kernels.clone();
+            let of_tokens = |p: &std::ops::Range<usize>| p.start..(t - 1) * qrows + p.end;
+            let (k, w, q32) = (given.kernels.clone(), given.weights.clone(), qrows as u32);
             gpu.call(
                 g,
-                (m.rings_kv.part(ring..ring + KV * 4), proj.part_mut(..3 * stride)),
-                move |(r, mut a)| -> Done { Ok(k3.vector.unring(each(KV, 3), &r, &mut a, KV as u32, s32)?) },
+                (post(), m.qproj.part(of_tokens(&qp)), m.q.part_mut(..t * nh)),
+                move |(post, x, mut y)| -> Done {
+                    let g = grid([HEADS, t, 1], [HEAD, 1, 1]);
+                    Ok(k.vector.clip_q(g, &x, &w.layers[ip].q_clip, &post, &mut y, HEADS as u32, t32, q32, qk_clip)?)
+                },
             );
-            let taps = taps.map_or(0..0, |p| 3 * stride + p.start..rows + stride);
-            let access = (m.pos.part(..), proj.part(..rows), proj.part(taps));
-            gpu.call(g, access, move |(pos, proj, taps)| -> Done {
-                let (l, mut cache) = (&w.layers[ip], kv.caches[il][values as usize].borrow_mut());
-                let cache = &mut *cache;
-                let conv = if values == 0 { &l.k_conv } else { &l.v_conv };
-                let first = pos.first().map_or(0, |&p| p as usize);
-                for (from, count, low) in runs(first, t, cap) {
-                    if count == 0 {
-                        continue;
-                    }
-                    let (g, v) = (grid([KV_HEADS, count, 1], [HEAD, 1, 1]), &k.vector);
-                    let [low, from, count] = [low, from, count].map(|x| x as u32);
-                    match has_taps {
-                        true => v.kv_batch(
-                            g, &proj, &taps, conv, cache, s32, s32, low, from, count, cscale, qk_clip, eps, values,
-                        )?,
-                        false => v.kv_batch(
-                            g, &proj, &w.no_taps, conv, cache, s32, 0, low, from, count, cscale, qk_clip, eps, values,
-                        )?,
-                    }
-                }
-                Ok(())
-            });
-            let k = given.kernels.clone();
-            gpu.call(g, (proj.part(..rows), m.rings_kv.part_mut(ring..ring + KV * 4)), move |(a, mut r)| -> Done {
-                Ok(k.vector.ring(each(KV, 1), &a, &mut r, KV as u32, s32, t32)?)
+            let (k, w) = (given.kernels.clone(), given.weights.clone());
+            let access = (post(), m.qproj.part(of_tokens(&rp)), m.r.part_mut(..t * HEADS * REL));
+            gpu.call(g, access, move |(post, x, mut y)| -> Done {
+                let (rels, clip) = ((HEADS * REL) as u32, &w.layers[ip].rel_clip);
+                Ok(k.vector.clip_r(each(HEADS * REL, t), &x, clip, &post, &mut y, rels, t32, q32, rel_clip)?)
             });
         }
-        // The queries and the relative states, clipped.
-        let (qp, gp, rp, sp) = (l.q.parts[0].clone(), l.q.parts[1].clone(), l.q.parts[2].clone(), l.q.parts[3].clone());
-        let qrows = l.q.rows;
-        let post = || if swa { m.ones.part(..t) } else { m.taus.part(..t) };
-        let of_tokens = |p: &std::ops::Range<usize>| p.start..(t - 1) * qrows + p.end;
-        let (k, w, q32) = (given.kernels.clone(), given.weights.clone(), qrows as u32);
-        gpu.call(g, (post(), m.qproj.part(of_tokens(&qp)), m.q.part_mut(..t * nh)), move |(post, x, mut y)| -> Done {
-            let g = grid([HEADS, t, 1], [HEAD, 1, 1]);
-            Ok(k.vector.clip_q(g, &x, &w.layers[ip].q_clip, &post, &mut y, HEADS as u32, t32, q32, qk_clip)?)
-        });
-        let (k, w) = (given.kernels.clone(), given.weights.clone());
-        let access = (post(), m.qproj.part(of_tokens(&rp)), m.r.part_mut(..t * HEADS * REL));
-        gpu.call(g, access, move |(post, x, mut y)| -> Done {
-            let (rels, clip) = ((HEADS * REL) as u32, &w.layers[ip].rel_clip);
-            Ok(k.vector.clip_r(each(HEADS * REL, t), &x, clip, &post, &mut y, rels, t32, q32, rel_clip)?)
-        });
         let scale = 1.0 / (HEAD as f32).sqrt();
-        let extent = l.extent;
         if t == 1 {
-            // The relative biases, the partials of the token's keys, and their merge, gated.
+            // The partials of the token's keys, and their merge, gated.
             let window = if swa { hp.n_swa } else { usize::MAX };
-            let (k, w) = (given.kernels.clone(), given.weights.clone());
-            gpu.call(g, (m.r.part(..HEADS * REL), m.bias.part_mut(..extent * HEADS)), move |(r, mut bias)| -> Done {
-                let g = grid([extent.div_ceil(128), HEADS, 1], [128, 1, 1]);
-                Ok(k.attention.rel_bias(g, &r, &w.layers[ip].rel_proj, &mut bias, extent as u32)?)
-            });
             let (k, kv) = (given.kernels.clone(), m.kv.clone());
             let [a0, a1, a2] = &mut m.acc;
             let access = (
@@ -1482,13 +1502,17 @@ impl Memory {
     ) {
         let m = self;
         let (cuda, which, window) = (&given.cuda, saved as usize, given.hp.n_swa);
+        // The rings of K, then those of V.
+        let half = m.rings_k.len();
         match back {
             true => {
-                copy!(g, gpu, cuda, m.saved_kv[which], .., m.rings_kv, ..);
+                copy!(g, gpu, cuda, m.saved_kv[which], ..half, m.rings_k, ..);
+                copy!(g, gpu, cuda, m.saved_kv[which], half.., m.rings_v, ..);
                 copy!(g, gpu, cuda, m.saved_n[which], .., m.rings_n, ..);
             }
             false => {
-                copy!(g, gpu, cuda, m.rings_kv, .., m.saved_kv[which], ..);
+                copy!(g, gpu, cuda, m.rings_k, .., m.saved_kv[which], ..half);
+                copy!(g, gpu, cuda, m.rings_v, .., m.saved_kv[which], half..);
                 copy!(g, gpu, cuda, m.rings_n, .., m.saved_n[which], ..);
             }
         }

@@ -27,47 +27,6 @@ pub mod kernels {
         add.rn.f32(keep, mine, got);
     }
 
-    /// The relative bias of each distance and head, `bias[d][h] = r[h] . proj[.][d]`, for `d < extent`: `r` is
-    /// `[heads][16]` and `proj` the BF16 profiles `[16][extent]`. A thread has a distance of a head, `ctaid.y`.
-    pub extern "ptx-kernel" fn rel_bias(r: *const f32, proj: *const u16, bias: *mut f32, extent: u32) {
-        let (d, h, e, k): (u32, u32, u32, u32);
-        let (block, size, t): (u32, u32, u32);
-        mov.u32(block, ctaid.x);
-        mov.u32(size, ntid.x);
-        mov.u32(t, tid.x);
-        mad.lo.u32(d, block, size, t);
-        mov.u32(h, ctaid.y);
-        let past: pred;
-        setp.ge.u32(past, d, extent);
-        if past {
-            ret();
-        }
-        setp.ge.u32(past, h, 24);
-        if past {
-            ret();
-        }
-        let (sum, rv, pv): (f32, f32, f32);
-        let (p, bits): (u16, u32);
-        let at: u64;
-        mov.f32(sum, 0.0);
-        for j in 0..16 {
-            mad.lo.u32(e, h, 16, j as u32);
-            mad.wide.u32(at, e, 4, r);
-            ld.global.nc.f32(rv, [at]);
-            mov.u32(k, j as u32);
-            mad.lo.u32(e, k, extent, d);
-            mad.wide.u32(at, e, 2, proj);
-            ld.global.nc.u16(p, [at]);
-            cvt.u32.u16(bits, p);
-            shl.b32(bits, bits, 16);
-            mov.b32(pv, bits);
-            fma.rn.f32(sum, rv, pv, sum);
-        }
-        mad.lo.u32(e, d, 24, h);
-        mad.wide.u32(at, e, 4, bias);
-        st.global.f32([at], sum);
-    }
-
     /// The softmax partials of chunk `ctaid.z` of 128 keys, of kv head `ctaid.y` and its 3 query heads, by a block of 4
     /// warps, `[32][4]`. Key `i < count` is row `row0 + i` of the caches `k` and `v`, of `quads` runs of 8 halves each,
     /// at distance `dist + i` from the query. Head `h`'s score of it is `scale q[h] . k`, plus `bias[d][h]` where the

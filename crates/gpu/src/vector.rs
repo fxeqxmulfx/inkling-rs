@@ -419,107 +419,296 @@ pub mod kernels {
         st.global.f32([at], y);
     }
 
-    /// The K or V of a token, of kv head `ctaid.x` of 8, a thread a channel of its 128: the short convolution of `proj`
-    /// `[1024]` with its ring and weights, `[1024][4]`, and the head's 4 `taps` `[8][4]`, times `scale`; then the
-    /// head's K clipped to the norm `clip`, where `values` is 0, or its V over its rms, where 1; into row `row` of
-    /// `cache` `[.][1024]` as f16. The token's input joins the ring.
-    pub extern "ptx-kernel" fn kv_prep(
-        proj: *const f32,
-        taps: *const f32,
-        w: *const f32,
-        ring: *mut f32,
-        cache: *mut u16,
+    /// The attention's inputs of a token, a launch of a grid `[11][24]` of blocks of 128, each `ctaid.x` a part of the
+    /// work for head `ctaid.y`. Blocks `ctaid.x < 8` the relative bias of each distance `d` from `128 ctaid.x` below
+    /// `extent`, at most 1024, and head `h`, `bias[d][h] = r[h] . rproj[.][d]`: `r` the head's 16 floats of `rx` times
+    /// `rs`, clipped to the norm `rclip`, times `post`, and `rproj` the BF16 profiles `[16][extent]`. Block 8 the
+    /// head's 128 floats of `qx` times `qs`, clipped to the norm `clip`, times `post`, into `q`. Block 9 the K of kv
+    /// head `ctaid.y < 8`, a thread a channel of its 128: the short convolution of `kproj` `[1024]` with its ring
+    /// `kring` and weights `kw`, `[1024][4]`, and the head's 4 taps `ktaps` `[8][4]`, times `cscale`, clipped to the
+    /// norm `clip`, into row `row` of `kcache` `[.][1024]` as f16, the token's input joining the ring; block 10 its V
+    /// so, over its rms with `eps`.
+    pub extern "ptx-kernel" fn prep(
+        kproj: *const f32,
+        ktaps: *const f32,
+        kw: *const f32,
+        kring: *mut f32,
+        kcache: *mut u16,
+        vproj: *const f32,
+        vtaps: *const f32,
+        vw: *const f32,
+        vring: *mut f32,
+        vcache: *mut u16,
+        qx: *const f32,
+        qs: *const f32,
+        rx: *const f32,
+        rs: *const f32,
+        post: *const f32,
+        q: *mut f32,
+        rproj: *const u16,
+        bias: *mut f32,
         row: u32,
-        scale: f32,
+        extent: u32,
+        cscale: f32,
         clip: f32,
+        rclip: f32,
         eps: f32,
-        values: u32,
     ) {
         let sums: shared<[f32; 128]>;
-        let (t, g, i, e, base, mine): (u32, u32, u32, u32, u32, u32);
-        let past: pred;
+        let (bx, by, t, base, i, e, k, mine): (u32, u32, u32, u32, u32, u32, u32, u32);
+        let (role, inside): (pred, pred);
         let at: u64;
+        mov.u32(bx, ctaid.x);
+        mov.u32(by, ctaid.y);
         mov.u32(t, tid.x);
-        mov.u32(g, ctaid.x);
-        setp.ge.u32(past, g, 8);
-        if past {
-            ret();
-        }
-        mad.lo.u32(i, g, 128, t);
-        let (y, x, sq, v, kf, vf): (f32, f32, f32, f32, f32, f32);
-        let tp: [f32; 4];
-        for j in 0..4 {
-            mad.lo.u32(e, g, 4, j as u32);
-            mad.wide.u32(at, e, 4, taps);
-            ld.global.nc.f32(tp[j], [at]);
-        }
-        // The threads past the head's 128 channels have none: 0.
-        let inside: pred;
-        let (h, wt): ([f32; 3], [f32; 4]);
-        setp.lt.u32(inside, t, 128);
-        mov.f32(x, 0.0);
-        mad.wide.u32(at, i, 4, proj);
-        if inside {
-            ld.global.nc.f32(x, [at]);
-        }
-        let z: f32;
-        for j in 0..4 {
-            mov.f32(wt[j], 0.0);
-        }
-        for j in 0..3 {
-            mov.f32(h[j], 0.0);
-        }
-        mov.f32(z, 0.0);
-        mad.wide.u32(at, i, 16, w);
-        if inside {
-            ld.global.nc.v4.f32((wt[0], wt[1], wt[2], wt[3]), [at]);
-        }
-        mad.wide.u32(at, i, 16, ring);
-        if inside {
-            ld.global.v4.f32((h[0], h[1], h[2], z), [at]);
-        }
-        conv(y, x, h, wt, tp, scale);
-        mul.rn.f32(sq, y, y);
-        warp_sum(sq);
         mov.u32(base, sums);
-        mad.lo.u32(mine, t, 4, base);
-        setp.ge.u32(past, t, 128);
-        if past {
-            bra(stored);
-        }
-        st.shared.f32([mine], sq);
-        label(stored);
-        bar.sync(0);
-        mov.f32(sq, 0.0);
-        for k in 0..4 {
-            ld.shared.f32(v, [base + 128 * k]);
-            add.rn.f32(sq, sq, v);
-        }
-        // K: clip / (|k| + 1e-6), at most 1; V: 1 / sqrt(mean(v²) + eps).
-        sqrt.rn.f32(kf, sq);
-        add.rn.f32(kf, kf, 1e-6);
-        div.rn.f32(kf, clip, kf);
-        min.f32(kf, kf, 1.0);
-        max.f32(kf, kf, 0.0);
-        mul.rn.f32(vf, sq, 0.007_812_5);
-        add.rn.f32(vf, vf, eps);
-        sqrt.rn.f32(vf, vf);
-        rcp.rn.f32(vf, vf);
-        let norm: pred;
-        setp.ne.u32(norm, values, 0);
-        selp.f32(kf, vf, kf, norm);
-        mul.rn.f32(y, y, kf);
-        setp.ge.u32(past, t, 128);
-        if past {
+        setp.lt.u32(inside, t, 128);
+        setp.ge.u32(role, by, 24);
+        if role {
             ret();
         }
-        let half: f16;
-        cvt.rn.f16.f32(half, y);
-        mad.lo.u32(e, row, 1024, i);
-        mad.wide.u32(at, e, 2, cache);
-        st.global.b16([at], half);
-        mad.wide.u32(at, i, 16, ring);
-        st.global.v4.f32([at], (h[1], h[2], x, z));
+        // The relative bias of distance `d` and head `by`, of the head's relative state clipped, which each thread
+        // works out for itself, its norm summed in the order of `clip_r`'s lanes.
+        setp.ge.u32(role, bx, 8);
+        if role {
+            bra(queries);
+        }
+        {
+            let (d, bits): (u32, u32);
+            let past: pred;
+            mad.lo.u32(d, bx, 128, t);
+            setp.ge.u32(past, d, extent);
+            if past {
+                ret();
+            }
+            let (rv, sq, sv, f, p, sum, pv): ([f32; 16], [f32; 16], f32, f32, f32, f32, f32);
+            let pr: u16;
+            for j in 0..16 {
+                mad.lo.u32(e, by, 16, j as u32);
+                mad.wide.u32(at, e, 4, rx);
+                ld.global.nc.f32(rv[j], [at]);
+                mad.wide.u32(at, e, 4, rs);
+                ld.global.nc.f32(sv, [at]);
+                mul.rn.f32(rv[j], rv[j], sv);
+                mul.rn.f32(sq[j], rv[j], rv[j]);
+            }
+            for half in [8usize, 4, 2, 1] {
+                for j in 0..half {
+                    add.rn.f32(sq[j], sq[j], sq[j + half]);
+                }
+            }
+            sqrt.rn.f32(f, sq[0]);
+            add.rn.f32(f, f, 1e-6);
+            div.rn.f32(f, rclip, f);
+            min.f32(f, f, 1.0);
+            max.f32(f, f, 0.0);
+            ld.global.nc.f32(p, [post]);
+            mul.rn.f32(f, f, p);
+            mov.f32(sum, 0.0);
+            for j in 0..16 {
+                mov.u32(k, j as u32);
+                mad.lo.u32(e, k, extent, d);
+                mad.wide.u32(at, e, 2, rproj);
+                ld.global.nc.u16(pr, [at]);
+                cvt.u32.u16(bits, pr);
+                shl.b32(bits, bits, 16);
+                mov.b32(pv, bits);
+                mul.rn.f32(sv, rv[j], f);
+                fma.rn.f32(sum, sv, pv, sum);
+            }
+            mad.lo.u32(e, d, 24, by);
+            mad.wide.u32(at, e, 4, bias);
+            st.global.f32([at], sum);
+            ret();
+        }
+        // The queries of head `by`, clipped.
+        label(queries);
+        setp.gt.u32(role, bx, 8);
+        if role {
+            bra(keys);
+        }
+        {
+            let (v, sc, sq, f, w, p): (f32, f32, f32, f32, f32, f32);
+            mad.lo.u32(i, by, 128, t);
+            mov.f32(v, 0.0);
+            mov.f32(sc, 0.0);
+            mad.wide.u32(at, i, 4, qx);
+            if inside {
+                ld.global.nc.f32(v, [at]);
+            }
+            mad.wide.u32(at, i, 4, qs);
+            if inside {
+                ld.global.nc.f32(sc, [at]);
+            }
+            mul.rn.f32(v, v, sc);
+            mul.rn.f32(sq, v, v);
+            warp_sum(sq);
+            mad.lo.u32(mine, t, 4, base);
+            if inside {
+                st.shared.f32([mine], sq);
+            }
+            bar.sync(0);
+            mov.f32(sq, 0.0);
+            for j in 0..4 {
+                ld.shared.f32(w, [base + 128 * j]);
+                add.rn.f32(sq, sq, w);
+            }
+            sqrt.rn.f32(f, sq);
+            add.rn.f32(f, f, 1e-6);
+            div.rn.f32(f, clip, f);
+            min.f32(f, f, 1.0);
+            max.f32(f, f, 0.0);
+            ld.global.nc.f32(p, [post]);
+            mul.rn.f32(f, f, p);
+            mul.rn.f32(v, v, f);
+            mad.wide.u32(at, i, 4, q);
+            if inside {
+                st.global.f32([at], v);
+            }
+            ret();
+        }
+        label(keys);
+        setp.gt.u32(role, bx, 9);
+        if role {
+            bra(values);
+        }
+        // The K of kv head `by`.
+        setp.ge.u32(role, by, 8);
+        if role {
+            ret();
+        }
+        {
+            let (y, x, sq, v, f, z): (f32, f32, f32, f32, f32, f32);
+            let (tp, h, wt): ([f32; 4], [f32; 3], [f32; 4]);
+            mad.lo.u32(i, by, 128, t);
+            for j in 0..4 {
+                mad.lo.u32(e, by, 4, j as u32);
+                mad.wide.u32(at, e, 4, ktaps);
+                ld.global.nc.f32(tp[j], [at]);
+            }
+            mov.f32(x, 0.0);
+            for j in 0..4 {
+                mov.f32(wt[j], 0.0);
+            }
+            for j in 0..3 {
+                mov.f32(h[j], 0.0);
+            }
+            mov.f32(z, 0.0);
+            mad.wide.u32(at, i, 4, kproj);
+            if inside {
+                ld.global.nc.f32(x, [at]);
+            }
+            mad.wide.u32(at, i, 16, kw);
+            if inside {
+                ld.global.nc.v4.f32((wt[0], wt[1], wt[2], wt[3]), [at]);
+            }
+            mad.wide.u32(at, i, 16, kring);
+            if inside {
+                ld.global.v4.f32((h[0], h[1], h[2], z), [at]);
+            }
+            conv(y, x, h, wt, tp, cscale);
+            mul.rn.f32(sq, y, y);
+            warp_sum(sq);
+            mad.lo.u32(mine, t, 4, base);
+            if inside {
+                st.shared.f32([mine], sq);
+            }
+            bar.sync(0);
+            mov.f32(sq, 0.0);
+            for j in 0..4 {
+                ld.shared.f32(v, [base + 128 * j]);
+                add.rn.f32(sq, sq, v);
+            }
+            // clip / (|k| + 1e-6), at most 1.
+            sqrt.rn.f32(f, sq);
+            add.rn.f32(f, f, 1e-6);
+            div.rn.f32(f, clip, f);
+            min.f32(f, f, 1.0);
+            max.f32(f, f, 0.0);
+            mul.rn.f32(y, y, f);
+            let half: f16;
+            cvt.rn.f16.f32(half, y);
+            mad.lo.u32(e, row, 1024, i);
+            mad.wide.u32(at, e, 2, kcache);
+            if inside {
+                st.global.b16([at], half);
+            }
+            mad.wide.u32(at, i, 16, kring);
+            if inside {
+                st.global.v4.f32([at], (h[1], h[2], x, z));
+            }
+            ret();
+        }
+        label(values);
+        setp.gt.u32(role, bx, 10);
+        if role {
+            ret();
+        }
+        // The V of kv head `by`.
+        setp.ge.u32(role, by, 8);
+        if role {
+            ret();
+        }
+        {
+            let (y, x, sq, v, f, z): (f32, f32, f32, f32, f32, f32);
+            let (tp, h, wt): ([f32; 4], [f32; 3], [f32; 4]);
+            mad.lo.u32(i, by, 128, t);
+            for j in 0..4 {
+                mad.lo.u32(e, by, 4, j as u32);
+                mad.wide.u32(at, e, 4, vtaps);
+                ld.global.nc.f32(tp[j], [at]);
+            }
+            mov.f32(x, 0.0);
+            for j in 0..4 {
+                mov.f32(wt[j], 0.0);
+            }
+            for j in 0..3 {
+                mov.f32(h[j], 0.0);
+            }
+            mov.f32(z, 0.0);
+            mad.wide.u32(at, i, 4, vproj);
+            if inside {
+                ld.global.nc.f32(x, [at]);
+            }
+            mad.wide.u32(at, i, 16, vw);
+            if inside {
+                ld.global.nc.v4.f32((wt[0], wt[1], wt[2], wt[3]), [at]);
+            }
+            mad.wide.u32(at, i, 16, vring);
+            if inside {
+                ld.global.v4.f32((h[0], h[1], h[2], z), [at]);
+            }
+            conv(y, x, h, wt, tp, cscale);
+            mul.rn.f32(sq, y, y);
+            warp_sum(sq);
+            mad.lo.u32(mine, t, 4, base);
+            if inside {
+                st.shared.f32([mine], sq);
+            }
+            bar.sync(0);
+            mov.f32(sq, 0.0);
+            for j in 0..4 {
+                ld.shared.f32(v, [base + 128 * j]);
+                add.rn.f32(sq, sq, v);
+            }
+            // 1 / sqrt(mean(v²) + eps).
+            mul.rn.f32(f, sq, 0.007_812_5);
+            add.rn.f32(f, f, eps);
+            sqrt.rn.f32(f, f);
+            rcp.rn.f32(f, f);
+            mul.rn.f32(y, y, f);
+            let half: f16;
+            cvt.rn.f16.f32(half, y);
+            mad.lo.u32(e, row, 1024, i);
+            mad.wide.u32(at, e, 2, vcache);
+            if inside {
+                st.global.b16([at], half);
+            }
+            mad.wide.u32(at, i, 16, vring);
+            if inside {
+                st.global.v4.f32([at], (h[1], h[2], x, z));
+            }
+        }
     }
 
     /// The 3 inputs of a ring, `[n][4]`, oldest first, into rows 0 to 2 of `a`, of `stride` floats each, which a batch's
@@ -644,7 +833,7 @@ pub mod kernels {
         st.global.f32([at], y);
     }
 
-    /// The K or V of `count` tokens of a batch, of kv head `ctaid.x` of 8, as [`kv_prep`] has a token's: the token
+    /// The K or V of `count` tokens of a batch, of kv head `ctaid.x` of 8, as [`prep`] has a token's: the token
     /// whose row of `cache` is `low + ctaid.y` is the batch's `first + count - 1 - ctaid.y`, the rows going down as the
     /// tokens go on. Token `t`'s input is row `t + 3` of `proj`, rows of `stride` floats, and the 3 before it rows `t`
     /// to `t + 2`; its taps are at `t * tstride` of `taps`. A block of 128, a thread a channel of the head.
