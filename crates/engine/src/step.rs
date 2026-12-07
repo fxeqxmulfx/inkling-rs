@@ -559,7 +559,11 @@ impl Memory {
             let st = hp.schedule().into_iter().find(|st| st.il == il);
             st.is_none_or(|st| hp.is_swa[st.ip])
         };
-        // A full-attention slot's caches start with the rows of a batch, and a partial's room is for those of `ctx`.
+        // A full-attention slot's caches start with the rows of a batch, and a partial's room is for those of `ctx`, or
+        // of as many as the GPU's free memory holds the caches of, where fewer.
+        let full_slots = (0..slots).filter(|&il| !swa_of(il)).count();
+        let holds = cuda.memory().map_err(text)?.0 / (2 * full_slots.max(1) * KV * size_of::<u16>());
+        let ctx = ctx.min(holds);
         let (mut swa, mut fulls, mut rows_of, mut at, mut full) = (vec![], vec![], vec![], vec![], vec![]);
         let (window, mut chunks) = (hp.n_swa + T_MAX.max(b), 1);
         for il in 0..slots {
