@@ -12,7 +12,7 @@
 //! floats of the input a run needs are in L1: each kernel says how its lanes share the rows and runs, and trade the
 //! sums of a row until one lane has it, which it writes.
 
-#[kernite_macros::kernels]
+#[kernite_macros::kernels(consts = crate::has)]
 pub mod kernels {
     /// `tanh(v)`, into `v`: `(1 - e) / (1 + e)` of `e = exp(-2 |v|)`, with the sign of `v`.
     fn tanh(v: f32) {
@@ -39,7 +39,8 @@ pub mod kernels {
     /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
     /// and their sigmoids over the 8's sum, times `scale`, into `wts`. Each into `ids_h` and `wts_h` too, and the
     /// token's input to the experts, `x`, `quads` runs of 4 floats, into `x_h`: memory that the host reads, for the
-    /// experts that the CPUs have.
+    /// experts that the CPUs have. And `x` again into `x_w`, its runs of 4 in the order that [`nvfp4`]'s gate and up
+    /// read: the first 4 of each run of 32 in turn, then the second 4 of each, and on to the eighth.
     ///
     /// A thread counts the keys before its own, and then finds the expert of its rank, 4 words of shared memory a load,
     /// in code with no loop, so that its loads do not wait for each other; the first 8 lanes trade the 8's sigmoids.
@@ -50,6 +51,7 @@ pub mod kernels {
         ids: *mut u32,
         wts: *mut f32,
         x_h: *mut f32,
+        x_w: *mut f32,
         ids_h: *mut u32,
         wts_h: *mut f32,
         tokens: u32,
@@ -69,9 +71,10 @@ pub mod kernels {
             ret();
         }
         // The token's input, for the host: runs of 4 floats, each thread's `tid.x` and every `ntid.x` after.
-        let (q, size): (u32, u32);
+        let (q, size, runs, k, from): (u32, u32, u32, u32, u32);
         let run: [f32; 4];
         mov.u32(size, ntid.x);
+        shr.b32(runs, quads, 3);
         mov.u32(q, t);
         label(copying);
         setp.ge.u32(past, q, quads);
@@ -83,6 +86,28 @@ pub mod kernels {
         ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
         mad.wide.u32(at, e, 16, x_h);
         st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
+        // The 4 that go at `q` of `x_w`: the `k`-th of run `q % runs` of 32.
+        div.u32(k, q, runs);
+        rem.u32(from, q, runs);
+        setp.ge.u32(past, k, 8);
+        if past {
+            bra(placed);
+        }
+        setp.ge.u32(past, from, quads);
+        if past {
+            bra(placed);
+        }
+        mad.lo.u32(from, from, 8, k);
+        setp.ge.u32(past, from, quads);
+        if past {
+            bra(placed);
+        }
+        mad.lo.u32(from, token, quads, from);
+        mad.wide.u32(at, from, 16, x);
+        ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
+        mad.wide.u32(at, e, 16, x_w);
+        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
+        label(placed);
         add.u32(q, q, size);
         bra(copying);
         label(copied);
@@ -177,8 +202,7 @@ pub mod kernels {
 
     /// `part + a c0 + b c1`, into `part`, of the E2M1 codes `c0` and `c1` at bits 12..9 of the halves of `sh`, each
     /// code's value times 2^-14. A nibble `s e1 e0 m` at bits 12..9 of a half is the half of its value times 2^-14, but
-    /// for the sign, which `a + 7 s` moves to bit 15. Every GPU has this: what a decode step's product of an expert
-    /// waits for is memory.
+    /// for the sign, which `a + 7 s` moves to bit 15: for a GPU that has no [`FP4_CVT`].
     fn fp4x2(part: f32, sh: u32, a: f32, b: f32) {
         let (m, sg, hv): (u32, u32, u32);
         let (h0, h1): (f16, f16);
@@ -193,16 +217,33 @@ pub mod kernels {
         fma.rn.f32(part, f1, b, part);
     }
 
-    /// `part` plus the 8 NVFP4 codes of `w` times `xv`: nibble k of its low half is element k, of its high half 4 + k.
+    /// `part` plus the 8 NVFP4 codes of `w` times `xv`, element k at nibble k: where the GPU has [`FP4_CVT`], two codes
+    /// at once to two halves, each its value; else by [`fp4x2`], each its value times 2^-14.
     fn word(part: f32, w: u32, xv: [f32; 8]) {
-        for n in 0..4 {
-            let sh: u32;
-            if n == 3 {
-                shr.u32(sh, w, 3);
-            } else {
-                shl.b32(sh, w, 9 - 4 * n);
+        if FP4_CVT {
+            let bs: [b8; 4];
+            mov.b32((bs[0], bs[1], bs[2], bs[3]), w);
+            for n in 0..4 {
+                let h2: f16x2;
+                let (h0, h1): (f16, f16);
+                let (f0, f1): (f32, f32);
+                cvt.rn.f16x2.e2m1x2(h2, bs[n]);
+                mov.b32((h0, h1), h2);
+                cvt.f32.f16(f0, h0);
+                cvt.f32.f16(f1, h1);
+                fma.rn.f32(part, f0, xv[2 * n], part);
+                fma.rn.f32(part, f1, xv[2 * n + 1], part);
             }
-            fp4x2(part, sh, xv[n], xv[4 + n]);
+        } else {
+            for n in 0..4 {
+                let sh: u32;
+                if n == 3 {
+                    shr.u32(sh, w, 3);
+                } else {
+                    shl.b32(sh, w, 9 - 4 * n);
+                }
+                fp4x2(part, sh, xv[n], xv[4 + n]);
+            }
         }
     }
 
@@ -224,6 +265,8 @@ pub mod kernels {
     /// The products of the token's experts that the cache holds, in NVFP4: expert `ids[k]`, of the 8, where `table`
     /// gives it a slot below `slots`, times its input, the `quads` runs of 32 floats at run `k * xstride` of `x`; with
     /// `UP` its gate and up rows, interleaved, into the SITU of each pair, else its rows: into row `k` of `y` `[8][.]`.
+    /// With `UP` the input is in the order of [`route`]'s `x_w`, so that the 8 lanes that read 4 floats each of 8 runs
+    /// at once read 128 bytes in a row.
     /// `factors` `[128]` are the layer's experts' factors. A block is `[8][4][warps]` and the grid `[1][1][8 blocks]`:
     /// block `ctaid.z` is block `ctaid.z - k blocks` of expert `k`'s, and a warp has 8 rows. Row `k` of `y` is the
     /// `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1.
@@ -382,15 +425,18 @@ pub mod kernels {
                 }
                 for j in 0..4 {
                     let xv: [f32; 8];
+                    let at_2: u64;
                     for h in 0..8 {
                         mov.f32(xv[h], 0.0);
                     }
                     add.u32(e, xe, 8 * u as u32);
-                    mad.lo.u32(e, e, 8, 2 * j as u32);
+                    mad.lo.u32(e, quads, 2 * j as u32, e);
                     mad.wide.u32(at, e, 16, x);
+                    add.u32(e, e, quads);
+                    mad.wide.u32(at_2, e, 16, x);
                     if has[u] {
                         ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at]);
-                        ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at + 16]);
+                        ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at_2]);
                     }
                     for r in 0..2 {
                         word(part[2 * r + j / 2], w[8 * u + 4 * r + j], xv);
@@ -460,8 +506,10 @@ pub mod kernels {
             bra(row_runs);
         }
         label(summed);
-        // The codes' values are times 2^-14.
-        mul.rn.f32(f, f, 16384.0);
+        if !FP4_CVT {
+            // The codes' values were times 2^-14.
+            mul.rn.f32(f, f, 16384.0);
+        }
         let (got, out): (f32, u32);
         if UP == 1 {
             // The 8 lanes of a pair add up its sums; the first of them writes its SITU, beta tanh(g / beta)

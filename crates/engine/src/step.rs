@@ -300,6 +300,8 @@ pub struct Memory {
     /// rows.
     ffn: Mem<Buffer<f32>>,
     xn: Mem<Buffer<f32>>,
+    /// The experts' input again, in the order that the NVFP4 gate and up of a token read.
+    xw: Mem<Buffer<f32>>,
     logits_r: Mem<Buffer<f32>>,
     ids: Mem<Buffer<u32>>,
     wts: Mem<Buffer<f32>>,
@@ -429,6 +431,7 @@ impl Memory {
             a: f(g, (b + 3) * n)?,
             ffn: f(g, b * n)?,
             xn: f(g, b * n)?,
+            xw: f(g, b * n)?,
             logits_r: f(g, b * hp.n_expert)?,
             ids: buffer(g, cuda, b * USED)?,
             wts: f(g, b * USED)?,
@@ -1125,14 +1128,15 @@ impl Memory {
         // The experts and their weights, on the GPU and for the nodes, with the input.
         let (used, outs) = (m.ids.part_mut(..t * USED), m.wts.part_mut(..t * USED));
         let host = (m.xn_host.part_mut(..tn), m.ids_host.part_mut(..t * USED), m.wts_host.part_mut(..t * USED));
-        let access = ((m.xn.part(..tn), m.logits_r.part_mut(..t * e), used, outs), host);
-        gpu.call(g, access, move |((x, mut logits, mut ids, mut wts), (mut xh, mut ih, mut wh))| -> Done {
+        let access = ((m.xn.part(..tn), m.logits_r.part_mut(..t * e), used, outs), (m.xw.part_mut(..tn), host));
+        gpu.call(g, access, move |((x, mut logits, mut ids, mut wts), (mut xw, (mut xh, mut ih, mut wh)))| -> Done {
             let l = &w.layers[ip];
             product(&k, &l.router, &x, &mut logits, t)?;
             let (g, quads) = (grid([1, t, 1], [128, 1, 1]), (n / 4) as u32);
             let bias = &l.router_bias;
-            Ok(k.experts
-                .route(g, &logits, bias, &x, &mut ids, &mut wts, &mut xh, &mut ih, &mut wh, t32, quads, scale)?)
+            Ok(k.experts.route(
+                g, &logits, bias, &x, &mut ids, &mut wts, &mut xh, &mut xw, &mut ih, &mut wh, t32, quads, scale,
+            )?)
         });
         if t == 1 {
             m.token_experts(g, given, gpu, cpus, v);
@@ -1312,7 +1316,8 @@ impl Memory {
         let slots = given.cached[ip].borrow().slots;
         if slots > 0 {
             let (k, e) = (given.kernels.clone(), given.cached.clone());
-            gpu.call(g, (m.ids.part(..USED), m.xn.part(..n), m.act.part_mut(..)), move |(ids, x, mut act)| -> Done {
+            let access = (m.ids.part(..USED), (m.xn.part(..n), m.xw.part(..n)), m.act.part_mut(..));
+            gpu.call(g, access, move |(ids, (x, xw), mut act)| -> Done {
                 let c = e[ip].borrow();
                 let (rows, blocks) = (2 * nff, 2 * nff / EXPERT_ROWS);
                 let g = |threads| grid([1, 1, USED * blocks], threads);
@@ -1325,7 +1330,7 @@ impl Memory {
                         &c.factors[0],
                         &ids,
                         &c.table,
-                        &x,
+                        &xw,
                         &mut act,
                         rows,
                         k32,
