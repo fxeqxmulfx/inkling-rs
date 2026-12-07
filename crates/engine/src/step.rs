@@ -34,7 +34,7 @@ use kernite_graph_engine::Near;
 
 use crate::experts::{self, Bank, NONE};
 use crate::shape::{CHUNK, EXPERT_ROWS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, T_MAX, USED};
-use crate::weights::{Dense, Layer, Weights};
+use crate::weights::{Dense, Layer, Rows, Weights};
 use crate::{Result, text};
 
 /// The GPU's kernels.
@@ -183,9 +183,128 @@ fn gemv_of<const P: usize>(
     let block = |r: usize| grid([1, d.rows.div_ceil(r), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
     let (w, two) = (&d.w, if P == 2 { quads } else { 0 });
     match d.rows {
-        8192.. => k.dense.gemv::<32, P>(block(32), w, x, x2, g, y, rows, quads, eps, 0, 0, quads, two, 1)?,
-        4096.. => k.dense.gemv::<8, P>(block(8), w, x, x2, g, y, rows, quads, eps, 0, 0, quads, two, 1)?,
-        _ => k.dense.gemv::<2, P>(block(2), w, x, x2, g, y, rows, quads, eps, 0, 0, quads, two, 1)?,
+        8192.. => k.dense.gemv::<32, P>(
+            block(32),
+            w,
+            x,
+            x2,
+            g,
+            y,
+            rows,
+            quads,
+            eps,
+            0,
+            0,
+            quads,
+            two,
+            1,
+            ONE,
+            ONE,
+            0,
+            quads,
+        )?,
+        4096.. => {
+            k.dense.gemv::<8, P>(block(8), w, x, x2, g, y, rows, quads, eps, 0, 0, quads, two, 1, ONE, ONE, 0, quads)?
+        }
+        _ => {
+            k.dense.gemv::<2, P>(block(2), w, x, x2, g, y, rows, quads, eps, 0, 0, quads, two, 1, ONE, ONE, 0, quads)?
+        }
+    }
+    Ok(())
+}
+
+/// The `second` and `third` of `gemv` that leave all rows to one input.
+const ONE: u32 = u32::MAX;
+
+/// `y = d x` of a token's three inputs, each normed by its rms, `eps` and its weights: rows `ends[0]..` of `d` take the
+/// second input and the second weights, and `ends[1]..` the third, multiples of `R`. `x` has the inputs and `g` the
+/// weights one after another, `apart` floats on, or one only, where `apart` is 0.
+#[allow(clippy::too_many_arguments)]
+fn gemv_three(
+    k: &Kernels,
+    d: &Dense,
+    ends: [usize; 2],
+    x: &impl Reads<f32>,
+    xs: usize,
+    g: &impl Reads<f32>,
+    gs: usize,
+    apart: [usize; 2],
+    y: &mut impl Writes<f32>,
+    eps: f32,
+) -> Done {
+    let (rows, quads) = (d.rows as u32, (d.k / 8) as u32);
+    let block = |r: usize| grid([1, d.rows.div_ceil(r), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
+    let r = match d.rows {
+        8192.. => 32,
+        4096.. => 8,
+        _ => 2,
+    };
+    if ends.iter().any(|e| e % r != 0) {
+        return Err(format!("inputs from rows {ends:?} on, in blocks of {r} rows").into());
+    }
+    let [second, third, xs, gs] = [ends[0], ends[1], xs / 8, gs / 8].map(|x| x as u32);
+    let [zx, zg] = apart.map(|a| (a / 8) as u32);
+    match r {
+        32 => k.dense.gemv::<32, 1>(
+            block(32),
+            &d.w,
+            x,
+            x,
+            g,
+            y,
+            rows,
+            quads,
+            eps,
+            zx,
+            0,
+            xs,
+            0,
+            1,
+            second,
+            third,
+            zg,
+            gs,
+        )?,
+        8 => k.dense.gemv::<8, 1>(
+            block(8),
+            &d.w,
+            x,
+            x,
+            g,
+            y,
+            rows,
+            quads,
+            eps,
+            zx,
+            0,
+            xs,
+            0,
+            1,
+            second,
+            third,
+            zg,
+            gs,
+        )?,
+        _ => k.dense.gemv::<2, 1>(
+            block(2),
+            &d.w,
+            x,
+            x,
+            g,
+            y,
+            rows,
+            quads,
+            eps,
+            zx,
+            0,
+            xs,
+            0,
+            1,
+            second,
+            third,
+            zg,
+            gs,
+        )?,
     }
     Ok(())
 }
@@ -276,7 +395,8 @@ pub struct Memory {
     gates: Mem<Buffer<f32>>,
     msgs: Mem<Buffer<f32>>,
     /// The q, k and v inputs normed, `[3][t][n]`, and their projections, `[t][rows]`: of a batch, those of k and v
-    /// after the 3 rows of their convolutions' rings, and before a row that `kv_batch`'s bound of the taps reaches.
+    /// after the 3 rows of their convolutions' rings, and before a row that `kv_batch`'s bound of the taps reaches; of
+    /// a token, all three in `qproj`, one after another, as the layer's `qkv` has their rows.
     normed: Mem<Buffer<f32>>,
     qproj: Mem<Buffer<f32>>,
     kproj: Mem<Buffer<f32>>,
@@ -418,7 +538,7 @@ impl Memory {
             gates: f(g, b.max(3) * GATES)?,
             msgs: f(g, 4 * b * n)?,
             normed: f(g, 3 * b * n)?,
-            qproj: f(g, b * qrows)?,
+            qproj: f(g, (b * qrows).max(w.layers.iter().map(|l| l.qkv.rows).max().unwrap_or(0)))?,
             kproj: f(g, (b + 4) * kvrows)?,
             vproj: f(g, (b + 4) * kvrows)?,
             taus: f(g, b)?,
@@ -511,7 +631,7 @@ type Done = std::result::Result<(), kernite_graph::AnyError>;
 
 /// Where an input of the attention is: the current stream, a mix of the streams, or a controller's output; each a row
 /// of `t` tokens.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Input {
     Stack(usize),
     Ins(usize),
@@ -557,6 +677,23 @@ fn input<'a>(
     }
 }
 
+/// A token's three inputs, `inputs`, as one part, and the floats from one to the next: one row where they are one,
+/// else three rows of `ins` or of `ctl` in a row.
+fn inputs_of<'a>(
+    stack: &'a Mem<Buffer<f32>>,
+    ins: &'a Mem<Buffer<f32>>,
+    ctl: &'a Mem<Buffer<f32>>,
+    size: usize,
+    inputs: [Input; 3],
+) -> Result<(Read<'a, Buffer<f32>>, usize)> {
+    match inputs {
+        [a, b, c] if a == b && b == c => Ok((input(stack, ins, ctl, size, a), 0)),
+        [Input::Ins(0), Input::Ins(1), Input::Ins(2)] => Ok((ins.part(..3 * size), size)),
+        [Input::Ctl(0), Input::Ctl(1), Input::Ctl(2)] => Ok((ctl.part(..3 * size), size)),
+        _ => Err("a token's inputs are neither one row nor three in a row".into()),
+    }
+}
+
 /// `mix::<s>`, of `s` states, 1 to 6, of each of `tokens`.
 #[allow(clippy::too_many_arguments)]
 fn mix(
@@ -588,12 +725,23 @@ fn mix(
 fn product(k: &Kernels, d: &Dense, x: &impl Reads<f32>, y: &mut impl Writes<f32>, tokens: usize) -> Done {
     match tokens {
         1 => gemv(k, d, x, y)?,
-        _ => {
-            let g = grid([d.rows.div_ceil(64), tokens.div_ceil(32), 1], [4, 8, 1]);
-            k.prefill.gemm(g, &d.w, x, y, (d.rows / 4) as u32, (d.k / 2) as u32, tokens as u32)?
-        }
+        _ => rows_product(k, d, &(0..d.rows), x, y, tokens)?,
     }
     Ok(())
+}
+
+/// The product of a batch's `tokens` rows of `x` and rows `at` of `d`.
+fn rows_product(
+    k: &Kernels,
+    d: &Dense,
+    at: &Range<usize>,
+    x: &impl Reads<f32>,
+    y: &mut impl Writes<f32>,
+    tokens: usize,
+) -> Done {
+    let w = d.w.part(at.start * d.k / 2..at.end * d.k / 2).ok_or("rows past the matrix's")?;
+    let g = grid([at.len().div_ceil(64), tokens.div_ceil(32), 1], [4, 8, 1]);
+    Ok(k.prefill.gemm(g, &w, x, y, (at.len() / 4) as u32, (d.k / 2) as u32, tokens as u32)?)
 }
 
 /// The keys of a token at position `pos` of a cache of `cap` rows and a window of `window`: the launches of the
@@ -775,39 +923,41 @@ impl Memory {
                 inputs = [0, 1, 2].map(Input::Ctl);
             }
             let nin = if swa && !lp { 1 } else { 3 };
-            // A batch's inputs normed; a token's projections norm their inputs.
-            for j in (0..nin).filter(|_| t > 1) {
-                let (k, w) = (given.kernels.clone(), given.weights.clone());
-                let src = input(&m.stack, &m.ins, &m.ctl, tn, inputs[j]);
-                gpu.call(g, (src, m.normed.part_mut(j * tn..(j + 1) * tn)), move |(x, mut y)| -> Done {
-                    let norm = &w.layers[ip].in_norms[if swa { 0 } else { j }];
-                    Ok(k.vector.rms_norm(norms(t), &x, norm, &mut y, n32, t32, n32, eps)?)
+            if t == 1 {
+                // A token's projections at once, each of its own input, which it norms.
+                let (x, apart) = inputs_of(&m.stack, &m.ins, &m.ctl, tn, inputs)?;
+                let (k, w, all) = (given.kernels.clone(), given.weights.clone(), l.qkv.rows);
+                let (xs, norms) = (if apart == 0 { n } else { 3 * n }, if swa { 0 } else { n });
+                gpu.call(g, (x, m.qproj.part_mut(..all)), move |(x, mut y)| -> Done {
+                    let l = &w.layers[ip];
+                    let (ends, gs) = ([l.k.at.start, l.v.at.start], if swa { n } else { 3 * n });
+                    gemv_three(&k, &l.qkv, ends, &x, xs, &l.in_norms, gs, [apart, norms], &mut y, eps)
                 });
-            }
-            // The projections of the q, k and v inputs: of a batch, k's and v's after the rows of their rings.
-            let ring = if t == 1 { 0 } else { 3 };
-            let projections = [(0, l.q.rows), (1.min(nin - 1), l.k.rows), (2.min(nin - 1), l.v.rows)];
-            for (which, (j, rows)) in projections.into_iter().enumerate() {
-                let (k, w) = (given.kernels.clone(), given.weights.clone());
-                let y = match which {
-                    0 => m.qproj.part_mut(..t * rows),
-                    1 => m.kproj.part_mut(ring * rows..(ring + t) * rows),
-                    _ => m.vproj.part_mut(ring * rows..(ring + t) * rows),
-                };
-                if t == 1 {
-                    let x = input(&m.stack, &m.ins, &m.ctl, tn, inputs[j]);
+            } else {
+                // A batch's inputs normed, and their projections, k's and v's after the rows of their rings.
+                for (j, &at) in inputs.iter().enumerate().take(nin) {
+                    let (k, w) = (given.kernels.clone(), given.weights.clone());
+                    let src = input(&m.stack, &m.ins, &m.ctl, tn, at);
+                    let norm = if swa { 0..n } else { j * n..(j + 1) * n };
+                    gpu.call(g, (src, m.normed.part_mut(j * tn..(j + 1) * tn)), move |(x, mut y)| -> Done {
+                        let norm = w.layers[ip].in_norms.part(norm.clone()).ok_or("a norm past the layer's")?;
+                        Ok(k.vector.rms_norm(norms(t), &x, &norm, &mut y, n32, t32, n32, eps)?)
+                    });
+                }
+                let projections = [(0, l.q.rows), (1.min(nin - 1), l.k.rows), (2.min(nin - 1), l.v.rows)];
+                for (which, (j, rows)) in projections.into_iter().enumerate() {
+                    let (k, w) = (given.kernels.clone(), given.weights.clone());
+                    let y = match which {
+                        0 => m.qproj.part_mut(..t * rows),
+                        1 => m.kproj.part_mut(3 * rows..(3 + t) * rows),
+                        _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
+                    };
+                    let x = m.normed.part(j * tn..(j + 1) * tn);
                     gpu.call(g, (x, y), move |(x, mut y)| -> Done {
                         let l = &w.layers[ip];
-                        let norm = &l.in_norms[if swa { 0 } else { j }];
-                        gemv_normed(&k, [&l.q, &l.k, &l.v][which], &x, norm, &mut y, eps)
+                        rows_product(&k, &l.qkv, &[&l.q, &l.k, &l.v][which].at, &x, &mut y, t)
                     });
-                    continue;
                 }
-                let x = m.normed.part(j * tn..(j + 1) * tn);
-                gpu.call(g, (x, y), move |(x, mut y)| -> Done {
-                    let l = &w.layers[ip];
-                    product(&k, [&l.q, &l.k, &l.v][which], &x, &mut y, t)
-                });
             }
             m.attention(g, given, gpu, v, t)?;
             m.experts(g, given, gpu, cpus, v, t)?;
@@ -879,12 +1029,15 @@ impl Memory {
             // A token's in one launch, which takes the relative biases straight from the relative states.
             let row = move |pos: &[u32]| (cap - 1 - pos.first().map_or(0, |&p| p as usize) % cap) as u32;
             let (k, w, kv) = (given.kernels.clone(), given.weights.clone(), m.kv.clone());
-            let (kt, vt) = (l.k.parts.get(1).cloned(), l.v.parts.get(1).cloned());
-            let (has_kt, has_vt) = (kt.is_some(), vt.is_some());
+            // The token's projections, one after another: k's and v's after q's.
+            let at = |rows: &Rows, part: usize| {
+                rows.parts.get(part).map_or(0..0, |p| rows.at.start + p.start..rows.at.start + p.end)
+            };
+            let (has_kt, has_vt) = (l.k.parts.len() > 1, l.v.parts.len() > 1);
             let heads = (
                 m.pos.part(..),
-                (m.kproj.part(..KV), m.kproj.part(kt.unwrap_or(0..0))),
-                (m.vproj.part(..KV), m.vproj.part(vt.unwrap_or(0..0))),
+                (m.qproj.part(at(&l.k, 0)), m.qproj.part(at(&l.k, 1))),
+                (m.qproj.part(at(&l.v, 0)), m.qproj.part(at(&l.v, 1))),
             );
             let rings = (m.rings_k.part_mut(ring.clone()), m.rings_v.part_mut(ring));
             let (q, bias) = (m.q.part_mut(..nh), m.bias.part_mut(..extent * HEADS));
@@ -1594,7 +1747,8 @@ impl Memory {
                 let [rows, zx, xs, xs2, products] = [GATES, step * n / 8, ins * n / 8, count * n / 8, count];
                 let [rows, zx, xs, xs2, products] = [rows, zx, xs, xs2, products].map(|x| x as u32);
                 Ok(k.dense.gemv::<2, 2>(
-                    block, &down, &x, &msg, &w.ones, &mut y, rows, quads, eps, zx, quads, xs, xs2, products,
+                    block, &down, &x, &msg, &w.ones, &mut y, rows, quads, eps, zx, quads, xs, xs2, products, ONE, ONE,
+                    0, quads,
                 )?)
             });
         } else {

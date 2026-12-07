@@ -21,6 +21,13 @@ pub struct Dense {
     pub parts: Vec<Range<usize>>,
 }
 
+/// Rows `at` of a [`Dense`], a projection of their own: `rows` of them, and its parts', from `at.start` on.
+pub struct Rows {
+    pub at: Range<usize>,
+    pub rows: usize,
+    pub parts: Vec<Range<usize>>,
+}
+
 /// The controllers of a layer of the loop, of the q, k and v inputs and the experts', side by side, so that a launch
 /// makes those of the attention's three inputs at once: their down products, `[4][64][2n]`, their forget and gain rows,
 /// `[4][2][n][64]` as words, and the queries of their messages, `[4][n]`, each controller's row its own.
@@ -33,17 +40,19 @@ pub struct Controllers {
 /// A layer's weights on the GPU.
 pub struct Layer {
     pub swa: bool,
-    /// The norms of the q, k and v inputs: one on a sliding-window layer.
-    pub in_norms: Vec<Buffer<f32>>,
+    /// The norms of the q, k and v inputs, `[3][n]`: one, `[n]`, on a sliding-window layer.
+    pub in_norms: Buffer<f32>,
     /// The queries of the attention's inputs, `[1 or 3][n]`, and how many; none on layer 0.
     pub attn_q: Option<(Buffer<f32>, usize)>,
     pub ffn_q: Buffer<f32>,
     pub ffn_norm: Buffer<f32>,
-    /// The projections of the q input: queries, output gates, relative states and sinks, a part each.
-    pub q: Dense,
+    /// The projections of the q, k and v inputs, one after another, so that a token's take one launch.
+    pub qkv: Dense,
+    /// Of the q input: queries, output gates, relative states and sinks, a part each.
+    pub q: Rows,
     /// Of the k and v inputs, and on a full-attention layer their convolutions' taps, a second part.
-    pub k: Dense,
-    pub v: Dense,
+    pub k: Rows,
+    pub v: Rows,
     /// The short convolutions' weights, `[c][4]`, the oldest input's first.
     pub k_conv: Buffer<f32>,
     pub v_conv: Buffer<f32>,
@@ -197,8 +206,12 @@ impl Loader<'_> {
         let swa = hp.is_swa[i];
         let norm = |s: &str| self.vector(&name(s), &[n]);
         let in_norms = match swa {
-            true => vec![norm("attn_norm.weight")?],
-            false => vec![norm("q_input_norm.weight")?, norm("k_input_norm.weight")?, norm("v_input_norm.weight")?],
+            true => norm("attn_norm.weight")?,
+            false => {
+                let each = ["q", "k", "v"].map(|s| self.floats(&name(&format!("{s}_input_norm.weight")), &[n]));
+                let [q, k, v] = each;
+                self.upload(&[q?, k?, v?].concat())?
+            }
         };
         let queries = if swa { 1 } else { 3 };
         let attn_q = match i {
@@ -211,19 +224,31 @@ impl Loader<'_> {
         let nh = HEADS * HEAD;
         let attn = |s: &str| name(&format!("attn.{s}.weight"));
         let q = [("wq_du", nh), ("gate_attn", nh), ("wr_du", HEADS * REL), ("attn_sink_proj", HEADS)];
-        let q = self.dense(&q.map(|(s, rows)| (attn(s), rows)), n)?;
+        let mut parts: Vec<(String, usize)> = q.map(|(s, rows)| (attn(s), rows)).into();
         let taps = KV_HEADS * hp.n_conv;
-        let kv = |c: &str| -> Result<(Dense, Buffer<f32>)> {
+        let mut kv = |c: &str| -> Result<Buffer<f32>> {
             let (proj, sconv) = (attn(&format!("w{c}_dv")), name(&format!("attn.{c}_sconv")));
+            parts.push((proj, KV));
             Ok(match swa {
-                true => (self.dense(&[(proj, KV)], n)?, self.conv(&format!("{sconv}.weight"), KV, false)?),
-                false => (
-                    self.dense(&[(proj, KV), (format!("{sconv}.weight_proj"), taps)], n)?,
-                    self.conv(&format!("{sconv}.static_w"), KV, true)?,
-                ),
+                true => self.conv(&format!("{sconv}.weight"), KV, false)?,
+                false => {
+                    parts.push((format!("{sconv}.weight_proj"), taps));
+                    self.conv(&format!("{sconv}.static_w"), KV, true)?
+                }
             })
         };
-        let ((k, k_conv), (v, v_conv)) = (kv("k")?, kv("v")?);
+        let (k_conv, v_conv) = (kv("k")?, kv("v")?);
+        let qkv = self.dense(&parts, n)?;
+        // q's 4 parts, then k's and v's, 1 or 2 each.
+        let each = if swa { 1 } else { 2 };
+        let rows = |from: usize, count: usize| -> Result<Rows> {
+            let ps = qkv.parts.get(from..from + count).ok_or("fewer parts of q, k and v than their tensors")?;
+            let start = ps.first().map_or(0, |p| p.start);
+            let end = qkv.parts.get(from + count).map_or(qkv.rows, |p| p.start);
+            let parts = ps.iter().map(|p| p.start - start..p.end - start).collect();
+            Ok(Rows { at: start..end, rows: end - start, parts })
+        };
+        let (q, k, v) = (rows(0, 4)?, rows(4, each)?, rows(4 + each, each)?);
         let extent = if swa { hp.n_swa } else { hp.rel_extent };
         let rel: Vec<u16> = self.ck.bf16(&name("attn.rel_logits_proj.proj"), &[REL, extent])?;
         let controllers = match (hp.loop_start..hp.loop_end).contains(&i) {
@@ -247,6 +272,7 @@ impl Loader<'_> {
             attn_q,
             ffn_q: self.vector(&format!("model.llm.attn_res.mlp_queries.{i}"), &[n])?,
             ffn_norm: norm("mlp_norm.weight")?,
+            qkv,
             q,
             k,
             v,

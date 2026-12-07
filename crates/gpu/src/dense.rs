@@ -18,7 +18,9 @@ pub mod kernels {
     ///
     /// A grid of more than one block along z makes as many products, `products`, side by side: product `ctaid.z` has rows
     /// `ctaid.z rows` on of `w` and of `y`, and its inputs `zx` runs of 8 on in `x`, and `zx2` in `x2`, of the `xs`
-    /// runs `x` has and the `xs2` of `x2`: a run past them is 0.
+    /// runs `x` has and the `xs2` of `x2`: a run past them is 0. So do a block's rows from `second` on, and again
+    /// from `third`, which are multiples of `R`, with `g` `zg` runs on, of the `gs` it has: three inputs of one
+    /// matrix's rows, each its own norm.
     #[instances((2, 0), (8, 0), (32, 0), (2, 1), (8, 1), (32, 1), (2, 2), (8, 2), (32, 2))]
     pub extern "ptx-kernel" fn gemv<const R: usize, const P: usize>(
         w: *const u32,
@@ -34,6 +36,10 @@ pub mod kernels {
         xs: u32,
         xs2: u32,
         products: u32,
+        second: u32,
+        third: u32,
+        zg: u32,
+        gs: u32,
     ) {
         let sums: shared<[f32; 512]>;
         let sums2: shared<[f32; 512]>;
@@ -55,6 +61,12 @@ pub mod kernels {
         }
         let (q, e, last): (u32, u32, u32);
         let past: pred;
+        // Which of the three inputs the block's rows take: before `second`, before `third`, or from it on.
+        let ins: [pred; 3];
+        setp.lt.u32(ins[0], row, second);
+        setp.lt.u32(ins[1], row, third);
+        setp.ge.and.u32(ins[1], row, second, ins[1]);
+        setp.ge.u32(ins[2], row, third);
         add.u32(last, row, R as u32 - 1);
         setp.ge.u32(past, last, rows);
         if past {
@@ -74,31 +86,57 @@ pub mod kernels {
             let xv: [f32; 8];
             let (at_x, xq): (u64, u32);
             let has: pred;
+            for i in 0..8 {
+                mov.f32(xv[i], 0.0);
+            }
             if h == 0 {
+                // The run of each input, of which the block's alone loads.
                 mad.lo.u32(xq, z, zx, q);
-                setp.lt.u32(has, xq, xs);
-                mad.wide.u32(at_x, xq, 32, x);
+                for j in 0..3 {
+                    setp.ge.u32(has, xq, xs);
+                    if has {
+                        bra(past_x);
+                    }
+                    mad.wide.u32(at_x, xq, 32, x);
+                    if ins[j] {
+                        ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at_x]);
+                        ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at_x + 16]);
+                    }
+                    add.u32(xq, xq, zx);
+                }
+                label(past_x);
             } else {
                 mad.lo.u32(xq, z, zx2, q);
                 setp.lt.u32(has, xq, xs2);
                 mad.wide.u32(at_x, xq, 32, x2);
-            }
-            for i in 0..8 {
-                mov.f32(xv[i], 0.0);
-            }
-            if has {
-                ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at_x]);
-                ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at_x + 16]);
+                if has {
+                    ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at_x]);
+                    ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at_x + 16]);
+                }
             }
             if P > 0 {
-                let gs: [f32; 8];
-                let at_g: u64;
-                mad.wide.u32(at_g, q, 32, g);
-                ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at_g]);
-                ld.global.nc.v4.f32((gs[4], gs[5], gs[6], gs[7]), [at_g + 16]);
+                let gv: [f32; 8];
+                let (at_g, gq): (u64, u32);
+                for i in 0..8 {
+                    mov.f32(gv[i], 0.0);
+                }
+                mov.u32(gq, q);
+                for j in 0..3 {
+                    setp.ge.u32(has, gq, gs);
+                    if has {
+                        bra(past_g);
+                    }
+                    mad.wide.u32(at_g, gq, 32, g);
+                    if ins[j] {
+                        ld.global.nc.v4.f32((gv[0], gv[1], gv[2], gv[3]), [at_g]);
+                        ld.global.nc.v4.f32((gv[4], gv[5], gv[6], gv[7]), [at_g + 16]);
+                    }
+                    add.u32(gq, gq, zg);
+                }
+                label(past_g);
                 for i in 0..8 {
                     fma.rn.f32(ss[h], xv[i], xv[i], ss[h]);
-                    mul.rn.f32(xv[i], xv[i], gs[i]);
+                    mul.rn.f32(xv[i], xv[i], gv[i]);
                 }
             }
             for r in 0..R {
