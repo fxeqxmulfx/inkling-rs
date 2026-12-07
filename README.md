@@ -19,9 +19,10 @@ the README gave; its own are to be measured.
 - An NVIDIA GPU, Ampere (`sm_86`) or Blackwell (`sm_120`), and its driver. The engine is built for one of the two,
   which differ in the experts' FP4: Blackwell's kernels decode it by the instruction for it, Ampere's by arithmetic,
   and the driver runs Ampere's on Ada and Hopper too. The kernels are PTX built with the crate, ISA 7.0 at most: no
-  CUDA toolkit is needed. The GPU holds the dense weights, 1.4 GiB, beside the driver's 0.2, and of the vocabulary
-  head's 0.9 GiB as many rows as leave room for the caches of K and V of 8192 tokens, the nodes holding the others:
-  3 GB at least. Its other memory is the caches of K and V, which a longer sequence takes more of, and the experts'.
+  CUDA toolkit is needed. The GPU holds the dense weights, 1.0 GiB, beside the driver's 0.2, and, as far as they leave
+  room for the caches of K and V of 8192 tokens, the attention's output projections, 0.3 GiB, and the vocabulary
+  head's 0.9: the nodes hold what it does not. 2 GB at least: there a context of 4080 tokens. Its other memory is the
+  caches of K and V, which a longer sequence takes more of, and the experts'.
 - RAM for the experts: the NUMA nodes hold all of them, 14.6 GiB, each node a part of each expert in its own memory.
 - Rust through rustup: `rust-toolchain.toml` pins 1.100.0, which kernite needs.
 - kernite as its `sm120` branch has it, which is not published yet: `[workspace.dependencies]` in `Cargo.toml` points at
@@ -49,7 +50,7 @@ on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (be
 The server's engine flags: `--ctx N` the longest sequence (16384), or the longest whose caches the GPU's memory holds
 where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the machine's); `--batch N` the most tokens
 of a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 from 11 GiB, 256 from 5 GiB, else
-128); `--reserve MiB` the GPU's memory that the caches leave free (a 32nd of it, 128 to 512); `--slots N` the most
+128); `--reserve MiB` the GPU's memory that the caches leave free (a 32nd of it, 64 to 512); `--slots N` the most
 experts of a layer the cache holds.
 
 ## API
@@ -160,9 +161,14 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
   exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its
   pairs of every expert of a token that the GPU does not, so the nodes' work is even, and their parts add up.
-- The vocabulary head: where the GPU's memory has no room for all of it beside the caches of K and V of 8192 tokens
-  (or of a shorter `--ctx`), the GPU holds its first rows and each node a part of the others, which its AVX2 kernel
-  multiplies by the output that the GPU norms into page-locked memory; the GPU takes their logits back and caps them.
+- The caches of K and V, f16: of each sliding window, its 1024 rows and the 256 of a branch or a batch past them, the
+  windows' all in one buffer of K and one of V, as the driver takes the GPU's memory in 2 MiB granules; of each slot of
+  full attention, the sequence's rows in a multiple of 1024, which grow with it.
+- The attention's output projections and the vocabulary head: where the GPU's memory has no room for them beside the
+  caches of K and V of 8192 tokens (or of a shorter `--ctx`), the GPU holds the first layers' projections, which a
+  token reads twice, and then the head's first rows; each node holds the other layers' projections and a part of the
+  head's other rows, which its AVX2 kernel multiplies by the attention's output, or by the output the GPU norms, in
+  page-locked memory: of a token each node its rows, of a batch its tokens. The GPU takes their products back.
 - The GPU's cache of experts holds the checkpoint's bytes of each expert, in slots of each layer, of the GPU's free
   memory past `--reserve` each layer as much as each after it of what those before leave, counted in the driver's
   granules. The context is at most the sequence whose caches of K and V that memory holds with no expert in it: the

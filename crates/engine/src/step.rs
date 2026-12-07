@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use ik_cpu::{Experts, Matrix, Room, order};
 use ik_model::config::Hp;
-use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Plain};
+use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part, Plain};
 use kernite_graph::{Common, CpuPlace, Gpu, Graph, Mem, QueuePlace, Read};
 use kernite_graph_engine::Near;
 
@@ -71,6 +71,8 @@ pub struct Given {
     pub at_nodes: Vec<Vec<Arc<Experts<Near<u8>>>>>,
     /// The rows of the vocabulary head past the GPU's, a part at each node, none where the GPU has them all.
     pub head: Vec<Arc<Matrix<Near<u16>>>>,
+    /// Of each layer, the attention's output projection at each node: none where the GPU has it.
+    pub wo: Vec<Vec<Arc<Matrix<Near<u16>>>>>,
     /// The embedding, BF16 `[vocab][n]`, which the host has.
     pub embed: Arc<Vec<u16>>,
     /// How often the routing chose each expert, which the first node counts.
@@ -315,19 +317,33 @@ fn gemv_three(
 /// 16 positions after it that a batch's last block of queries reads, in whole granules of the GPU's memory, 1024 rows of
 /// 2 KiB, and `ctx + 16` at most.
 pub fn full_rows(len: usize, ctx: usize) -> usize {
-    (len + 16).next_multiple_of(1024).min(ctx + 16)
+    (len + 16).next_multiple_of(1024).min((ctx + 16).next_multiple_of(1024))
 }
 
 /// The caches of K and V of each slot, `[rows][1024]` each, f16: a sliding window's hold its window, and a branch's
-/// tokens after it, or a batch's, the more; a full-attention slot's the sequence, as [`full_rows`] gives them. The
-/// calls at the GPU borrow each while they are made.
+/// tokens after it, or a batch's, the more; a full-attention slot's the sequence, as [`full_rows`] gives them, a
+/// multiple of 1024 rows, 2 MiB, which the GPU's memory is taken in. The windows' are parts of two buffers, of K and of
+/// V, that hold them all, as a window's alone would take 4 MiB. The calls at the GPU borrow each while they are made.
 pub struct Kv {
-    /// Of each slot, K and V.
-    caches: Vec<[RefCell<Buffer<u16>>; 2]>,
-    /// The rows of each slot's.
+    /// The windows' K and V: each window's after those of the windows before it.
+    windows: [RefCell<Buffer<u16>>; 2],
+    /// Of each slot of full attention, K and V.
+    fulls: Vec<[RefCell<Buffer<u16>>; 2]>,
+    /// Of each slot, its rows, and where they are.
     rows: Vec<usize>,
+    at: Vec<At>,
     /// The slots of full attention.
     full: Vec<usize>,
+}
+
+/// The buffers of a slot's K and V.
+type Caches<'a> = [&'a RefCell<Buffer<u16>>; 2];
+
+/// Where a slot's caches are: from a row of the windows' on, or the caches of the slot of full attention of an index.
+#[derive(Clone, Copy)]
+enum At {
+    Window(usize),
+    Full(usize),
 }
 
 impl Kv {
@@ -336,13 +352,22 @@ impl Kv {
         self.full.first().map(|&il| self.rows[il])
     }
 
+    /// Slot `il`'s caches of K and V: the buffers they are in, and their elements in each.
+    fn caches(&self, il: usize) -> std::result::Result<(Caches<'_>, Range<usize>), &'static str> {
+        let rows = *self.rows.get(il).ok_or("a slot past the caches")?;
+        match *self.at.get(il).ok_or("a slot past the caches")? {
+            At::Window(row) => Ok((self.windows.each_ref(), row * KV..(row + rows) * KV)),
+            At::Full(j) => Ok((self.fulls.get(j).ok_or("a slot past the caches")?.each_ref(), 0..rows * KV)),
+        }
+    }
+
     /// Makes each cache of full attention one of `rows` rows, by `cuda`, with its first `used` positions in the rows
     /// they are at in the new, and the others zero: a cache at a time, so that the memory it takes beside the new rows
     /// is one cache's old rows.
     fn resize(&mut self, cuda: &Cuda, rows: usize, used: usize) -> Result<()> {
-        for &il in &self.full {
+        for (&il, caches) in self.full.iter().zip(&mut self.fulls) {
             let old = self.rows[il];
-            for cache in &mut self.caches[il] {
+            for cache in caches {
                 let mut new = cuda.alloc::<u16>(rows * KV).map_err(text)?;
                 if used > 0 {
                     let to = new.part_mut((rows - used) * KV..rows * KV).ok_or("rows past the new cache")?;
@@ -356,6 +381,16 @@ impl Kv {
         }
         Ok(())
     }
+}
+
+/// Elements `at` of a cache of K or V, to read.
+fn part(cache: &Buffer<u16>, at: Range<usize>) -> std::result::Result<Part<&Buffer<u16>>, &'static str> {
+    cache.part(at).ok_or("a slot past its cache")
+}
+
+/// Elements `at` of a cache of K or V, to write.
+fn part_mut(cache: &mut Buffer<u16>, at: Range<usize>) -> std::result::Result<Part<&mut Buffer<u16>>, &'static str> {
+    cache.part_mut(at).ok_or("a slot past its cache")
 }
 
 /// The most items of 32 pairs of a token and an expert that a batch of `batch` tokens gives the GPU's cache: of each
@@ -470,17 +505,25 @@ pub struct Memory {
     /// The last token's output normed, which the nodes' rows of the vocabulary head take, and their logits.
     head_x: Mem<Common<f32>>,
     head_y: Mem<Common<f32>>,
+    /// The attention's output, which the nodes' output projections take, and their products.
+    att_host: Mem<Common<f32>>,
+    wo_host: Mem<Common<f32>>,
     /// The index of the greatest logit, of a step that wants it alone.
     pub best_host: Mem<Common<u32>>,
     /// Each node's room for its part of a batch's experts, which its calls of all the visits share, one at a time.
     rooms: Vec<Arc<Mutex<Room>>>,
 }
 
-/// The rows of node `p` of `nodes` of the vocabulary head's `rows` past the GPU's, a multiple of 16 at least as many as
-/// the nodes: as many groups of 16 as another, or one more.
-pub fn head_part(rows: usize, p: usize, nodes: usize) -> Range<usize> {
-    let groups = rows / 16;
-    16 * (p * groups / nodes)..16 * ((p + 1) * groups / nodes)
+/// Part `p` of `parts` of `count` things: as many as another, or one more.
+fn share(count: usize, p: usize, parts: usize) -> Range<usize> {
+    p * count / parts..(p + 1) * count / parts
+}
+
+/// The rows of node `p` of `nodes` of `rows`, a multiple of 16 at least as many as the nodes: as many groups of 16 as
+/// another, or one more.
+pub fn node_rows(rows: usize, p: usize, nodes: usize) -> Range<usize> {
+    let groups = share(rows / 16, p, nodes);
+    16 * groups.start..16 * groups.end
 }
 
 /// A buffer of the GPU's of `len` elements, one at least, all zero, in `g`.
@@ -517,24 +560,28 @@ impl Memory {
             st.is_none_or(|st| hp.is_swa[st.ip])
         };
         // A full-attention slot's caches start with the rows of a batch, and a partial's room is for those of `ctx`.
-        let (mut kv, mut swa) = (Kv { caches: vec![], rows: vec![], full: vec![] }, vec![]);
-        let mut chunks = 1;
+        let (mut swa, mut fulls, mut rows_of, mut at, mut full) = (vec![], vec![], vec![], vec![], vec![]);
+        let (window, mut chunks) = (hp.n_swa + T_MAX.max(b), 1);
         for il in 0..slots {
             let (rows, most) = match swa_of(il) {
                 true => {
+                    at.push(At::Window(swa.len() * window));
                     swa.push(il);
-                    (hp.n_swa + T_MAX.max(b), hp.n_swa + T_MAX.max(b))
+                    (window, window)
                 }
                 false => {
-                    kv.full.push(il);
+                    let cache = || cuda.alloc::<u16>(full_rows(b, ctx) * KV).map(RefCell::new).map_err(text);
+                    at.push(At::Full(fulls.len()));
+                    fulls.push([cache()?, cache()?]);
+                    full.push(il);
                     (full_rows(b, ctx), ctx + 16)
                 }
             };
-            let cache = || cuda.alloc::<u16>(rows * KV).map(RefCell::new).map_err(text);
-            kv.caches.push([cache()?, cache()?]);
-            kv.rows.push(rows);
+            rows_of.push(rows);
             chunks = chunks.max(most.div_ceil(CHUNK) + 1);
         }
+        let windows = || cuda.alloc::<u16>(swa.len() * window * KV).map(RefCell::new).map_err(text);
+        let kv = Kv { windows: [windows()?, windows()?], fulls, rows: rows_of, at, full };
         let extent = w.layers.iter().map(|l| l.extent).max().unwrap_or(1);
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
@@ -598,6 +645,8 @@ impl Memory {
             logits_host: common(g, cuda, hp.n_vocab_padded)?,
             head_x: common(g, cuda, n)?,
             head_y: common(g, cuda, hp.n_vocab_padded)?,
+            att_host: common(g, cuda, b * nh)?,
+            wo_host: common(g, cuda, b * n)?,
             best_host: common(g, cuda, 1)?,
             rooms: (0..nodes).map(|_| Arc::default()).collect(),
         })
@@ -615,13 +664,16 @@ impl Memory {
     }
 
     /// The longest sequence whose caches of full attention grow, as [`full_rows`] has them grow, within `bytes` of
-    /// memory more than they have now: the last growth takes its rows beside a cache's old ones.
+    /// memory more than they have now: the last growth takes its rows beside a cache's old ones, as [`growth`] has it.
+    ///
+    /// [`growth`]: Memory::growth
     pub fn longest(&self, bytes: usize) -> usize {
         let (caches, old) = (2 * self.kv.full.len(), self.kv.full_rows().unwrap_or(0));
         if caches == 0 {
             return usize::MAX;
         }
-        ((bytes / (KV * size_of::<u16>()) + caches * old) / (caches + 1)).saturating_sub(16)
+        let rows = (bytes / (KV * size_of::<u16>())).saturating_sub(old) / caches + old;
+        (rows / 1024 * 1024).saturating_sub(16)
     }
 
     /// The bytes of the GPU's memory that making the caches of full attention `rows` rows each takes while they are
@@ -983,7 +1035,7 @@ impl Memory {
                     });
                 }
             }
-            m.attention(g, given, gpu, v, t)?;
+            m.attention(g, given, gpu, cpus, v, t)?;
             m.experts(g, given, gpu, cpus, v, t)?;
         }
         // The output: the mix of the streams by its query; of the last token's, the unembedding, which norms it, and
@@ -1022,12 +1074,12 @@ impl Memory {
             );
             for (p, &(place, threads)) in cpus.iter().enumerate() {
                 let head = given.head.get(p).ok_or("a node of no rows of the vocabulary head")?.clone();
-                let to = m.head_y.part_mut(head_part(vocab - rows, p, nodes));
+                let to = m.head_y.part_mut(node_rows(vocab - rows, p, nodes));
                 place.call(g, (m.want.part(..), m.head_x.part(..), to), move |(want, x, y)| -> Done {
                     if nothing(want) {
                         return Ok(());
                     }
-                    Ok(head.product(place.grid(1, threads), x, y)?)
+                    Ok(head.product(place.grid(1, threads), 0..head.rows(), x, y)?)
                 });
             }
             let c = given.cuda.clone();
@@ -1075,6 +1127,7 @@ impl Memory {
         g: &mut Graph<'static>,
         given: &Given,
         gpu: QueuePlace<Gpu>,
+        cpus: &[(CpuPlace, usize)],
         v: Visit,
         t: usize,
     ) -> Result<()> {
@@ -1120,13 +1173,14 @@ impl Memory {
                             format!("relative biases of {extent} distances; the engine takes 1024 at most").into()
                         );
                     }
-                    let (l, [kc, vc]) = (&w.layers[ip], &kv.caches[il]);
+                    let (l, ([kc, vc], at)) = (&w.layers[ip], kv.caches(il)?);
                     let (mut kc, mut vc) = (kc.borrow_mut(), vc.borrow_mut());
+                    let (mut kc, mut vc) = (part_mut(&mut kc, at.clone())?, part_mut(&mut vc, at)?);
                     let none = || w.no_taps.part(..).ok_or("no taps");
                     let kt = if has_kt { kt } else { none()? };
                     let vt = if has_vt { vt } else { none()? };
                     let (g, row) = (grid([11, HEADS, 1], [128, 1, 1]), row(pos));
-                    let (kc, vc, (kw, vw)) = (&mut *kc, &mut *vc, (&l.k_conv, &l.v_conv));
+                    let (kc, vc, (kw, vw)) = (&mut kc, &mut vc, (&l.k_conv, &l.v_conv));
                     let (qs, rs, rproj) = (&l.q_clip, &l.rel_clip, &l.rel_proj);
                     let (e32, clips) = (extent as u32, (qk_clip, rel_clip));
                     k.vector.prep(
@@ -1153,8 +1207,9 @@ impl Memory {
                 let taps = taps.map_or(0..0, |p| 3 * stride + p.start..rows + stride);
                 let access = (m.pos.part(..), proj.part(..rows), proj.part(taps));
                 gpu.call(g, access, move |(pos, proj, taps)| -> Done {
-                    let (l, mut cache) = (&w.layers[ip], kv.caches[il][values as usize].borrow_mut());
-                    let cache = &mut *cache;
+                    let (l, (caches, at)) = (&w.layers[ip], kv.caches(il)?);
+                    let mut cache = caches.get(values as usize).ok_or("a cache past K and V")?.borrow_mut();
+                    let cache = &mut part_mut(&mut cache, at)?;
                     let conv = if values == 0 { &l.k_conv } else { &l.v_conv };
                     let first = pos.first().map_or(0, |&p| p as usize);
                     for (from, count, low) in runs(first, t, cap) {
@@ -1208,8 +1263,9 @@ impl Memory {
                 (m.qproj.part(sp), a0.part_mut(..), a1.part_mut(..), a2.part_mut(..), m.ml.part_mut(..)),
             );
             gpu.call(g, access, move |((pos, q, bias), (sink, mut a0, mut a1, mut a2, mut ml))| -> Done {
-                let [kc, vc] = &kv.caches[il];
+                let ([kc, vc], at) = kv.caches(il)?;
                 let (kc, vc) = (kc.borrow(), vc.borrow());
+                let (kc, vc) = (part(&kc, at.clone())?, part(&vc, at)?);
                 let (launches, _) = keys(pos.first().map_or(0, |&p| p as usize), cap, window);
                 for (row0, count, dist, chunk0) in launches {
                     if count == 0 {
@@ -1218,7 +1274,7 @@ impl Memory {
                     let g = grid([1, KV_HEADS, count.div_ceil(CHUNK)], [32, 4, 1]);
                     let at = [row0, count, dist, extent, chunk0].map(|x| x as u32);
                     let quads = (KV / 8) as u32;
-                    let (kc, vc) = (&*kc, &*vc);
+                    let (kc, vc) = (&kc, &vc);
                     k.attention.partials(
                         g, kc, vc, &q, &bias, &sink, &mut a0, &mut a1, &mut a2, &mut ml, quads, at[0], at[1], at[2],
                         at[3], at[4], scale,
@@ -1248,8 +1304,9 @@ impl Memory {
                     m.att.part_mut(..t * nh),
                 );
                 gpu.call(g, access, move |((pos, q, r, qp), mut out)| -> Done {
-                    let [kc, vc] = &kv.caches[il];
+                    let ([kc, vc], at) = kv.caches(il)?;
                     let (kc, vc) = (kc.borrow(), vc.borrow());
+                    let (kc, vc) = (part(&kc, at.clone())?, part(&vc, at)?);
                     let first = pos.first().map_or(0, |&p| p as usize);
                     let g = grid([KV_HEADS, t.div_ceil(16), 1], [4, 8, 1]);
                     let [first, cap, window, extent, pad] = [first, cap, window, extent, pad].map(|x| x as u32);
@@ -1259,8 +1316,8 @@ impl Memory {
                         &q,
                         &r,
                         &qp,
-                        &*kc,
-                        &*vc,
+                        &kc,
+                        &vc,
                         &w.layers[ip].profiles,
                         &mut out,
                         t32,
@@ -1279,11 +1336,39 @@ impl Memory {
             }
         }
         // The output's projection, and its convolution onto the stream: a visit that starts a block writes it to the
-        // row after its input's.
+        // row after its input's. Where the nodes hold the projection, each takes a token's rows as many as another, or
+        // a batch's tokens so, of the attention's output in page-locked memory, and the GPU takes their products back.
         let (k, w, ring) = (given.kernels.clone(), given.weights.clone(), if t == 1 { 0 } else { 3 });
-        gpu.call(g, (m.att.part(..t * nh), m.a.part_mut(ring * n..(ring + t) * n)), move |(x, mut y)| -> Done {
-            product(&k, &w.layers[ip].wo, &x, &mut y, t)
-        });
+        let at_nodes = given.wo.get(ip).ok_or("a layer past the projections")?;
+        if at_nodes.is_empty() {
+            gpu.call(g, (m.att.part(..t * nh), m.a.part_mut(ring * n..(ring + t) * n)), move |(x, mut y)| -> Done {
+                product(&k, &w.layers[ip].wo, &x, &mut y, t)
+            });
+        } else {
+            let c = given.cuda.clone();
+            gpu.call(g, (m.att.part(..t * nh), m.att_host.part_mut(..t * nh)), move |(x, mut y)| -> Done {
+                Ok(c.copy(&mut y, &x)?)
+            });
+            for (p, (&(place, threads), wo)) in cpus.iter().zip(at_nodes).enumerate() {
+                let (tokens, rows) = match t {
+                    1 => (0..1, node_rows(n, p, cpus.len())),
+                    _ => (share(t, p, cpus.len()), 0..n),
+                };
+                let wo = wo.clone();
+                let x = m.att_host.part(tokens.start * nh..tokens.end * nh);
+                let y = match t {
+                    1 => m.wo_host.part_mut(rows.clone()),
+                    _ => m.wo_host.part_mut(tokens.start * n..tokens.end * n),
+                };
+                place.call(g, (x, y), move |(x, y)| -> Done {
+                    Ok(wo.product(place.grid(1, threads), rows.clone(), x, y)?)
+                });
+            }
+            let c = given.cuda.clone();
+            gpu.call(g, (m.wo_host.part(..t * n), m.a.part_mut(ring * n..(ring + t) * n)), move |(x, mut y)| -> Done {
+                Ok(c.copy(&mut y, &x)?)
+            });
+        }
         let pscale = 1.0 / ((hp.n_conv + 1) as f32).sqrt();
         let (to, add) = if v.starts { (v.x + 1, 0) } else { (v.x, 1) };
         let ring = 2 * il * n * 4;
@@ -1764,12 +1849,16 @@ impl Memory {
                     let rows = "rows past the cache";
                     match back {
                         true => gpu.call(g, m.windows.part(kept), move |w| -> Done {
-                            let mut cache = kv.caches[il][values].borrow_mut();
-                            Ok(c.copy(&mut cache.part_mut(live.clone()).ok_or(rows)?, &w)?)
+                            let (caches, at) = kv.caches(il)?;
+                            let mut cache = caches.get(values).ok_or("a cache past K and V")?.borrow_mut();
+                            let live = at.start + live.start..at.start + live.end;
+                            Ok(c.copy(&mut cache.part_mut(live).ok_or(rows)?, &w)?)
                         }),
                         false => gpu.call(g, m.windows.part_mut(kept), move |mut w| -> Done {
-                            let cache = kv.caches[il][values].borrow();
-                            Ok(c.copy(&mut w, &cache.part(live.clone()).ok_or(rows)?)?)
+                            let (caches, at) = kv.caches(il)?;
+                            let cache = caches.get(values).ok_or("a cache past K and V")?.borrow();
+                            let live = at.start + live.start..at.start + live.end;
+                            Ok(c.copy(&mut w, &cache.part(live).ok_or(rows)?)?)
                         }),
                     }
                 }

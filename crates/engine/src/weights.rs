@@ -58,6 +58,7 @@ pub struct Layer {
     pub v_conv: Buffer<f32>,
     pub post_conv: Buffer<f32>,
     pub ffn_conv: Buffer<f32>,
+    /// The attention's output projection, where the GPU holds it: of no rows where the nodes do.
     pub wo: Dense,
     pub router: Dense,
     pub router_bias: Buffer<f32>,
@@ -141,11 +142,17 @@ impl Loader<'_> {
         self.cuda.upload(values).map_err(text)
     }
 
-    /// The attention's output projection of layer `i`, its columns in the order of the attention's output.
-    fn wo(&self, i: usize) -> Result<Dense> {
+    /// The attention's output projection of layer `i`, its columns in the order of the attention's output, as words.
+    pub fn wo(&self, i: usize) -> Result<Vec<u32>> {
         let (n, nh) = (self.hp.n_embd, HEADS * HEAD);
-        let wo: Vec<u16> = self.ck.bf16(&format!("model.llm.layers.{i}.attn.wo_ud.weight"), &[n, nh])?;
-        Ok(Dense { w: self.upload(&att_order(&wo, n))?, rows: n, k: nh, parts: std::iter::once(0..n).collect() })
+        Ok(att_order(&self.ck.bf16(&format!("model.llm.layers.{i}.attn.wo_ud.weight"), &[n, nh])?, n))
+    }
+
+    /// The BF16 matrix of rows of `k` values, of `words`, `[rows][k / 2]`: a [`Dense`] of no rows where it has none.
+    pub fn matrix(&self, mut words: Vec<u32>, k: usize) -> Result<Dense> {
+        let rows = words.len() / (k / 2);
+        words.resize(words.len().max(1), 0);
+        Ok(Dense { w: self.upload(&words)?, rows, k, parts: std::iter::once(0..rows).collect() })
     }
 
     /// Float tensor `name` of `shape` on the GPU.
@@ -169,12 +176,8 @@ impl Loader<'_> {
 
     /// The first rows of the vocabulary head, of `values`, `[rows][n]`: a [`Dense`] of no rows where it has none.
     pub fn head(&self, values: &[u16]) -> Result<Dense> {
-        let n = self.hp.n_embd;
-        let mut words: Vec<u32> =
-            values.as_chunks::<2>().0.iter().map(|&[a, b]| u32::from(a) | u32::from(b) << 16).collect();
-        let rows = words.len() / (n / 2);
-        words.resize(words.len().max(1), 0);
-        Ok(Dense { w: self.upload(&words)?, rows, k: n, parts: std::iter::once(0..rows).collect() })
+        let words = values.as_chunks::<2>().0.iter().map(|&[a, b]| u32::from(a) | u32::from(b) << 16).collect();
+        self.matrix(words, self.hp.n_embd)
     }
 
     /// The weights of a short convolution of `c` channels, `[c][4]` oldest first: of a conv1d's `[c][1][4]`, oldest
@@ -291,7 +294,7 @@ impl Loader<'_> {
             v_conv,
             post_conv: self.conv(&name("attn_sconv.weight"), n, false)?,
             ffn_conv: self.conv(&name("mlp_sconv.weight"), n, false)?,
-            wo: self.wo(i)?,
+            wo: self.matrix(vec![], HEADS * HEAD)?,
             router: self.dense(&[(name("mlp.gate.weight"), hp.n_expert)], n)?,
             router_bias: self.vector(&name("mlp.gate.bias"), &[hp.n_expert])?,
             q_clip: self.vector(&name("attn.q_l2_clip.scale"), &[HEADS, HEAD])?,

@@ -14,8 +14,8 @@ use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
 use kernite_graph_engine::{Node, nodes};
 
 use crate::experts::{self, Cached, Uses};
-use crate::shape::{self, EXPERTS, KEPT_CTX, T_MAX, WARP_ROWS};
-use crate::step::{Given, Kernels, Memory, Saved, Want, full_rows, head_part};
+use crate::shape::{self, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
+use crate::step::{Given, Kernels, Memory, Saved, Want, full_rows, node_rows};
 use crate::text;
 use crate::weights::Loader;
 
@@ -28,7 +28,7 @@ pub struct Options {
     /// The NUMA nodes whose cores and memory the engine takes, 1, 2, 4 or 8; the machine's, where none.
     pub nodes: Option<usize>,
     /// The bytes of the GPU's memory that the caches leave free; where none, a 32nd of what is free at the start,
-    /// 128 MiB to 512 MiB.
+    /// 64 MiB to 512 MiB.
     pub reserve: Option<usize>,
     /// The most experts of a layer that the cache holds; as many as the GPU's memory holds, where none.
     pub slots: Option<usize>,
@@ -36,14 +36,19 @@ pub struct Options {
     /// start: 512 from 11 GiB, 256 from 5 GiB, else 128. A step's memory is the experts' it is not: a smaller batch
     /// leaves more of them on the GPU, which outweighs its larger one's speed on all but the largest GPUs.
     pub batch: Option<usize>,
+    /// The layers, from the first, whose attention's output projection the GPU holds, the nodes holding the others';
+    /// where none, as many as leave room for the caches of K and V of [`KEPT_CTX`] tokens, or of the context where it
+    /// is shorter.
+    pub outputs: Option<usize>,
     /// The rows of the vocabulary head that the GPU holds, the nodes holding the others; where none, as many as leave
-    /// room for the caches of K and V of [`KEPT_CTX`] tokens, or of the context where it is shorter.
+    /// room besides the projections for the caches of K and V of [`KEPT_CTX`] tokens, or of the context where it is
+    /// shorter.
     pub head: Option<usize>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { ctx: 16384, nodes: None, reserve: None, slots: None, batch: None, head: None }
+        Options { ctx: 16384, nodes: None, reserve: None, slots: None, batch: None, outputs: None, head: None }
     }
 }
 
@@ -141,7 +146,7 @@ impl Engine {
             5.. => 256,
             _ => 128,
         });
-        let reserve = options.reserve.unwrap_or((free / 32).clamp(128 << 20, 512 << 20));
+        let reserve = options.reserve.unwrap_or((free / 32).clamp(64 << 20, 512 << 20));
         let kernels = Rc::new(Kernels::load(&cuda)?);
         let loader = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: batch };
         let mut weights = loader.weights()?;
@@ -169,12 +174,34 @@ impl Engine {
             let (format, factors) = experts::kind(&ck, &hp, i)?;
             cached.push(Cached::new(&cuda, &hp, format, &factors, (0..EXPERTS).collect())?);
         }
-        // The vocabulary head: the GPU takes as many of its rows as leave room for the caches of K and V of
-        // `KEPT_CTX` tokens, or of the context where it is shorter, and the nodes the others, as many each.
-        let (vocab, n) = (hp.n_vocab_padded, hp.n_embd);
+        // The attention's output projections and the vocabulary head: the GPU holds as much of them as leaves room for
+        // the caches of K and V of `KEPT_CTX` tokens, or of the context where it is shorter: the projections of the
+        // first layers, which a token reads twice, before the head's first rows, which it reads once. The nodes hold
+        // the others: each node the projections, and of the head as many rows as another.
+        let (vocab, n, nh, granule) = (hp.n_vocab_padded, hp.n_embd, HEADS * HEAD, cuda.granule().map_err(text)?);
         let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
         let keep = memory.growth(full_rows(options.ctx.min(KEPT_CTX), options.ctx));
-        let fits = options.head.unwrap_or(free.saturating_sub(keep) / (2 * n)) / WARP_ROWS * WARP_ROWS;
+        let (room, each) = (free.saturating_sub(keep), (n * nh * 2).next_multiple_of(granule));
+        let outputs = options.outputs.unwrap_or(room / each).min(hp.n_phys);
+        let room = room.saturating_sub(outputs * each) / granule * granule;
+        let mut wo = vec![];
+        for (i, layer) in weights.layers.iter_mut().enumerate() {
+            let words = loader.wo(i)?;
+            if i < outputs {
+                layer.wo = loader.matrix(words, nh)?;
+                wo.push(vec![]);
+                continue;
+            }
+            let values: Vec<u16> = words.iter().flat_map(|&w| [w as u16, (w >> 16) as u16]).collect();
+            let mut at_node = vec![];
+            for node in &nodes {
+                let mut near = node.zeros::<u16>(values.len()).map_err(text)?;
+                near.copy_from_slice(&values);
+                at_node.push(Arc::new(Matrix::new(near, nh)));
+            }
+            wo.push(at_node);
+        }
+        let fits = options.head.unwrap_or(room / (2 * n)) / WARP_ROWS * WARP_ROWS;
         // The nodes' rows are 16 at least each, and 128 where the memory chooses.
         let least = if options.head.is_some() { 16 } else { 128 } * nodes.len();
         let rows =
@@ -185,7 +212,7 @@ impl Engine {
         let mut head = vec![];
         if rows < vocab {
             for (p, node) in nodes.iter().enumerate() {
-                let at = head_part(vocab - rows, p, nodes.len());
+                let at = node_rows(vocab - rows, p, nodes.len());
                 let part = past.get(at.start * n..at.end * n).ok_or("a node past the head's rows")?;
                 let mut near = node.zeros::<u16>(part.len()).map_err(text)?;
                 near.copy_from_slice(part);
@@ -198,8 +225,7 @@ impl Engine {
         if ctx < options.ctx.min(batch) {
             return Err(format!("the GPU's memory left holds the caches of a sequence of {ctx} tokens, under a batch"));
         }
-        let (most, mut at_nodes, granule) = (options.slots.unwrap_or(EXPERTS).min(EXPERTS), vec![], cuda.granule());
-        let granule = granule.map_err(text)?;
+        let (most, mut at_nodes) = (options.slots.unwrap_or(EXPERTS).min(EXPERTS), vec![]);
         for (i, cache) in cached.iter_mut().enumerate() {
             let layer = experts::read(&ck, &hp, i)?;
             let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
@@ -217,6 +243,7 @@ impl Engine {
             cached: Rc::new(cached),
             at_nodes,
             head,
+            wo,
             embed: Arc::new(embed),
             uses: Arc::new(Uses::new(hp.n_phys)),
         };

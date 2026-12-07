@@ -1,12 +1,14 @@
-//! BF16 matrices of which a node holds rows: the vocabulary head's that the GPU's memory has no room for. A row is `k`
-//! values, a multiple of 32, as the checkpoint keeps them: a BF16 is the high half of its float.
+//! BF16 matrices that a node holds where the GPU's memory has no room for them: rows of the vocabulary head, and the
+//! attention's output projections. A row is `k` values, a multiple of 32: a BF16 is the high half of its float.
 
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 
 use kernite_cpu::{Error, Grid, Items, Rows, launch};
 
-/// The rows that a thread takes at a time.
+/// The rows that a thread takes at a time, of a single input of many rows; of a batch, whose inputs each read them
+/// from the core's cache, and of fewer rows, which the threads share more evenly so, [`SMALL_TILE`].
 const TILE: usize = 64;
+const SMALL_TILE: usize = 16;
 
 /// Rows of a BF16 matrix, `[rows][k]`, in memory `M`.
 pub struct Matrix<M> {
@@ -26,21 +28,27 @@ impl<M: Deref<Target = [u16]> + Sync> Matrix<M> {
         self.w.len() / self.k
     }
 
-    /// `y[r]`, row `r` times `x`, of each row, on the threads of `grid`, each taking [`TILE`] rows at a time.
-    pub fn product(&self, grid: Grid<'_>, x: &[f32], y: &mut [f32]) -> Result<(), Error> {
-        let (rows, k) = (self.rows(), self.k);
+    /// `y[j][r]`, row `rows.start + r` times input `j` of `x`, `[t][k]`, of each of its rows `rows`, `y` being
+    /// `[t][rows.len()]`, on the threads of `grid`, each taking [`TILE`] rows at a time or [`SMALL_TILE`].
+    pub fn product(&self, grid: Grid<'_>, rows: Range<usize>, x: &[f32], y: &mut [f32]) -> Result<(), Error> {
+        let (k, width) = (self.k, rows.len());
+        let t = x.len() / k;
         assert!(
-            x.len() == k && y.len() == rows,
-            "{rows} rows of {k} values, not {} values and {} rows",
+            x.len() == t * k && y.len() == t * width && rows.end <= self.rows(),
+            "rows {rows:?} of {} of {k} values, not {} values and {} products",
+            self.rows(),
             x.len(),
             y.len()
         );
-        let items = Items::new(rows.div_ceil(TILE), Rows::new(y, rows).by_tiles(1, TILE));
+        let tile = if t == 1 && width >= 64 * TILE { TILE } else { SMALL_TILE };
+        let items = Items::new(width.div_ceil(tile), Rows::new(y, width).by_tiles(t, tile));
         launch(grid, |_| {
             for (_, mut tile) in &items {
                 let at = tile.columns();
-                let w = self.w.get(at.start * k..at.end * k).unwrap_or_default();
-                kernels::rows(w, x, tile.row_mut(0).unwrap_or_default());
+                let w = self.w.get((rows.start + at.start) * k..(rows.start + at.end) * k).unwrap_or_default();
+                for (j, x) in x.chunks_exact(k).enumerate() {
+                    kernels::rows(w, x, tile.row_mut(j).unwrap_or_default());
+                }
             }
         })
     }
@@ -127,13 +135,18 @@ mod tests {
             (0..rows * k).map(|_| (((next() % 512) as f32 / 128.0 - 2.0).to_bits() >> 16) as u16).collect();
         let x: Vec<f32> = (0..k).map(|_| (next() % 1000) as f32 / 500.0 - 1.0).collect();
         let m = Matrix::new(w.clone(), k);
-        let mut y = vec![0.0; rows];
         let grid = Grid::new(1, 3).spin(Duration::from_millis(1));
-        m.product(grid, &x, &mut y).unwrap();
-        for (r, &got) in y.iter().enumerate() {
-            let want: f64 =
-                w[r * k..(r + 1) * k].iter().zip(&x).map(|(&w, &x)| f64::from(value(w)) * f64::from(x)).sum();
-            assert!((f64::from(got) - want).abs() <= 1e-4 * want.abs().max(1.0), "row {r}: {got} for {want}");
+        // A single input of all the rows, and three of some.
+        for (t, at) in [(1, 0..rows), (3, 37..291)] {
+            let x: Vec<f32> = (0..t * k).map(|i| x[(i * 7) % k] * if i < k { 1.0 } else { -0.5 }).collect();
+            let mut y = vec![0.0; t * at.len()];
+            m.product(grid, at.clone(), &x, &mut y).unwrap();
+            for (i, &got) in y.iter().enumerate() {
+                let (x, r) = (&x[i / at.len() * k..][..k], at.start + i % at.len());
+                let want: f64 =
+                    w[r * k..(r + 1) * k].iter().zip(x).map(|(&w, &x)| f64::from(value(w)) * f64::from(x)).sum();
+                assert!((f64::from(got) - want).abs() <= 1e-4 * want.abs().max(1.0), "{t}, row {r}: {got} for {want}");
+            }
         }
     }
 }
