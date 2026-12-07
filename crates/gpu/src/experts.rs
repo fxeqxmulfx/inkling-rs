@@ -40,6 +40,9 @@ pub mod kernels {
     /// and their sigmoids over the 8's sum, times `scale`, into `wts`. Each into `ids_h` and `wts_h` too, and the
     /// token's input to the experts, `x`, `quads` runs of 4 floats, into `x_h`: memory that the host reads, for the
     /// experts that the CPUs have.
+    ///
+    /// A thread counts the keys before its own, and then finds the expert of its rank, 4 words of shared memory a load,
+    /// in code with no loop, so that its loads do not wait for each other; the first 8 lanes trade the 8's sigmoids.
     pub extern "ptx-kernel" fn route(
         logits: *const f32,
         bias: *const f32,
@@ -53,10 +56,10 @@ pub mod kernels {
         quads: u32,
         scale: f32,
     ) {
-        // Keys at 0, sigmoids at 512, ranks at 1024, indexes at 1536, the 8's sigmoids at 2048.
-        let words: shared<[u32; 520]>;
-        let (t, token, e, j, rank, id, base, mine): (u32, u32, u32, u32, u32, u32, u32, u32);
-        let (l, b, sig, key, other, s, sum): (f32, f32, f32, f32, f32, f32, f32);
+        // Keys at 0, sigmoids at 512, ranks at 1024.
+        let words: shared<[u32; 384], 16>;
+        let (t, token, e, rank, id, base, mine): (u32, u32, u32, u32, u32, u32, u32);
+        let (l, b, sig, key, s, sum, got): (f32, f32, f32, f32, f32, f32, f32);
         let (past, inside, more, tie): (pred, pred, pred, pred);
         let at: u64;
         mov.u32(t, tid.x);
@@ -105,70 +108,54 @@ pub mod kernels {
         }
         st.shared.f32([mine], key);
         st.shared.f32([mine + 512], sig);
-        st.shared.u32([mine + 1536], t);
         label(keyed);
         bar.sync(0);
-        // The rank of the thread's expert: how many come before it.
-        mov.u32(rank, 0);
-        mov.u32(j, 0);
-        label(ranking);
-        setp.ge.u32(past, j, 128);
+        // The rank of the thread's expert: how many come before it, greater, or equal and of a lower index.
+        let ranks: [u32; 4];
+        for u in 0..4 {
+            mov.u32(ranks[u], 0);
+        }
+        for j in 0..32 {
+            let other: [f32; 4];
+            ld.shared.v4.f32((other[0], other[1], other[2], other[3]), [base + 16 * j as u32]);
+            for u in 0..4 {
+                setp.gt.f32(more, other[u], key);
+                setp.gt.u32(tie, t, (4 * j + u) as u32);
+                setp.eq.and.f32(tie, other[u], key, tie);
+                or.pred(more, more, tie);
+                if more {
+                    add.u32(ranks[u], ranks[u], 1);
+                }
+            }
+        }
+        add.u32(rank, ranks[0], ranks[1]);
+        add.u32(rank, rank, ranks[2]);
+        add.u32(rank, rank, ranks[3]);
+        setp.ge.u32(past, t, 128);
         if past {
             bra(ranked);
         }
-        mad.lo.u32(e, j, 4, base);
-        ld.shared.f32(other, [e]);
-        setp.gt.f32(more, other, key);
-        setp.lt.u32(tie, j, t);
-        setp.eq.and.f32(tie, other, key, tie);
-        or.pred(more, more, tie);
-        if more {
-            add.u32(rank, rank, 1);
-        }
-        add.u32(j, j, 1);
-        bra(ranking);
+        st.shared.u32([mine + 1024], rank);
         label(ranked);
         bar.sync(0);
-        setp.ge.u32(past, t, 128);
-        if past {
-            bra(stored);
-        }
-        st.shared.u32([mine + 1024], rank);
-        label(stored);
-        bar.sync(0);
-        // The expert of the thread's rank.
+        // The expert of the thread's rank, and its sigmoid.
         mov.u32(id, 0);
         mov.f32(s, 0.0);
-        mov.u32(j, 0);
-        label(finding);
-        setp.ge.u32(past, j, 128);
-        if past {
-            bra(found);
+        for j in 0..32 {
+            let (ranked, sigs): ([u32; 4], [f32; 4]);
+            ld.shared.v4.u32((ranked[0], ranked[1], ranked[2], ranked[3]), [base + 1024 + 16 * j as u32]);
+            ld.shared.v4.f32((sigs[0], sigs[1], sigs[2], sigs[3]), [base + 512 + 16 * j as u32]);
+            for u in 0..4 {
+                setp.eq.u32(more, ranked[u], t);
+                selp.u32(id, (4 * j + u) as u32, id, more);
+                selp.f32(s, sigs[u], s, more);
+            }
         }
-        mad.lo.u32(e, j, 4, base);
-        ld.shared.u32(rank, [e + 1024]);
-        setp.eq.u32(more, rank, t);
-        if more {
-            ld.shared.u32(id, [e + 1536]);
-        }
-        if more {
-            ld.shared.f32(s, [e + 512]);
-        }
-        add.u32(j, j, 1);
-        bra(finding);
-        label(found);
-        bar.sync(0);
-        setp.ge.u32(past, t, 8);
-        if past {
-            bra(chosen);
-        }
-        st.shared.f32([mine + 2048], s);
-        label(chosen);
-        bar.sync(0);
-        mov.f32(sum, 0.0);
-        for k in 0..8 {
-            ld.shared.f32(other, [base + 2048 + 4 * k]);
-            add.rn.f32(sum, sum, other);
+        // The 8's sum, which lanes 0 to 7 have, each its rank's.
+        mov.f32(sum, s);
+        for apart in [1u32, 2, 4] {
+            shfl.sync.bfly.b32(got, sum, apart, 31, 0xffffffff);
+            add.rn.f32(sum, sum, got);
         }
         add.rn.f32(sum, sum, 1e-20);
         div.rn.f32(s, s, sum);
