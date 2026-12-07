@@ -122,6 +122,13 @@ fn visits(hp: &Hp) -> Result<(Vec<Visit>, usize, usize)> {
     Ok((out, rows, x))
 }
 
+/// The threads of a block of `nvfp4`: a warp is 8 along x by 4 along y, which share its 8 rows as `nvfp4` says, and the
+/// block's warps are along z.
+const NVFP4_THREADS: [usize; 3] = [8, 4, EXPERT_ROWS / 8];
+
+/// The threads of a block of `mxfp8`: 16 along a warp's runs, its halves along y, its warps along z.
+const MXFP8_THREADS: [usize; 3] = [16, 2, EXPERT_ROWS / 8];
+
 /// A grid of the GPU's.
 fn grid(blocks: [usize; 3], threads: [usize; 3]) -> Grid {
     Grid { blocks: blocks.map(|b| b as u32), threads: threads.map(|t| t as u32), shared: 0 }
@@ -1271,11 +1278,11 @@ impl Memory {
             gpu.call(g, (m.ids.part(..USED), m.xn.part(..n), m.act.part_mut(..)), move |(ids, x, mut act)| -> Done {
                 let c = &e[ip];
                 let (rows, blocks) = (2 * nff, 2 * nff / EXPERT_ROWS);
-                let g = grid([1, 1, USED * blocks], [16, 2, EXPERT_ROWS / 8]);
+                let g = |threads| grid([1, 1, USED * blocks], threads);
                 let [rows, k32, slots, blocks, outs] = [rows, n / 32, c.slots, blocks, nff].map(|x| x as u32);
                 match &c.gate_up {
                     Bank::Nvfp4(codes, scales) => k.experts.nvfp4::<1>(
-                        g,
+                        g(NVFP4_THREADS),
                         codes,
                         scales,
                         &c.factors[0],
@@ -1293,7 +1300,21 @@ impl Memory {
                         lb,
                     )?,
                     Bank::Mxfp8(codes, scales) => k.experts.mxfp8::<1>(
-                        g, codes, scales, &ids, &c.table, &x, &mut act, rows, k32, slots, 0, blocks, outs, beta, lb,
+                        g(MXFP8_THREADS),
+                        codes,
+                        scales,
+                        &ids,
+                        &c.table,
+                        &x,
+                        &mut act,
+                        rows,
+                        k32,
+                        slots,
+                        0,
+                        blocks,
+                        outs,
+                        beta,
+                        lb,
                     )?,
                 }
                 Ok(())
@@ -1302,11 +1323,11 @@ impl Memory {
             gpu.call(g, (m.ids.part(..USED), m.act.part(..), m.y.part_mut(..)), move |(ids, act, mut y)| -> Done {
                 let c = &e[ip];
                 let blocks = n / EXPERT_ROWS;
-                let g = grid([1, 1, USED * blocks], [16, 2, EXPERT_ROWS / 8]);
+                let g = |threads| grid([1, 1, USED * blocks], threads);
                 let [rows, k32, slots, blocks, outs] = [n, nff / 32, c.slots, blocks, n].map(|x| x as u32);
                 match &c.down {
                     Bank::Nvfp4(codes, scales) => k.experts.nvfp4::<0>(
-                        g,
+                        g(NVFP4_THREADS),
                         codes,
                         scales,
                         &c.factors[1],
@@ -1324,7 +1345,21 @@ impl Memory {
                         lb,
                     )?,
                     Bank::Mxfp8(codes, scales) => k.experts.mxfp8::<0>(
-                        g, codes, scales, &ids, &c.table, &act, &mut y, rows, k32, slots, k32, blocks, outs, beta, lb,
+                        g(MXFP8_THREADS),
+                        codes,
+                        scales,
+                        &ids,
+                        &c.table,
+                        &act,
+                        &mut y,
+                        rows,
+                        k32,
+                        slots,
+                        k32,
+                        blocks,
+                        outs,
+                        beta,
+                        lb,
                     )?,
                 }
                 Ok(())
