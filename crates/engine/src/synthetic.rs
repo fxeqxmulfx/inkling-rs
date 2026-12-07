@@ -518,6 +518,38 @@ mod tests {
         }
     }
 
+    /// The experts that the routing chooses come into the cache, which holds others at first, in rounds as tokens are
+    /// decoded, read from the checkpoint into the slots of those it does not choose: the logits are the reference's
+    /// all the while. The router of each layer chooses the same experts for every token. It runs where a GPU is.
+    #[test]
+    fn the_experts_chosen_come_into_the_cache_and_the_logits_stay_the_references() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(3);
+        let dir = Scratch::new("swaps");
+        s.write(&dir.0).unwrap();
+        let tokens: Vec<u32> = (0..80).map(|i| (i * 13 % 50) as u32).collect();
+        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 128);
+        let options = Options { ctx: 128, nodes: Some(2), slots: Some(USED), ..Options::default() };
+        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        let chosen = |i: usize, e: usize| (e + 5 * i).is_multiple_of(16);
+        assert!(engine.held().iter().all(|held| held.iter().filter(|&&h| h).count() == USED));
+        for (k, &t) in tokens.iter().enumerate() {
+            let (got, want) = match k {
+                0 => (engine.feed(&[t], &mut |_, _| {}).unwrap().0, reference.feed(&[t], &mut |_, _| {}).unwrap().0),
+                _ => (engine.decode(t).unwrap(), reference.decode(t).unwrap()),
+            };
+            let (worst, most) = apart(&got, &want);
+            assert!(worst <= 1e-2 * most.max(1.0), "logits {k}: {worst} apart");
+        }
+        for (i, held) in engine.held().iter().enumerate() {
+            let wanted: Vec<bool> = (0..held.len()).map(|e| chosen(i, e)).collect();
+            assert_eq!(held, &wanted, "the experts of layer {i} that the cache holds");
+        }
+    }
+
     /// The reference's decoder goes back as it starts again: its script's logits are those of the same tokens fed
     /// to a new sequence.
     #[test]

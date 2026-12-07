@@ -69,7 +69,11 @@ pub struct Engine {
 }
 
 /// The tokens after which the cache of experts takes the most used that it does not hold.
-const SWAP_EVERY: usize = 64;
+const SWAP_EVERY: usize = 32;
+
+/// The experts of a layer that the cache takes then at most: a round's reads and copies, of each layer at once, take
+/// some milliseconds, and a cache that starts cold holds most of what is used within some hundreds of tokens.
+const SWAPS: usize = 4;
 
 /// The times it does that after which each count of the experts' use is halved: of each 4096 tokens.
 const HALVE_EVERY: usize = 4096 / SWAP_EVERY;
@@ -188,12 +192,10 @@ impl Engine {
     }
 
     /// Puts in each layer's cache the most used experts that it does not hold, read from the checkpoint, in the slots
-    /// of the least used it holds, as [`Cached::swaps`] chooses them: one for each 64 tokens since the last time, 4 at
-    /// most, so that a prompt's batch, after which the GPU waits for the reads, takes a few.
+    /// of the least used it holds, as [`Cached::swaps`] chooses them, [`SWAPS`] at most.
     fn swap(&mut self) -> Result<()> {
-        let most = (self.since / SWAP_EVERY).clamp(1, 4);
         let uses = &self.given.uses;
-        let swaps: Vec<_> = self.given.cached.iter().enumerate().map(|(i, c)| c.swaps(&uses.of(i), most)).collect();
+        let swaps: Vec<_> = self.given.cached.iter().enumerate().map(|(i, c)| c.swaps(&uses.of(i), SWAPS)).collect();
         (self.since, self.rounds) = (0, self.rounds + 1);
         if self.rounds.is_multiple_of(HALVE_EVERY) {
             uses.halve();
@@ -221,6 +223,12 @@ impl Engine {
     /// Of the experts the routing chose since the engine was made, how many, and how many the GPU's cache held.
     pub fn hits(&self) -> (u64, u64) {
         self.given.uses.hits()
+    }
+
+    /// Whether the GPU's cache holds each expert of each layer.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> Vec<Vec<bool>> {
+        self.given.cached.iter().map(|c| c.held.iter().map(|&slot| slot != experts::NONE).collect()).collect()
     }
 
     /// Makes the caches of full attention `rows` rows each, with the sequence's positions where they were, and the
