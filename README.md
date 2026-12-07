@@ -16,9 +16,11 @@ the README gave; its own are to be measured.
 ## Requirements
 
 - Linux on x86-64 with AVX2 and FMA: each CPU kernel checks them where it is called.
-- An NVIDIA GPU, Ampere (`sm_86`) or Blackwell (`sm_120`), and its driver. The engine is built for one of the two:
-  the kernels of a decode step, which wait for memory, are the same for both, and those of the tensor cores are each
-  one's own. The kernels are PTX built with the crate, ISA 7.0 at most: no CUDA toolkit is needed.
+- An NVIDIA GPU, Ampere (`sm_86`) or Blackwell (`sm_120`), and its driver. The engine is built for one of the two,
+  which differ in the experts' FP4: Blackwell's kernels decode it by the instruction for it, Ampere's by arithmetic,
+  and the driver runs Ampere's on Ada and Hopper too. The kernels are PTX built with the crate, ISA 7.0 at most: no
+  CUDA toolkit is needed. The GPU holds the dense weights, 2.2 GiB, beside the driver's 0.2: 4 GB at least. Its
+  other memory is the caches of K and V, which a longer sequence takes more of, and the experts'.
 - RAM for the experts: the NUMA nodes hold all of them, 14.6 GiB, each node a part of each expert in its own memory.
 - Rust through rustup: `rust-toolchain.toml` pins 1.100.0, which kernite needs.
 - kernite as its `sm120` branch has it, which is not published yet: `[workspace.dependencies]` in `Cargo.toml` points at
@@ -37,7 +39,8 @@ tools/fetch-ui.sh           # llama.cpp's chat UI, into ./ui (optional)
 ```
 
 Open http://127.0.0.1:8080 to chat. `run-inkling-rs.sh` reads `MODEL` (the checkpoint's directory), `CTX` (131072),
-`PORT`, `HOST`, `GPU` (`blackwell`, or `ampere`: the GPUs the build is for) and `MEM_MAX` (20G). The server runs in a
+`PORT`, `HOST`, `GPU` (`blackwell`, or `ampere`: the GPUs the build is for, by the GPU's compute capability where it
+is not set) and `MEM_MAX` (20G). The server runs in a
 systemd scope of its own, with that memory limit and no swap. If memory runs out, the server stops, not the terminal it
 was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the limit off. The script passes its arguments
 on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below).

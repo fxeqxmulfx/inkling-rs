@@ -4,7 +4,8 @@
 # Usage:  ./run-inkling-rs.sh [extra args...]
 # Env:    MODEL (~/models/thinkingmachines/Inkling-2-Mini: the safetensors checkpoint, tools/fetch-safetensors.sh)
 #         CTX (131072)  PORT (8080)  HOST (127.0.0.1)
-#         GPU (blackwell)  the GPUs the kernels are built for: blackwell (sm_120) or ampere (sm_86)
+#         GPU  the GPUs the kernels are built for: blackwell (sm_120 and sm_121) or ampere (sm_80 to sm_90, which
+#              take Ampere's kernels); by the first GPU's compute capability where it is not set
 #         MEM_MAX (20G)  the server's memory limit: it runs in a systemd scope of its own with this MemoryMax and no
 #                        swap, so that running out of memory stops the server, not the terminal it was started from.
 #                        MEM_MAX= runs it without a limit.
@@ -19,8 +20,19 @@ if [[ ! -f "$MODEL/config.json" ]]; then
   echo "  tools/fetch-safetensors.sh" >&2
   exit 1
 fi
+if [[ -z ${GPU:-} ]]; then
+  cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 || true)
+  case "${cap%%.*}" in
+    12) GPU=blackwell ;;
+    8 | 9) GPU=ampere ;;
+    *)
+      echo "no GPU the engine is built for (compute capability '${cap:-none}'): Ampere or later; set GPU= to choose" >&2
+      exit 1
+      ;;
+  esac
+fi
 # rebuild if the sources changed (a no-op otherwise); CPU features are detected at run time
-cargo build --release -q -p ik-server --bin inkling-server --no-default-features --features "${GPU:-blackwell}"
+cargo build --release -q -p ik-server --bin inkling-server --no-default-features --features "$GPU"
 # the browser UI: llama.cpp's chat app in ./ui (tools/fetch-ui.sh downloads it); API only without it
 UI_ARGS=()
 if [[ -f ui/index.html ]]; then UI_ARGS=(--ui "$PWD/ui"); fi
