@@ -87,13 +87,22 @@ struct Places {
     nodes: Vec<Node>,
 }
 
-/// The places of `N` nodes. The thread that runs the graph takes a spare CPU of the last node, where it has one.
+/// The places of `N` nodes. The thread that runs the graph takes a core of the last node, where it has two at least.
 fn places<const N: usize>() -> Result<Places> {
     // A thread starts on the CPUs of the thread that starts it: a launch on no CPU in particular takes this one off the
     // spare CPU that an engine before may have left it on, for the places' threads to start where they are put.
     kernite_cpu::launch(kernite_cpu::Grid::new(1, 1), |_| ()).map_err(text)?;
     let mut nodes = nodes::<N>().map_err(text)?;
-    let spare = nodes.last_mut().and_then(Node::spare);
+    // A core of its own, where the node has another: a thread of the node's that spins on the core's other hyperthread
+    // would slow the launches of this one, which the GPU waits for.
+    let spare = nodes.last_mut().and_then(|node| {
+        let cores = node.cpus().len();
+        let cpu = node.spare()?;
+        match node.cpus().len() < cores {
+            true => Some(cpu),
+            false => node.spare().or(Some(cpu)),
+        }
+    });
     let e = kernite_graph_engine::Engine::on(nodes, kernite_cpu::SPIN).map_err(text)?;
     if let Some(cpu) = spare {
         kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ()).map_err(text)?;
