@@ -50,6 +50,7 @@ fn main() -> Result<(), String> {
         reserve: given("--reserve")?.map(|mib| mib << 20),
         batch: given("--batch")?,
         outputs: None,
+        qkv: None,
         head: None,
     };
     let ui = arg(&a, "--ui").map(PathBuf::from);

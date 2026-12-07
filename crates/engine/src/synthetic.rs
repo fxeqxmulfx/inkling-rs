@@ -477,16 +477,20 @@ mod tests {
             let dir = Scratch::new("engine");
             s.write(&dir.0).unwrap();
             let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 64));
-            let cases = [(1, None, None, None), (2, Some(0), Some(0), Some(0)), (2, Some(40), Some(1), Some(32))];
-            for (nodes, slots, outputs, head) in cases {
-                let options = Options { ctx: 64, nodes: Some(nodes), slots, outputs, head, ..Options::default() };
+            let cases = [
+                (1, None, [None, None, None]),
+                (2, Some(0), [Some(0), Some(0), Some(0)]),
+                (2, Some(40), [Some(1), Some(2), Some(32)]),
+            ];
+            for (nodes, slots, [outputs, qkv, head]) in cases {
+                let options = Options { ctx: 64, nodes: Some(nodes), slots, outputs, qkv, head, ..Options::default() };
                 let got = script(&mut Engine::load(&dir.0, &options).unwrap());
                 for (k, (got, want)) in got.iter().zip(&want).enumerate() {
                     let (worst, most) = apart(got, want);
                     assert!(
                         worst <= close * most.max(1.0),
-                        "{nodes} nodes, {slots:?} slots, {outputs:?} projections, {head:?} rows of the head, logits \
-                         {k}: {worst} apart"
+                        "{nodes} nodes, {slots:?} slots, {outputs:?} output and {qkv:?} q, k and v projections, \
+                         {head:?} rows of the head, logits {k}: {worst} apart"
                     );
                 }
             }
@@ -520,6 +524,7 @@ mod tests {
             slots,
             batch: Some(512),
             outputs: None,
+            qkv: None,
             head: None,
         };
         let free = || cuda.memory().unwrap().0;

@@ -71,7 +71,9 @@ pub struct Given {
     pub at_nodes: Vec<Vec<Arc<Experts<Near<u8>>>>>,
     /// The rows of the vocabulary head past the GPU's, a part at each node, none where the GPU has them all.
     pub head: Vec<Arc<Matrix<Near<u16>>>>,
-    /// Of each layer, the attention's output projection at each node: none where the GPU has it.
+    /// Of each layer, the attention's q, k and v projections at each node, as its `qkv` has their rows, and its output
+    /// projection: none where the GPU has them.
+    pub qkv: Vec<Vec<Arc<Matrix<Near<u16>>>>>,
     pub wo: Vec<Vec<Arc<Matrix<Near<u16>>>>>,
     /// The embedding, BF16 `[vocab][n]`, which the host has.
     pub embed: Arc<Vec<u16>>,
@@ -505,6 +507,11 @@ pub struct Memory {
     /// The last token's output normed, which the nodes' rows of the vocabulary head take, and their logits.
     head_x: Mem<Common<f32>>,
     head_y: Mem<Common<f32>>,
+    /// The attention's inputs normed, which the nodes' q, k and v projections take, and their products.
+    normed_host: Mem<Common<f32>>,
+    q_host: Mem<Common<f32>>,
+    k_host: Mem<Common<f32>>,
+    v_host: Mem<Common<f32>>,
     /// The attention's output, which the nodes' output projections take, and their products.
     att_host: Mem<Common<f32>>,
     wo_host: Mem<Common<f32>>,
@@ -649,6 +656,10 @@ impl Memory {
             logits_host: common(g, cuda, hp.n_vocab_padded)?,
             head_x: common(g, cuda, n)?,
             head_y: common(g, cuda, hp.n_vocab_padded)?,
+            normed_host: common(g, cuda, 3 * b * n)?,
+            q_host: common(g, cuda, b * qrows)?,
+            k_host: common(g, cuda, b * kvrows)?,
+            v_host: common(g, cuda, b * kvrows)?,
             att_host: common(g, cuda, b * nh)?,
             wo_host: common(g, cuda, b * n)?,
             best_host: common(g, cuda, 1)?,
@@ -1003,7 +1014,8 @@ impl Memory {
                 inputs = [0, 1, 2].map(Input::Ctl);
             }
             let nin = if swa && !lp { 1 } else { 3 };
-            if t == 1 {
+            let at_nodes = given.qkv.get(ip).ok_or("a layer past the projections")?;
+            if t == 1 && at_nodes.is_empty() {
                 // A token's projections at once, each of its own input, which it norms.
                 let (x, apart) = inputs_of(&m.stack, &m.ins, &m.ctl, tn, inputs)?;
                 let (k, w, all) = (given.kernels.clone(), given.weights.clone(), l.qkv.rows);
@@ -1024,8 +1036,11 @@ impl Memory {
                         Ok(k.vector.rms_norm(norms(t), &x, &norm, &mut y, n32, t32, n32, eps)?)
                     });
                 }
+                if !at_nodes.is_empty() {
+                    m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, t)?;
+                }
                 let projections = [(0, l.q.rows), (1.min(nin - 1), l.k.rows), (2.min(nin - 1), l.v.rows)];
-                for (which, (j, rows)) in projections.into_iter().enumerate() {
+                for (which, (j, rows)) in projections.into_iter().enumerate().filter(|_| at_nodes.is_empty()) {
                     let (k, w) = (given.kernels.clone(), given.weights.clone());
                     let y = match which {
                         0 => m.qproj.part_mut(..t * rows),
@@ -1385,6 +1400,63 @@ impl Memory {
         gpu.call(g, access, move |(a, mut ring, mut x)| -> Done {
             Ok(k.vector.conv_res(each(n, 1), &a, &w.layers[ip].post_conv, &mut ring, &mut x, n32, pscale, add)?)
         });
+        Ok(())
+    }
+
+    /// The q, k and v projections of layer `ip`, at the nodes, of the `nin` inputs of `t` tokens in `normed`, which the
+    /// GPU copies to page-locked memory: of a token each node takes rows of each projection as many as another, of a
+    /// batch its tokens so, in one launch. The GPU takes their products back, of a token to `qproj` one after another
+    /// as the layer's `qkv` has their rows, of a batch q's to `qproj`, and k's and v's after the rows of their rings.
+    #[allow(clippy::too_many_arguments)]
+    fn qkv_at_nodes(
+        &mut self,
+        g: &mut Graph<'static>,
+        given: &Given,
+        gpu: QueuePlace<Gpu>,
+        cpus: &[(CpuPlace, usize)],
+        ip: usize,
+        nin: usize,
+        t: usize,
+    ) -> Result<()> {
+        let m = self;
+        let (n, l) = (given.hp.n_embd, &given.weights.layers[ip]);
+        let tn = t * n;
+        let c = given.cuda.clone();
+        gpu.call(g, (m.normed.part(..nin * tn), m.normed_host.part_mut(..nin * tn)), move |(x, mut y)| -> Done {
+            Ok(c.copy(&mut y, &x)?)
+        });
+        let (ats, inputs) = ([&l.q.at, &l.k.at, &l.v.at].map(Range::clone), [0, 1.min(nin - 1), 2.min(nin - 1)]);
+        let copies = given.qkv.get(ip).ok_or("a layer past the projections")?;
+        for (p, (&(place, threads), qkv)) in cpus.iter().zip(copies).enumerate() {
+            let tokens = if t == 1 { 0..1 } else { share(t, p, cpus.len()) };
+            // Each projection's rows that the node takes, and where its products go.
+            let [rq, rk, rv] = ats.clone().map(|at| match t {
+                1 => {
+                    let r = node_rows(at.len(), p, cpus.len());
+                    (at.start + r.start..at.start + r.end, r)
+                }
+                _ => (at.clone(), tokens.start * at.len()..tokens.end * at.len()),
+            });
+            let ys = (m.q_host.part_mut(rq.1), m.k_host.part_mut(rk.1), m.v_host.part_mut(rv.1));
+            let (qkv, rows) = (qkv.clone(), [rq.0, rk.0, rv.0]);
+            place.call(g, (m.normed_host.part(..nin * tn), ys), move |(x, (yq, yk, yv))| -> Done {
+                let x = |j: usize| x.get(j * tn + tokens.start * n..j * tn + tokens.end * n).ok_or("an input past");
+                let [rq, rk, rv] = rows.clone();
+                let jobs = [(rq, x(inputs[0])?, yq), (rk, x(inputs[1])?, yk), (rv, x(inputs[2])?, yv)];
+                Ok(qkv.products(place.grid(1, threads), jobs)?)
+            });
+        }
+        let ends = [&m.q_host, &m.k_host, &m.v_host];
+        for (which, (from, at)) in ends.into_iter().zip(ats).enumerate() {
+            let (rows, c) = (at.len(), given.cuda.clone());
+            let to = match (t, which) {
+                (1, _) => m.qproj.part_mut(at),
+                (_, 0) => m.qproj.part_mut(..t * rows),
+                (_, 1) => m.kproj.part_mut(3 * rows..(3 + t) * rows),
+                _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
+            };
+            gpu.call(g, (from.part(..t * rows), to), move |(x, mut y)| -> Done { Ok(c.copy(&mut y, &x)?) });
+        }
         Ok(())
     }
 

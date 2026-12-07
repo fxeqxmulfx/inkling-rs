@@ -1,5 +1,5 @@
 //! Prefill and decode speed: `ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N]
-//! [--slots N] [--nodes N] [--outputs N] [--head N]`. The prompt is a chat's question, or the first `--depth` tokens of `--text`; the
+//! [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N]`. The prompt is a chat's question, or the first `--depth` tokens of `--text`; the
 //! engine prefills it, then decodes `n_gen` tokens (128), the most likely each time, and says the speed and the share
 //! of the routing's experts that the GPU's cache held every 32 tokens. Its last line, `decode: .. = X t/s`, is what
 //! `tools/ab.sh` reads.
@@ -23,7 +23,7 @@ fn rate((chosen0, held0): (u64, u64), (chosen, held): (u64, u64)) -> f64 {
 fn main() -> Result<(), String> {
     let a: Vec<String> = std::env::args().collect();
     let usage = "usage: ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--slots N] \
-                 [--nodes N] [--outputs N] [--head N]";
+                 [--nodes N] [--outputs N] [--qkv N] [--head N]";
     let dir = Path::new(a.get(1).ok_or(usage)?);
     let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1));
     let num = |k: &str| flag(k).map(|v| v.parse::<usize>().map_err(|_| format!("{k} {v}: not a number"))).transpose();
@@ -38,7 +38,8 @@ fn main() -> Result<(), String> {
     let d = Options::default();
     let ctx = num("--ctx")?.unwrap_or((prompt.len() + n_gen + 1024).max(d.ctx));
     let (nodes, slots, batch, head) = (num("--nodes")?, num("--slots")?, num("--batch")?, num("--head")?);
-    let options = Options { ctx, nodes, slots, batch, reserve: d.reserve, outputs: num("--outputs")?, head };
+    let (outputs, qkv) = (num("--outputs")?, num("--qkv")?);
+    let options = Options { ctx, nodes, slots, batch, reserve: d.reserve, outputs, qkv, head };
     let t0 = Instant::now();
     let mut e = Engine::load(dir, &options)?;
     let (loaded, slots, ctx) = (t0.elapsed().as_secs_f64(), e.slots(), e.n_ctx());

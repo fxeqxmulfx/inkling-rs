@@ -19,9 +19,9 @@ the README gave; its own are to be measured.
 - An NVIDIA GPU, Ampere (`sm_86`) or Blackwell (`sm_120`), and its driver. The engine is built for one of the two,
   which differ in the experts' FP4: Blackwell's kernels decode it by the instruction for it, Ampere's by arithmetic,
   and the driver runs Ampere's on Ada and Hopper too. The kernels are PTX built with the crate, ISA 7.0 at most: no
-  CUDA toolkit is needed. The GPU holds the dense weights, 1.0 GiB, beside the driver's 0.2, and, as far as they leave
-  room for the caches of K and V of 8192 tokens, the attention's output projections, 0.3 GiB, and the vocabulary
-  head's 0.9: the nodes hold what it does not. 2 GB at least: there a context of 4080 tokens. Its other memory is the
+  CUDA toolkit is needed. The GPU holds the dense weights, 0.1 GiB, beside the driver's 0.2, and, as far as they leave
+  room for the caches of K and V of 8192 tokens, the attention's projections, 1.2 GiB, and the vocabulary head's 0.9:
+  the nodes hold what it does not. 2 GB at least: there a context of 9200 tokens. Its other memory is the
   caches of K and V, which a longer sequence takes more of, and the experts'.
 - RAM for the experts: the NUMA nodes hold all of them, 14.6 GiB, each node a part of each expert in its own memory.
 - Rust through rustup: `rust-toolchain.toml` pins 1.100.0, which kernite needs.
@@ -164,11 +164,13 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - The caches of K and V, f16: of each sliding window, its 1024 rows and the 256 of a branch or a batch past them, the
   windows' all in one buffer of K and one of V, as the driver takes the GPU's memory in 2 MiB granules; of each slot of
   full attention, the sequence's rows in a multiple of 1024, which grow with it.
-- The attention's output projections and the vocabulary head: where the GPU's memory has no room for them beside the
-  caches of K and V of 8192 tokens (or of a shorter `--ctx`), the GPU holds the first layers' projections, which a
-  token reads twice, and then the head's first rows; each node holds the other layers' projections and a part of the
-  head's other rows, which its AVX2 kernel multiplies by the attention's output, or by the output the GPU norms, in
-  page-locked memory: of a token each node its rows, of a batch its tokens. The GPU takes their products back.
+- The attention's projections and the vocabulary head: where the GPU's memory has no room for them beside the caches
+  of K and V of 8192 tokens (or of a shorter `--ctx`), the GPU holds the projections of the layers a token visits the
+  most first (the loop's three times, the others once), of each its output projection before its q, k and v, of more
+  bytes a passage to the nodes, and then the head's first rows. Each node holds the other layers' projections and a
+  part of the head's other rows, which its AVX2 kernel multiplies by the inputs that the GPU norms, the attention's
+  output, or the output normed, in page-locked memory: of a token each node its rows, of a batch its tokens. The GPU
+  takes their products back.
 - The GPU's cache of experts holds the checkpoint's bytes of each expert, in slots of each layer, of the GPU's free
   memory past `--reserve` each layer as much as each after it of what those before leave, counted in the driver's
   granules. The context is at most the sequence whose caches of K and V that memory holds with no expert in it: the

@@ -118,6 +118,21 @@ pub struct Weights {
     pub pad: usize,
 }
 
+/// The rows of each of `parts`, each its name and rows, one after another, each part's rounded up to a warp's 32 with
+/// rows of 0; and the rows of all.
+fn layout(parts: &[(String, usize)]) -> (Vec<Range<usize>>, usize) {
+    let mut end = 0;
+    let ranges = parts
+        .iter()
+        .map(|(_, rows)| {
+            let at = end..end + rows;
+            end += rows.next_multiple_of(WARP_ROWS);
+            at
+        })
+        .collect();
+    (ranges, end)
+}
+
 /// What reads the weights of the checkpoint to the GPU.
 pub(crate) struct Loader<'a> {
     pub ck: &'a Checkpoint,
@@ -162,16 +177,43 @@ impl Loader<'_> {
 
     /// The BF16 matrix of the tensors `parts`, each its name and rows, of `k` values each.
     pub fn dense(&self, parts: &[(String, usize)], k: usize) -> Result<Dense> {
-        let (mut words, mut ranges) = (vec![], vec![]);
-        for (name, rows) in parts {
+        let (ranges, rows) = layout(parts);
+        Ok(Dense { w: self.upload(&self.words_of(parts, k)?)?, rows, k, parts: ranges })
+    }
+
+    /// The words of the BF16 matrix of the tensors `parts`, as [`layout`] places their rows, of `k` values each.
+    fn words_of(&self, parts: &[(String, usize)], k: usize) -> Result<Vec<u32>> {
+        let (ranges, rows) = layout(parts);
+        let mut words = vec![0u32; rows * k / 2];
+        for ((name, rows), at) in parts.iter().zip(ranges) {
             let bytes = self.ck.bytes(name, Dtype::BF16, &[*rows, k])?;
-            let first = words.len() / (k / 2);
-            words.extend(bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)));
-            words.resize(rows.next_multiple_of(WARP_ROWS) * k / 2 + first * k / 2, 0);
-            ranges.push(first..first + rows);
+            let to = words.get_mut(at.start * k / 2..at.end * k / 2).ok_or("a part past the matrix")?;
+            for (w, &b) in to.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *w = u32::from_le_bytes(b);
+            }
         }
-        let rows = words.len() / (k / 2);
-        Ok(Dense { w: self.upload(&words)?, rows, k, parts: ranges })
+        Ok(words)
+    }
+
+    /// The tensors of layer `i`'s q, k and v projections, each its name and rows: q's 4, then k's and v's, 1 each of a
+    /// sliding window's layer, else 2, the second the taps of its short convolution.
+    fn qkv_parts(&self, i: usize) -> Vec<(String, usize)> {
+        let (nh, taps) = (HEADS * HEAD, KV_HEADS * self.hp.n_conv);
+        let attn = |s: &str| format!("model.llm.layers.{i}.attn.{s}");
+        let q = [("wq_du", nh), ("gate_attn", nh), ("wr_du", HEADS * REL), ("attn_sink_proj", HEADS)];
+        let mut parts: Vec<(String, usize)> = q.map(|(s, rows)| (attn(&format!("{s}.weight")), rows)).into();
+        for c in ["k", "v"] {
+            parts.push((attn(&format!("w{c}_dv.weight")), KV));
+            if !self.hp.is_swa[i] {
+                parts.push((attn(&format!("{c}_sconv.weight_proj")), taps));
+            }
+        }
+        parts
+    }
+
+    /// Layer `i`'s q, k and v projections, as words, the rows of each tensor as the layer's `qkv` has them.
+    pub fn qkv(&self, i: usize) -> Result<Vec<u32>> {
+        self.words_of(&self.qkv_parts(i), self.hp.n_embd)
     }
 
     /// The first rows of the vocabulary head, of `values`, `[rows][n]`: a [`Dense`] of no rows where it has none.
@@ -235,24 +277,14 @@ impl Loader<'_> {
                 Some((self.vector(&format!("model.llm.attn_res.attn_queries.{}", i - 1), &shape)?, queries))
             }
         };
-        let nh = HEADS * HEAD;
-        let attn = |s: &str| name(&format!("attn.{s}.weight"));
-        let q = [("wq_du", nh), ("gate_attn", nh), ("wr_du", HEADS * REL), ("attn_sink_proj", HEADS)];
-        let mut parts: Vec<(String, usize)> = q.map(|(s, rows)| (attn(s), rows)).into();
-        let taps = KV_HEADS * hp.n_conv;
-        let mut kv = |c: &str| -> Result<Buffer<f32>> {
-            let (proj, sconv) = (attn(&format!("w{c}_dv")), name(&format!("attn.{c}_sconv")));
-            parts.push((proj, KV));
-            Ok(match swa {
-                true => self.conv(&format!("{sconv}.weight"), KV, false)?,
-                false => {
-                    parts.push((format!("{sconv}.weight_proj"), taps));
-                    self.conv(&format!("{sconv}.static_w"), KV, true)?
-                }
-            })
+        let conv = |c: &str| match swa {
+            true => self.conv(&name(&format!("attn.{c}_sconv.weight")), KV, false),
+            false => self.conv(&name(&format!("attn.{c}_sconv.static_w")), KV, true),
         };
-        let (k_conv, v_conv) = (kv("k")?, kv("v")?);
-        let qkv = self.dense(&parts, n)?;
+        let (k_conv, v_conv) = (conv("k")?, conv("v")?);
+        // Its shape: the engine places its words, on the GPU or the nodes.
+        let (parts, rows) = layout(&self.qkv_parts(i));
+        let qkv = Dense { w: self.upload(&[0u32])?, rows, k: n, parts };
         // q's 4 parts, then k's and v's, 1 or 2 each.
         let each = if swa { 1 } else { 2 };
         let rows = |from: usize, count: usize| -> Result<Rows> {

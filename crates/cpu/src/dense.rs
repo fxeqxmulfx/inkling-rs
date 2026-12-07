@@ -31,23 +31,37 @@ impl<M: Deref<Target = [u16]> + Sync> Matrix<M> {
     /// `y[j][r]`, row `rows.start + r` times input `j` of `x`, `[t][k]`, of each of its rows `rows`, `y` being
     /// `[t][rows.len()]`, on the threads of `grid`, each taking [`TILE`] rows at a time or [`SMALL_TILE`].
     pub fn product(&self, grid: Grid<'_>, rows: Range<usize>, x: &[f32], y: &mut [f32]) -> Result<(), Error> {
-        let (k, width) = (self.k, rows.len());
-        let t = x.len() / k;
-        assert!(
-            x.len() == t * k && y.len() == t * width && rows.end <= self.rows(),
-            "rows {rows:?} of {} of {k} values, not {} values and {} products",
-            self.rows(),
-            x.len(),
-            y.len()
-        );
-        let tile = if t == 1 && width >= 64 * TILE { TILE } else { SMALL_TILE };
-        let items = Items::new(width.div_ceil(tile), Rows::new(y, width).by_tiles(t, tile));
+        self.products(grid, [(rows, x, y)])
+    }
+
+    /// The products of each of `jobs`, its rows, inputs and products, as [`product`](Matrix::product) has them, in one
+    /// launch: the threads take a job's tiles, and then the next's.
+    pub fn products<const J: usize>(
+        &self,
+        grid: Grid<'_>,
+        jobs: [(Range<usize>, &[f32], &mut [f32]); J],
+    ) -> Result<(), Error> {
+        let k = self.k;
+        let jobs = jobs.map(|(rows, x, y)| {
+            let (t, width) = (x.len() / k, rows.len());
+            assert!(
+                x.len() == t * k && y.len() == t * width && rows.end <= self.rows(),
+                "rows {rows:?} of {} of {k} values, not {} values and {} products",
+                self.rows(),
+                x.len(),
+                y.len()
+            );
+            let tile = if t == 1 && width >= 64 * TILE { TILE } else { SMALL_TILE };
+            (rows.start, x, Items::new(width.div_ceil(tile), Rows::new(y, width).by_tiles(t, tile)))
+        });
         launch(grid, |_| {
-            for (_, mut tile) in &items {
-                let at = tile.columns();
-                let w = self.w.get((rows.start + at.start) * k..(rows.start + at.end) * k).unwrap_or_default();
-                for (j, x) in x.chunks_exact(k).enumerate() {
-                    kernels::rows(w, x, tile.row_mut(j).unwrap_or_default());
+            for (first, x, items) in &jobs {
+                for (_, mut tile) in items {
+                    let at = tile.columns();
+                    let w = self.w.get((first + at.start) * k..(first + at.end) * k).unwrap_or_default();
+                    for (j, x) in x.chunks_exact(k).enumerate() {
+                        kernels::rows(w, x, tile.row_mut(j).unwrap_or_default());
+                    }
                 }
             }
         })
@@ -136,7 +150,15 @@ mod tests {
         let x: Vec<f32> = (0..k).map(|_| (next() % 1000) as f32 / 500.0 - 1.0).collect();
         let m = Matrix::new(w.clone(), k);
         let grid = Grid::new(1, 3).spin(Duration::from_millis(1));
-        // A single input of all the rows, and three of some.
+        // A single input of all the rows, and three of some, and both in one launch.
+        let (x1, mut y1) = (x.clone(), vec![0.0; rows]);
+        let (x3, mut y3) = (x.repeat(2), vec![0.0; 2 * 128]);
+        m.products(grid, [(0..rows, &x1[..], &mut y1[..]), (100..228, &x3[..], &mut y3[..])]).unwrap();
+        let mut single = vec![0.0; rows];
+        m.product(grid, 0..rows, &x, &mut single).unwrap();
+        assert_eq!(y1, single);
+        assert_eq!(y3[..128], single[100..228]);
+        assert_eq!(y3[128..], single[100..228]);
         for (t, at) in [(1, 0..rows), (3, 37..291)] {
             let x: Vec<f32> = (0..t * k).map(|i| x[(i * 7) % k] * if i < k { 1.0 } else { -0.5 }).collect();
             let mut y = vec![0.0; t * at.len()];

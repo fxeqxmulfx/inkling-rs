@@ -11,7 +11,7 @@ use ik_model::config::Hp;
 use ik_model::decoder::{Decoder, Result, Reuse};
 use kernite_cuda::Cuda;
 use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
-use kernite_graph_engine::{Node, nodes};
+use kernite_graph_engine::{Near, Node, nodes};
 
 use crate::experts::{self, Cached, Uses};
 use crate::shape::{self, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
@@ -36,19 +36,30 @@ pub struct Options {
     /// start: 512 from 11 GiB, 256 from 5 GiB, else 128. A step's memory is the experts' it is not: a smaller batch
     /// leaves more of them on the GPU, which outweighs its larger one's speed on all but the largest GPUs.
     pub batch: Option<usize>,
-    /// The layers, from the first, whose attention's output projection the GPU holds, the nodes holding the others';
-    /// where none, as many as leave room for the caches of K and V of [`KEPT_CTX`] tokens, or of the context where it
-    /// is shorter.
+    /// How many layers' attention output projections the GPU holds, of the layers a token visits the most first, the
+    /// nodes holding the others'; where none, as many as leave room for the caches of K and V of [`KEPT_CTX`] tokens,
+    /// or of the context where it is shorter: of the layers it visits the most first, each one's output projection
+    /// before its q, k and v.
     pub outputs: Option<usize>,
+    /// How many layers' attention q, k and v projections the GPU holds, so; where none, so.
+    pub qkv: Option<usize>,
     /// The rows of the vocabulary head that the GPU holds, the nodes holding the others; where none, as many as leave
-    /// room besides the projections for the caches of K and V of [`KEPT_CTX`] tokens, or of the context where it is
-    /// shorter.
+    /// room besides the projections for those caches.
     pub head: Option<usize>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { ctx: 16384, nodes: None, reserve: None, slots: None, batch: None, outputs: None, head: None }
+        Options {
+            ctx: 16384,
+            nodes: None,
+            reserve: None,
+            slots: None,
+            batch: None,
+            outputs: None,
+            qkv: None,
+            head: None,
+        }
     }
 }
 
@@ -133,6 +144,18 @@ fn places<const N: usize>() -> Result<Places> {
     Ok(Places { graph: e.graph, cpus, nodes: e.nodes.to_vec(), spare })
 }
 
+/// A copy of the BF16 matrix of `words`, rows of `k` values, in the memory of each of `nodes`.
+fn copies(nodes: &[Node], words: &[u32], k: usize) -> Result<Vec<Arc<Matrix<Near<u16>>>>> {
+    let values: Vec<u16> = words.iter().flat_map(|&w| [w as u16, (w >> 16) as u16]).collect();
+    let mut copies = vec![];
+    for node in nodes {
+        let mut near = node.zeros::<u16>(values.len()).map_err(text)?;
+        near.copy_from_slice(&values);
+        copies.push(Arc::new(Matrix::new(near, k)));
+    }
+    Ok(copies)
+}
+
 impl Engine {
     /// The engine of the checkpoint in `dir`.
     pub fn load(dir: &Path, options: &Options) -> Result<Engine> {
@@ -174,32 +197,64 @@ impl Engine {
             let (format, factors) = experts::kind(&ck, &hp, i)?;
             cached.push(Cached::new(&cuda, &hp, format, &factors, (0..EXPERTS).collect())?);
         }
-        // The attention's output projections and the vocabulary head: the GPU holds as much of them as leaves room for
-        // the caches of K and V of `KEPT_CTX` tokens, or of the context where it is shorter: the projections of the
-        // first layers, which a token reads twice, before the head's first rows, which it reads once. The nodes hold
-        // the others: each node the projections, and of the head as many rows as another.
+        // The attention's projections and the vocabulary head: the GPU holds as much of them as leaves room for the
+        // caches of K and V of `KEPT_CTX` tokens, or of the context where it is shorter, the nodes the others. A token
+        // reads the head once, and a layer's projections at each of its visits, each at a passage to the nodes and
+        // back: the GPU holds the projections of the layers a token visits the most first, of each their output
+        // projections before their q, k and v, of more bytes a passage, and then the head's first rows. Each node
+        // holds the projections, and of the head as many rows as another.
         let (vocab, n, nh, granule) = (hp.n_vocab_padded, hp.n_embd, HEADS * HEAD, cuda.granule().map_err(text)?);
         let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
         let keep = memory.growth(full_rows(options.ctx.min(KEPT_CTX), options.ctx));
-        let (room, each) = (free.saturating_sub(keep), (n * nh * 2).next_multiple_of(granule));
-        let outputs = options.outputs.unwrap_or(room / each).min(hp.n_phys);
-        let room = room.saturating_sub(outputs * each) / granule * granule;
-        let mut wo = vec![];
+        let mut room = free.saturating_sub(keep);
+        let mut visits = vec![0; hp.n_phys];
+        for step in hp.schedule() {
+            *visits.get_mut(step.ip).ok_or("a visit past the layers")? += 1;
+        }
+        let mut layers: Vec<usize> = (0..hp.n_phys).collect();
+        layers.sort_by_key(|&i| std::cmp::Reverse(visits[i]));
+        // Of each layer, whether the GPU holds its output projection, and its q, k and v: those an option counts,
+        // and then those the room holds.
+        let mut kept = [vec![false; hp.n_phys], vec![false; hp.n_phys]];
+        let bytes = |kind: usize, i: usize| {
+            let rows = if kind == 0 { n * nh } else { weights.layers[i].qkv.rows * n };
+            (2 * rows).next_multiple_of(granule)
+        };
+        for (kind, most) in [options.outputs, options.qkv].into_iter().enumerate() {
+            for &i in layers.iter().take(most.unwrap_or(0)) {
+                (kept[kind][i], room) = (true, room.saturating_sub(bytes(kind, i)));
+            }
+        }
+        let free_kinds: Vec<usize> =
+            [options.outputs, options.qkv].iter().enumerate().filter(|k| k.1.is_none()).map(|k| k.0).collect();
+        for alike in layers.chunk_by(|&a, &b| visits[a] == visits[b]) {
+            for &kind in &free_kinds {
+                for &i in alike {
+                    if bytes(kind, i) <= room {
+                        (kept[kind][i], room) = (true, room - bytes(kind, i));
+                    }
+                }
+            }
+        }
+        let room = room / granule * granule;
+        let (mut wo, mut qkv) = (vec![], vec![]);
         for (i, layer) in weights.layers.iter_mut().enumerate() {
+            let words = loader.qkv(i)?;
+            qkv.push(match kept[1][i] {
+                true => {
+                    layer.qkv.w = loader.upload(&words)?;
+                    vec![]
+                }
+                false => copies(&nodes, &words, n)?,
+            });
             let words = loader.wo(i)?;
-            if i < outputs {
-                layer.wo = loader.matrix(words, nh)?;
-                wo.push(vec![]);
-                continue;
-            }
-            let values: Vec<u16> = words.iter().flat_map(|&w| [w as u16, (w >> 16) as u16]).collect();
-            let mut at_node = vec![];
-            for node in &nodes {
-                let mut near = node.zeros::<u16>(values.len()).map_err(text)?;
-                near.copy_from_slice(&values);
-                at_node.push(Arc::new(Matrix::new(near, nh)));
-            }
-            wo.push(at_node);
+            wo.push(match kept[0][i] {
+                true => {
+                    layer.wo = loader.matrix(words, nh)?;
+                    vec![]
+                }
+                false => copies(&nodes, &words, nh)?,
+            });
         }
         let fits = options.head.unwrap_or(room / (2 * n)) / WARP_ROWS * WARP_ROWS;
         // The nodes' rows are 16 at least each, and 128 where the memory chooses.
@@ -243,6 +298,7 @@ impl Engine {
             cached: Rc::new(cached),
             at_nodes,
             head,
+            qkv,
             wo,
             embed: Arc::new(embed),
             uses: Arc::new(Uses::new(hp.n_phys)),
