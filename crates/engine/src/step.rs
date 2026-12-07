@@ -600,6 +600,16 @@ impl Memory {
         self.kv.full_rows()
     }
 
+    /// The longest sequence whose caches of full attention grow, as [`full_rows`] has them grow, within `bytes` of
+    /// memory more than they have now: the last growth takes its rows beside a cache's old ones.
+    pub fn longest(&self, bytes: usize) -> usize {
+        let (caches, old) = (2 * self.kv.full.len(), self.kv.full_rows().unwrap_or(0));
+        if caches == 0 {
+            return usize::MAX;
+        }
+        ((bytes / (KV * size_of::<u16>()) + caches * old) / (caches + 1)).saturating_sub(16)
+    }
+
     /// The bytes of the GPU's memory that making the caches of full attention `rows` rows each takes while they are
     /// made: the rows they gain, and a cache's old rows beside its new.
     pub fn growth(&self, rows: usize) -> usize {

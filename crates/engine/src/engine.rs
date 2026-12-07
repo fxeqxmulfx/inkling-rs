@@ -21,22 +21,25 @@ use crate::weights::Loader;
 /// How the engine is made.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// The longest sequence. The caches of full attention have the rows of the sequence, and the cache of experts the
-    /// rest of the GPU's memory.
+    /// The longest sequence, or the longest whose caches of full attention the GPU's memory holds where that is shorter.
+    /// The caches have the rows of the sequence, and the cache of experts the rest of the memory.
     pub ctx: usize,
     /// The NUMA nodes whose cores and memory the engine takes, 1, 2, 4 or 8; the machine's, where none.
     pub nodes: Option<usize>,
-    /// The bytes of the GPU's memory that the cache of experts leaves free.
-    pub reserve: usize,
+    /// The bytes of the GPU's memory that the caches leave free; where none, a 32nd of what is free at the start,
+    /// 128 MiB to 512 MiB.
+    pub reserve: Option<usize>,
     /// The most experts of a layer that the cache holds; as many as the GPU's memory holds, where none.
     pub slots: Option<usize>,
-    /// The most tokens of a prompt that a step takes at once, a multiple of 16.
-    pub batch: usize,
+    /// The most tokens of a prompt that a step takes at once, a multiple of 16; where none, by the memory free at the
+    /// start: 512 from 11 GiB, 256 from 5 GiB, else 128. A step's memory is the experts' it is not: a smaller batch
+    /// leaves more of them on the GPU, which outweighs its larger one's speed on all but the largest GPUs.
+    pub batch: Option<usize>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { ctx: 16384, nodes: None, reserve: 512 << 20, slots: None, batch: 1024 }
+        Options { ctx: 16384, nodes: None, reserve: None, slots: None, batch: None }
     }
 }
 
@@ -128,8 +131,15 @@ impl Engine {
         let hp = Hp::from_config(&ck.config)?;
         shape::check(&hp)?;
         let cuda = Cuda::new().map_err(text)?;
+        let free = cuda.memory().map_err(text)?.0;
+        let batch = options.batch.unwrap_or(match free >> 30 {
+            11.. => 512,
+            5.. => 256,
+            _ => 128,
+        });
+        let reserve = options.reserve.unwrap_or((free / 32).clamp(128 << 20, 512 << 20));
         let kernels = Rc::new(Kernels::load(&cuda)?);
-        let weights = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: options.batch }.weights()?;
+        let weights = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: batch }.weights()?;
         let embed = ck.bf16("model.llm.embed.weight", &[hp.n_vocab_padded, hp.n_embd])?;
         // A node has whole groups of 64 of each expert's pairs, one at least.
         let count = match options.nodes.unwrap_or_else(machine_nodes).min(hp.n_ff_exp / 64) {
@@ -145,19 +155,30 @@ impl Engine {
             _ => places::<1>()?,
         };
         let gpu = graph.queue(Gpu::new(&cuda));
-        let mut memory = Memory::new(&mut graph, &hp, &cuda, &weights, options.ctx, nodes.len(), options.batch)?;
-        // The cache takes what the GPU has left, as much for each layer.
-        let free = cuda.memory().map_err(text)?.0.saturating_sub(options.reserve);
-        let most = options.slots.unwrap_or(EXPERTS).min(EXPERTS);
-        let (mut cached, mut at_nodes) = (vec![], vec![]);
+        let mut memory = Memory::new(&mut graph, &hp, &cuda, &weights, options.ctx, nodes.len(), batch)?;
+        // The caches of experts, which hold none yet; then the longest sequence whose caches of full attention the
+        // memory left holds, of which the cache of experts takes what the sequence does not yet, and gives it back as
+        // the sequence grows: each layer as much as each after it, of what those before leave.
+        let mut cached = vec![];
         for i in 0..hp.n_phys {
+            let (format, factors) = experts::kind(&ck, &hp, i)?;
+            cached.push(Cached::new(&cuda, &hp, format, &factors, (0..EXPERTS).collect())?);
+        }
+        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+        let ctx = options.ctx.min(memory.longest(free));
+        if ctx < options.ctx.min(batch) {
+            return Err(format!("the GPU's memory left holds the caches of a sequence of {ctx} tokens, under a batch"));
+        }
+        let (most, mut at_nodes, granule) = (options.slots.unwrap_or(EXPERTS).min(EXPERTS), vec![], cuda.granule());
+        let granule = granule.map_err(text)?;
+        for (i, cache) in cached.iter_mut().enumerate() {
             let layer = experts::read(&ck, &hp, i)?;
-            let mut cache = Cached::new(&cuda, &hp, layer.format, &layer.factors, (0..EXPERTS).collect())?;
-            let slots = free / hp.n_phys / cache.slot_bytes(&hp);
+            let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+            let slots = cache.fits(&hp, free / (hp.n_phys - i), granule);
             cache.grow(&hp, slots.min(most), &mut |e, m, codes, scales| layer.fill(e, m, codes, scales))?;
-            cached.push(RefCell::new(cache));
             at_nodes.push(experts::at_nodes(&hp, &layer, &nodes)?);
         }
+        let cached = cached.into_iter().map(RefCell::new).collect();
         let stage = experts::Stage::new(&cuda, &hp)?;
         let given = Given {
             hp: hp.clone(),
@@ -170,7 +191,7 @@ impl Engine {
             uses: Arc::new(Uses::new(hp.n_phys)),
         };
         memory.write(&mut graph, &given, gpu, &cpus, 1)?;
-        let (written, tokens, ctx, saved, reserve) = (Some(1), vec![], options.ctx, [None, None], options.reserve);
+        let (written, tokens, saved) = (Some(1), vec![], [None, None]);
         let (since, rounds) = (0, 0);
         Ok(Engine {
             hp,
@@ -262,9 +283,10 @@ impl Engine {
         }
         self.memory.resize(&cuda, rows, self.tokens.len())?;
         if rows < old {
-            let free = cuda.memory().map_err(text)?.0.saturating_sub(self.reserve) / cached.len();
+            let (granule, layers) = (cuda.granule().map_err(text)?, cached.len());
             for (i, c) in cached.iter_mut().enumerate() {
-                let (slots, format, ck) = (c.slots + free / c.slot_bytes(hp), c.format, &self.ck);
+                let free = cuda.memory().map_err(text)?.0.saturating_sub(self.reserve) / (layers - i);
+                let (slots, format, ck) = (c.fits(hp, free, granule), c.format, &self.ck);
                 c.grow(hp, slots.min(self.most), &mut |e, m, q, s| experts::fill(ck, hp, i, format, e, m, q, s))?;
             }
         }

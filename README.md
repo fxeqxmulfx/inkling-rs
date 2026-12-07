@@ -42,9 +42,11 @@ systemd scope of its own, with that memory limit and no swap. If memory runs out
 was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the limit off. The script passes its arguments
 on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below).
 
-The server's engine flags: `--ctx N` the longest sequence (16384); `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8
-(the machine's); `--batch N` the most tokens of a prompt a step takes at once, a multiple of 16 (1024); `--reserve
-MiB` the GPU's memory that the cache of experts leaves free (512); `--slots N` the most experts of a layer it holds.
+The server's engine flags: `--ctx N` the longest sequence (16384), or the longest whose caches the GPU's memory holds
+where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the machine's); `--batch N` the most tokens
+of a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 from 11 GiB, 256 from 5 GiB, else
+128); `--reserve MiB` the GPU's memory that the caches leave free (a 32nd of it, 128 to 512); `--slots N` the most
+experts of a layer the cache holds.
 
 ## API
 
@@ -154,8 +156,10 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
   exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its
   pairs of every expert of a token that the GPU does not, so the nodes' work is even, and their parts add up.
-- The GPU's cache of experts holds the checkpoint's bytes of each expert, in slots of each layer, as many of each
-  layer's bytes as the GPU's free memory past `--reserve` holds. The first node counts how often the routing chooses
+- The GPU's cache of experts holds the checkpoint's bytes of each expert, in slots of each layer, of the GPU's free
+  memory past `--reserve` each layer as much as each after it of what those before leave, counted in the driver's
+  granules. The context is at most the sequence whose caches of K and V that memory holds with no expert in it: the
+  cache gives slots back as a sequence grows, and takes them again when a shorter one starts. The first node counts how often the routing chooses
   each expert, and every 64 tokens the engine puts the most used experts the cache does not hold, read from the
   checkpoint, in the slots of the least used it holds: where the first were used half again as often, up to 4 a layer.
   The counts are halved every 4096 tokens.

@@ -174,7 +174,7 @@ fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) 
 impl Synthetic {
     /// The checkpoint of [`hp`] from `seed`.
     pub fn new(seed: u64) -> Synthetic {
-        Synthetic::of(seed, false)
+        Synthetic::of(hp(), seed, false)
     }
 
     /// The checkpoint of [`hp`] from `seed`, its router's bias such that each layer's tokens all take the same 8
@@ -182,11 +182,16 @@ impl Synthetic {
     /// ties then take other experts than the reference's, which moves the logits by more than the rounding: the logits
     /// of batches are the reference's for a router of no near ties.
     pub fn pinned(seed: u64) -> Synthetic {
-        Synthetic::of(seed, true)
+        Synthetic::of(hp(), seed, true)
     }
 
-    fn of(seed: u64, pinned: bool) -> Synthetic {
-        let hp = hp();
+    /// The checkpoint of [`pinned`](Synthetic::pinned), of experts of 512 pairs: more bytes than the caches of full
+    /// attention of a sequence of 2048 tokens.
+    pub fn wide(seed: u64) -> Synthetic {
+        Synthetic::of(Hp { n_ff_exp: 512, ..hp() }, seed, true)
+    }
+
+    fn of(hp: Hp, seed: u64, pinned: bool) -> Synthetic {
         let mut w = Weights::random(&hp, seed);
         if pinned {
             for (i, l) in w.layers.iter_mut().enumerate() {
@@ -488,15 +493,16 @@ mod tests {
     /// The caches of full attention grow as a sequence does, past their first granule, with its rows where they were,
     /// and give the memory back to the cache of experts as a shorter one starts, which reads the experts it takes again
     /// from the checkpoint: the logits are the reference's all the while. The cache of experts holds all the experts
-    /// at first, and leaves free less than the growth takes, so that the growth takes some of its slots. It runs where
-    /// a GPU is.
+    /// at first, and leaves free less than the growth takes, so that the growth takes some of its slots: the experts
+    /// are wide, so that the sequence that the memory holds without them is long enough to grow past twice its first
+    /// rows. It runs where a GPU is.
     #[test]
     fn the_caches_grow_with_the_sequence_and_give_back_what_a_shorter_one_does_not_need() {
         let Ok(cuda) = kernite_cuda::Cuda::new() else {
             eprintln!("no GPU: the engine is not run");
             return;
         };
-        let s = Synthetic::pinned(5);
+        let s = Synthetic::wide(5);
         let dir = Scratch::new("growth");
         s.write(&dir.0).unwrap();
         let prompt: Vec<u32> = (0..1100).map(|i| (i * 7 % 50) as u32).collect();
@@ -504,7 +510,8 @@ mod tests {
         let mut want = vec![reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.decode(9).unwrap()];
         want.push(reference.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
         // What the engine leaves free with no experts, and with all of them.
-        let options = |slots, reserve| Options { ctx: 4096, nodes: Some(1), reserve, slots, batch: 512 };
+        let options =
+            |slots, reserve| Options { ctx: 4096, nodes: Some(1), reserve: Some(reserve), slots, batch: Some(512) };
         let free = || cuda.memory().unwrap().0;
         let left = Engine::load(&dir.0, &options(Some(0), 0)).map(|_engine| free()).unwrap();
         let all = Engine::load(&dir.0, &options(None, 0)).map(|engine| (left - free(), engine.slots())).unwrap();

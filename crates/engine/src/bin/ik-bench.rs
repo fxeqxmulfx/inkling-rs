@@ -37,16 +37,12 @@ fn main() -> Result<(), String> {
     prompt.truncate(num("--depth")?.unwrap_or(usize::MAX));
     let d = Options::default();
     let ctx = num("--ctx")?.unwrap_or((prompt.len() + n_gen + 1024).max(d.ctx));
-    let options = Options {
-        ctx,
-        nodes: num("--nodes")?,
-        slots: num("--slots")?,
-        batch: num("--batch")?.unwrap_or(d.batch),
-        reserve: d.reserve,
-    };
+    let options =
+        Options { ctx, nodes: num("--nodes")?, slots: num("--slots")?, batch: num("--batch")?, reserve: d.reserve };
     let t0 = Instant::now();
     let mut e = Engine::load(dir, &options)?;
-    eprintln!("loaded in {:.1}s: {} experts in the GPU's cache, context {ctx}", t0.elapsed().as_secs_f64(), e.slots());
+    let (loaded, slots, ctx) = (t0.elapsed().as_secs_f64(), e.slots(), e.n_ctx());
+    eprintln!("loaded in {loaded:.1}s: {slots} experts in the GPU's cache, context {ctx}");
     let t1 = Instant::now();
     let (logits, _) = e.feed(&prompt, &mut |_, _| {})?;
     let dt = t1.elapsed().as_secs_f64();

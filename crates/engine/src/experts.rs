@@ -157,6 +157,18 @@ impl Cached {
         slot_bytes(hp, self.format)
     }
 
+    /// The most slots, [`EXPERTS`] at most and as many as it has at least, whose banks take at most `bytes` of the
+    /// GPU's memory more than its own do: whole granules, of `granule` bytes, of which those it has may have room.
+    pub fn fits(&self, hp: &Hp, bytes: usize, granule: usize) -> usize {
+        let ([gu, d], scale) = (self.each(hp), if self.format == Format::Nvfp4 { 2 } else { 1 });
+        let mapped = |slots: usize| -> usize {
+            let buffers = [(gu[0], 4), (gu[1], scale), (d[0], 4), (d[1], scale)];
+            buffers.iter().map(|&(each, size)| ((slots * each).max(1) * size).next_multiple_of(granule)).sum()
+        };
+        let now = mapped(self.slots);
+        (self.slots..=EXPERTS).take_while(|&s| mapped(s) <= now + bytes).last().unwrap_or(self.slots)
+    }
+
     /// The codes and scales of a slot of gate_up and of down, as the banks hold them.
     fn each(&self, hp: &Hp) -> [[usize; 2]; 2] {
         each(hp, self.format)
@@ -424,22 +436,19 @@ pub fn fill(
     ck.read(ck.of(&format!("{name}_weight_scale"), st, &[hp.n_expert, rows, sw])?, e * rows * sw, scales)
 }
 
-/// The experts of layer `i` as the checkpoint has them.
-pub fn read(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<Checkpointed> {
+/// The format of layer `i`'s experts and the factors of each one's gate_up and down, which the checkpoint has apart
+/// from their codes and scales.
+pub fn kind(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<(Format, [Vec<f32>; 2])> {
     let ne = hp.n_expert;
     let format = match ck.tensor(&format!("{}_weight", matrix(hp, i, 0).0))?.dtype {
         Dtype::U8 => Format::Nvfp4,
         Dtype::F8E4M3 => Format::Mxfp8,
         d => return Err(format!("layer {i}: experts of {d:?}; the engine reads NVFP4 (U8 codes) or MXFP8 (F8_E4M3)")),
     };
-    let (qt, st) = dtypes(format);
-    let mut parts = vec![];
+    let mut factors = vec![];
     for m in 0..2 {
-        let (name, rows, k) = matrix(hp, i, m);
-        let [qw, sw] = format.row(k);
-        let codes = ck.bytes(&format!("{name}_weight"), qt, &[ne, rows, qw])?;
-        let scales = ck.bytes(&format!("{name}_weight_scale"), st, &[ne, rows, sw])?;
-        let factors = match format {
+        let name = matrix(hp, i, m).0;
+        let each: Vec<f32> = match format {
             Format::Nvfp4 => {
                 let amax = ck.floats(&format!("{name}_weight_amax"))?;
                 let denominator = ck.floats(&format!("{name}_weight_outer_scale_denominator"))?;
@@ -448,13 +457,29 @@ pub fn read(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<Checkpointed> {
             }
             Format::Mxfp8 => vec![1.0; ne],
         };
-        if factors.len() != ne {
-            return Err(format!("layer {i}: {} factors of {name} for {ne} experts", factors.len()));
+        if each.len() != ne {
+            return Err(format!("layer {i}: {} factors of {name} for {ne} experts", each.len()));
         }
-        parts.push((codes, scales, factors));
+        factors.push(each);
     }
-    let [(gq, gs, gf), (dq, ds, df)]: [_; 2] = parts.try_into().map_err(|_| "two matrices")?;
-    Ok(Checkpointed { format, codes: [gq, dq], scales: [gs, ds], factors: [gf, df] })
+    let [gf, df]: [_; 2] = factors.try_into().map_err(|_| "two matrices")?;
+    Ok((format, [gf, df]))
+}
+
+/// The experts of layer `i` as the checkpoint has them.
+pub fn read(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<Checkpointed> {
+    let (format, factors) = kind(ck, hp, i)?;
+    let (qt, st) = dtypes(format);
+    let mut parts = vec![];
+    for m in 0..2 {
+        let (name, rows, k) = matrix(hp, i, m);
+        let [qw, sw] = format.row(k);
+        let codes = ck.bytes(&format!("{name}_weight"), qt, &[hp.n_expert, rows, qw])?;
+        let scales = ck.bytes(&format!("{name}_weight_scale"), st, &[hp.n_expert, rows, sw])?;
+        parts.push((codes, scales));
+    }
+    let [(gq, gs), (dq, ds)]: [_; 2] = parts.try_into().map_err(|_| "two matrices")?;
+    Ok(Checkpointed { format, codes: [gq, dq], scales: [gs, ds], factors })
 }
 
 impl Checkpointed {

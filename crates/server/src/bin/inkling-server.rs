@@ -1,12 +1,13 @@
 //! The Inkling-2-Mini server: `inkling-server <checkpoint dir> [--host 127.0.0.1] [--port 8080] [--ctx 16384]
-//! [--nodes N] [--slots N] [--reserve MiB] [--ui DIR] [--compact-reserve min(16384, ctx/8)] [--compact-keep 20000]
+//! [--nodes N] [--slots N] [--reserve MiB] [--batch N] [--ui DIR] [--compact-reserve min(16384, ctx/8)] [--compact-keep 20000]
 //! [--compact-max 8] [--no-compact] [--reasoning-summary off|inline|only] [--summary-every 1024] [--temp 1.0]
 //! [--top-k 40] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--presence-penalty 0.0]
 //! [--frequency-penalty 0.0] [--repeat-last-n 64] [--tools]`
 //!
 //! The engine runs the model on the GPU and on the CPU's NUMA nodes: `--nodes` of them, the machine's where it is not
 //! given; the GPU caches as many of each layer's experts as its memory holds, past `--reserve` MiB, `--slots` at most,
-//! and the nodes run the others. The sampling flags set the defaults; a request's own temperature, top_k, ... take
+//! and the nodes run the others. Where they are not given, the batch and the reserve follow the GPU's memory, and the
+//! context is `--ctx` or the longest whose caches the GPU's memory holds, the shorter. The sampling flags set the defaults; a request's own temperature, top_k, ... take
 //! precedence. OpenAI-compatible: /v1/chat/completions, /v1/completions, /v1/models, /health; /props as llama-server
 //! answers it, and with --ui the files of a browser UI at / (the llama.cpp chat UI: tools/fetch-ui.sh). --tools gives
 //! that UI's model the server's tools (/tools): it reads, searches and writes files and runs programs as the user the
@@ -16,7 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ik_engine::{Engine, Options};
+use ik_engine::{Decoder, Engine, Options};
 use ik_model::{Checkpoint, Hp, SamplingParams};
 use ik_server::{compact, server};
 use serde_json::json;
@@ -38,24 +39,18 @@ fn main() -> Result<(), String> {
     let real = |k: &str, d: f32| -> Result<f32, String> {
         arg(&a, k).map_or(Ok(d), |v| v.parse().map_err(|_| format!("{k} {v}: not a number")))
     };
-    let n_ctx = num("--ctx", 16384)?;
-    let o = Options::default();
+    let given = |k: &str| -> Result<Option<usize>, String> {
+        arg(&a, k).map(|v| v.parse().map_err(|_| format!("{k} {v}: not a number"))).transpose()
+    };
+    let asked = num("--ctx", 16384)?;
     let options = Options {
-        ctx: n_ctx,
-        nodes: arg(&a, "--nodes").map(|v| v.parse().map_err(|_| format!("--nodes {v}: not a number"))).transpose()?,
-        slots: arg(&a, "--slots").map(|v| v.parse().map_err(|_| format!("--slots {v}: not a number"))).transpose()?,
-        reserve: num("--reserve", o.reserve >> 20)? << 20,
-        batch: num("--batch", o.batch)?,
+        ctx: asked,
+        nodes: given("--nodes")?,
+        slots: given("--slots")?,
+        reserve: given("--reserve")?.map(|mib| mib << 20),
+        batch: given("--batch")?,
     };
     let ui = arg(&a, "--ui").map(PathBuf::from);
-    let d = compact::Settings::default();
-    let compaction = compact::Settings {
-        enabled: !a.iter().any(|x| x == "--no-compact"),
-        reserve: num("--compact-reserve", d.reserve.min(n_ctx / 8))?,
-        keep: num("--compact-keep", d.keep)?,
-        max: num("--compact-max", d.max)?,
-        summary_tokens: d.summary_tokens,
-    };
     let mut notes = compact::Notes { every: num("--summary-every", 1024)?, ..Default::default() };
     if let Some(m) = arg(&a, "--reasoning-summary") {
         notes.mode = compact::NoteMode::parse(&serde_json::Value::String(m.clone()))
@@ -73,9 +68,6 @@ fn main() -> Result<(), String> {
         repeat_last_n: num("--repeat-last-n", s.repeat_last_n)?,
         seed: 0,
     };
-    if compaction.enabled && compaction.reserve >= n_ctx / 2 {
-        return Err(format!("--compact-reserve {} must be under half of --ctx {n_ctx}", compaction.reserve));
-    }
     if let Some(d) = &ui
         && !d.join("index.html").is_file()
     {
@@ -90,7 +82,20 @@ fn main() -> Result<(), String> {
     // The CPUs this thread may run on, which the engine's spare CPU takes the place of, for the HTTP threads.
     let cpus = rustix::thread::sched_getaffinity(None).map_err(|e| format!("the CPUs of this thread: {e}"))?;
     let mut eng = Engine::load(path, &options)?;
-    eprintln!("{name}: loaded in {:.1}s, context {n_ctx}", t0.elapsed().as_secs_f64());
+    let n_ctx = eng.n_ctx();
+    let held = if n_ctx < asked { " (the GPU's memory holds the caches of no more)" } else { "" };
+    eprintln!("{name}: loaded in {:.1}s, context {n_ctx}{held}", t0.elapsed().as_secs_f64());
+    let d = compact::Settings::default();
+    let compaction = compact::Settings {
+        enabled: !a.iter().any(|x| x == "--no-compact"),
+        reserve: num("--compact-reserve", d.reserve.min(n_ctx / 8))?,
+        keep: num("--compact-keep", d.keep)?,
+        max: num("--compact-max", d.max)?,
+        summary_tokens: d.summary_tokens,
+    };
+    if compaction.enabled && compaction.reserve >= n_ctx / 2 {
+        return Err(format!("--compact-reserve {} must be under half of the context, {n_ctx}", compaction.reserve));
+    }
     eprintln!(
         "sampling unless a request says otherwise: temp {} top-k {} top-p {} min-p {} repeat-penalty {} \
          presence-penalty {} frequency-penalty {} (last {})",
