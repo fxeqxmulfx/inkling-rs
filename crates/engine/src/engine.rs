@@ -62,6 +62,10 @@ pub struct Engine {
     /// The tokens since the cache of experts last took the most used, and how many times it has.
     since: usize,
     rounds: usize,
+    /// Where the experts coming into the cache are read to.
+    stage: experts::Stage,
+    /// The CPU of the thread that runs the graph, where it has one of its own.
+    spare: Option<usize>,
 }
 
 /// The tokens after which the cache of experts takes the most used that it does not hold.
@@ -85,6 +89,7 @@ struct Places {
     graph: Graph<'static>,
     cpus: Vec<(CpuPlace, usize)>,
     nodes: Vec<Node>,
+    spare: Option<usize>,
 }
 
 /// The places of `N` nodes. The thread that runs the graph takes a core of the last node, where it has two at least.
@@ -108,7 +113,7 @@ fn places<const N: usize>() -> Result<Places> {
         kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ()).map_err(text)?;
     }
     let cpus = e.cpus.iter().zip(&e.nodes).map(|(&place, node)| (place, node.cpus().len())).collect();
-    Ok(Places { graph: e.graph, cpus, nodes: e.nodes.to_vec() })
+    Ok(Places { graph: e.graph, cpus, nodes: e.nodes.to_vec(), spare })
 }
 
 impl Engine {
@@ -128,7 +133,7 @@ impl Engine {
             2.. => 2,
             _ => 1,
         };
-        let Places { mut graph, cpus, nodes } = match count {
+        let Places { mut graph, cpus, nodes, spare } = match count {
             8 => places::<8>()?,
             4 => places::<4>()?,
             2 => places::<2>()?,
@@ -177,6 +182,8 @@ impl Engine {
             saved,
             since,
             rounds,
+            stage: experts::Stage::default(),
+            spare,
         })
     }
 
@@ -196,13 +203,12 @@ impl Engine {
         }
         self.graph.clear();
         self.written = None;
-        let (hp, ck) = (&self.hp, &self.ck);
+        let (cuda, hp, ck) = (self.given.cuda.clone(), &self.hp, &self.ck);
         let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
-        for (i, (c, swaps)) in cached.iter_mut().zip(swaps).enumerate() {
-            let format = c.format;
-            for (out, e) in swaps {
-                c.replace(hp, out, e, &mut |e, m, q, s| experts::fill(ck, hp, i, format, e, m, q, s))?;
-            }
+        experts::swap(&cuda, ck, hp, cached, &swaps, &mut self.stage)?;
+        // The threads that read the experts took this one off its CPU.
+        if let Some(cpu) = self.spare {
+            kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ()).map_err(text)?;
         }
         Ok(())
     }

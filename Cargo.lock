@@ -96,6 +96,7 @@ dependencies = [
  "kernite-graph",
  "kernite-graph-engine",
  "serde_json",
+ "zerocopy",
 ]
 
 [[package]]

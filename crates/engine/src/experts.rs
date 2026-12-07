@@ -5,14 +5,16 @@
 //! the experts the routing chooses, and the engine puts the most used in the cache in the place of the least.
 
 use std::cmp::Reverse;
-use std::sync::Arc;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ik_cpu::{Experts, Format, Source};
 use ik_model::checkpoint::{Checkpoint, Dtype};
 use ik_model::config::Hp;
-use kernite_cuda::{Buffer, Cuda, Plain};
+use kernite_cuda::{Buffer, Cuda, Plain, Unified};
 use kernite_graph_engine::{Near, Node};
+use zerocopy::IntoBytes;
 
 use crate::shape::EXPERTS;
 use crate::{Result, text};
@@ -171,21 +173,6 @@ impl Cached {
         swaps(&self.order[..self.slots], &self.order[self.slots..], uses, most)
     }
 
-    /// Puts expert `e`, which it does not hold, in the slot of expert `out`, which it holds, with what `fill` gives.
-    pub fn replace(&mut self, hp: &Hp, out: usize, e: usize, fill: &mut Fill) -> Result<()> {
-        let slot = self.held.get(out).map_or(NONE, |&s| s) as usize;
-        let at = self.order.iter().position(|&x| x == e);
-        let Some(at) = at.filter(|&at| at >= self.slots && slot < self.slots) else {
-            return Err(format!("expert {e} put in the place of {out}: the cache holds the first, or not the second"));
-        };
-        self.write(hp, slot, e, fill)?;
-        // The expert of a slot is the one at its place in the order.
-        self.order.swap(slot, at);
-        self.held[out] = NONE;
-        self.held[e] = slot as u32;
-        self.table.write(&self.held).map_err(text)
-    }
-
     /// Gives slots back, so that it holds the first `slots` of its order.
     pub fn shrink(&mut self, hp: &Hp, slots: usize) -> Result<()> {
         if slots >= self.slots {
@@ -200,6 +187,171 @@ impl Cached {
         self.gate_up.resize(slots, gu)?;
         self.down.resize(slots, d)
     }
+}
+
+/// Page-locked memory that the experts coming into the caches are read into from the checkpoint, by threads at once,
+/// and that the GPU copies them from: of each type of the banks' elements, as much as a round of swaps has taken at
+/// most.
+#[derive(Default)]
+pub struct Stage {
+    words: Option<Unified<'static, u32>>,
+    halves: Option<Unified<'static, u16>>,
+    bytes: Option<Unified<'static, u8>>,
+}
+
+/// `memory`, made `len` elements at least.
+fn at_least<'m, T: Plain>(
+    cuda: &Cuda,
+    memory: &'m mut Option<Unified<'static, T>>,
+    len: usize,
+) -> Result<&'m mut Unified<'static, T>> {
+    if memory.as_ref().is_none_or(|memory| memory.len() < len) {
+        *memory = None;
+        *memory = Some(cuda.pinned(len.max(1)).map_err(text)?);
+    }
+    memory.as_mut().ok_or_else(|| "no stage".into())
+}
+
+/// The matrices that a thread reads of those coming into the caches.
+const READS: usize = 4;
+
+/// The threads that read them, at most.
+const READERS: usize = 16;
+
+/// What `mutex` guards, whether or not a thread panicked with it.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The first `len` of `rest`, which keeps those after.
+fn take<'a, T>(rest: &mut &'a mut [T], len: usize) -> Result<&'a mut [T]> {
+    let (first, after) = std::mem::take(rest).split_at_mut_checked(len).ok_or("a stage too small")?;
+    *rest = after;
+    Ok(first)
+}
+
+/// A matrix of an expert coming into a layer's cache: the layer, the expert and the matrix, and where in the stage its
+/// codes and scales go, as words and as the scales' type.
+struct Coming {
+    i: usize,
+    e: usize,
+    m: usize,
+    slot: usize,
+    words: Range<usize>,
+    scales: Range<usize>,
+}
+
+/// Has the GPU copy elements `from` of `stage` to elements `to` of `bank`.
+fn put<T: Plain>(
+    cuda: &Cuda,
+    bank: &mut Buffer<T>,
+    to: Range<usize>,
+    stage: &Unified<'static, T>,
+    from: Range<usize>,
+) -> Result<()> {
+    let mut to = bank.part_mut(to).ok_or("a slot past the bank")?;
+    cuda.copy(&mut to, &stage.part(from).ok_or("a stage too small")?).map_err(text)
+}
+
+/// Puts in each layer's cache the experts that `swaps` gives it, `(out, e)` each: expert `e`, which it does not hold, in
+/// the slot of expert `out`, which it holds. Threads read the checkpoint's codes and scales of all of them at once into
+/// `stage`, a thread for each [`READS`] matrices, [`READERS`] at most, and the GPU then copies them from there into the
+/// slots. The threads are a grid of kernite-cpu's on no CPU in particular, which leaves the calling thread on all the
+/// CPUs it may run on.
+pub fn swap(
+    cuda: &Cuda,
+    ck: &Checkpoint,
+    hp: &Hp,
+    cached: &mut [Cached],
+    swaps: &[Vec<(usize, usize)>],
+    stage: &mut Stage,
+) -> Result<()> {
+    // Where each matrix goes, in the stage and in the cache.
+    let (mut coming, mut slots, mut cursors) = (vec![], vec![], [0; 3]);
+    for (i, (c, swaps)) in cached.iter().zip(swaps).enumerate() {
+        for &(out, e) in swaps {
+            let slot = c.held.get(out).map_or(NONE, |&s| s) as usize;
+            let at = c.order.iter().position(|&x| x == e);
+            let Some(at) = at.filter(|&at| at >= c.slots && slot < c.slots) else {
+                return Err(format!(
+                    "expert {e} put in the place of {out}: the cache holds the first, or not the second"
+                ));
+            };
+            slots.push((i, out, e, slot, at));
+            for (m, [words, scales]) in c.each(hp).into_iter().enumerate() {
+                let kind = if c.format == Format::Nvfp4 { 1 } else { 2 };
+                let (w, s) = (cursors[0], cursors[kind]);
+                (cursors[0], cursors[kind]) = (w + words, s + scales);
+                coming.push(Coming { i, e, m, slot, words: w..w + words, scales: s..s + scales });
+            }
+        }
+    }
+    if coming.is_empty() {
+        return Ok(());
+    }
+    let words = at_least(cuda, &mut stage.words, cursors[0])?;
+    let halves = at_least(cuda, &mut stage.halves, cursors[1])?;
+    let bytes = at_least(cuda, &mut stage.bytes, cursors[2])?;
+    {
+        let (mut w, mut h, mut b) =
+            (words.host_mut().map_err(text)?, halves.host_mut().map_err(text)?, bytes.host_mut().map_err(text)?);
+        let mut jobs = vec![];
+        for x in &coming {
+            let format = cached.get(x.i).ok_or("a layer past the caches")?.format;
+            let codes = take(&mut w, x.words.len())?;
+            let scales = match format {
+                Format::Nvfp4 => take(&mut h, x.scales.len())?.as_mut_bytes(),
+                Format::Mxfp8 => take(&mut b, x.scales.len())?,
+            };
+            jobs.push((x, format, codes, scales));
+        }
+        // A grid on no CPU in particular, which the system puts where the CPUs are free: the thread that runs the
+        // graph is on one CPU, which its own threads would share.
+        let threads = jobs.len().div_ceil(READS).min(READERS);
+        let mut groups: Vec<Vec<_>> = (0..threads).map(|_| vec![]).collect();
+        for (k, job) in jobs.into_iter().enumerate() {
+            groups.get_mut(k % threads).ok_or("no reader")?.push(job);
+        }
+        let (groups, failed) = (groups.into_iter().map(Mutex::new).collect::<Vec<_>>(), Mutex::new(Ok(())));
+        kernite_cpu::launch(kernite_cpu::Grid::new(1, threads), |place| {
+            let group = groups.get(place.tid()[0]).map(|group| std::mem::take(&mut *lock(group)));
+            for (x, format, codes, scales) in group.into_iter().flatten() {
+                if let Err(error) = fill(ck, hp, x.i, format, x.e, x.m, codes.as_mut_bytes(), scales) {
+                    *lock(&failed) = Err(error);
+                }
+            }
+        })
+        .map_err(text)?;
+        failed.into_inner().unwrap_or_else(PoisonError::into_inner)?;
+    }
+    for x in &coming {
+        let c = cached.get_mut(x.i).ok_or("a layer past the caches")?;
+        let (slot, [words_each, scales_each]) = (x.slot, c.each(hp).get(x.m).copied().ok_or("a matrix past two")?);
+        let (w, s) = (slot * words_each..(slot + 1) * words_each, slot * scales_each..(slot + 1) * scales_each);
+        match if x.m == 0 { &mut c.gate_up } else { &mut c.down } {
+            Bank::Nvfp4(codes, scales) => {
+                put(cuda, codes, w, words, x.words.clone())?;
+                put(cuda, scales, s, halves, x.scales.clone())?;
+            }
+            Bank::Mxfp8(codes, scales) => {
+                put(cuda, codes, w, words, x.words.clone())?;
+                put(cuda, scales, s, bytes, x.scales.clone())?;
+            }
+        }
+    }
+    for (i, out, e, slot, at) in slots {
+        let c = cached.get_mut(i).ok_or("a layer past the caches")?;
+        // The expert of a slot is the one at its place in the order.
+        c.order.swap(slot, at);
+        c.held[out] = NONE;
+        c.held[e] = slot as u32;
+    }
+    for (c, swaps) in cached.iter_mut().zip(swaps) {
+        if !swaps.is_empty() {
+            c.table.write(&c.held).map_err(text)?;
+        }
+    }
+    cuda.sync().map_err(text)
 }
 
 /// The checkpoint's types of the codes and of the scales of experts of `format`.
