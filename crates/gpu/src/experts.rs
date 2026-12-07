@@ -823,7 +823,8 @@ pub mod kernels {
     /// outputs that the CPU's NUMA nodes worked out, each times its weight, plus row `k` of `y` `[8][n]` times `wts[k]`
     /// for each `k` whose expert `ids[k]` `table` gives a slot below `slots`; then its short convolution with its ring
     /// and weights, each `[n][4]`, `(w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale`, added to `x`. The output joins the ring.
-    /// A thread a channel.
+    /// A thread a channel. Where the GPU has each of the 8 experts, the nodes worked out none, and their parts, which
+    /// are in the host's memory, are 0: the kernel does not wait for them.
     #[instances(1, 2, 4, 8)]
     pub extern "ptx-kernel" fn moe_res<const PARTS: usize>(
         y: *const f32,
@@ -849,9 +850,10 @@ pub mod kernels {
             ret();
         }
         let (a, v, wt, c, old, z): (f32, f32, f32, f32, f32, f32);
-        let (named, held): (pred, pred);
+        let (named, held, absent, missed): (pred, pred, pred, pred);
         let at: u64;
         mov.f32(a, 0.0);
+        setp.ne.u32(missed, 0, 0);
         for j in 0..8 {
             mov.u32(k, j as u32);
             mad.wide.u32(at, k, 4, ids);
@@ -863,6 +865,8 @@ pub mod kernels {
                 ld.global.nc.u32(slot, [at]);
             }
             setp.lt.u32(held, slot, slots);
+            setp.ge.and.u32(absent, slot, slots, named);
+            or.pred(missed, missed, absent);
             mov.f32(v, 0.0);
             mad.lo.u32(e, k, n, i);
             mad.wide.u32(at, e, 4, y);
@@ -877,7 +881,10 @@ pub mod kernels {
             mov.u32(k, p as u32);
             mad.lo.u32(e, k, n, i);
             mad.wide.u32(at, e, 4, cpu);
-            ld.global.nc.f32(c, [at]);
+            mov.f32(c, 0.0);
+            if missed {
+                ld.global.nc.f32(c, [at]);
+            }
             add.rn.f32(a, a, c);
         }
         let (h, wq): ([f32; 3], [f32; 4]);
