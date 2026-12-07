@@ -64,7 +64,8 @@ pub struct Given {
     pub cuda: Cuda,
     pub kernels: Rc<Kernels>,
     pub weights: Rc<Weights>,
-    pub cached: Rc<Vec<experts::Cached>>,
+    /// Each layer's cache of experts, which a swap changes between runs, whose calls read it as they run.
+    pub cached: Rc<Vec<RefCell<experts::Cached>>>,
     /// Each layer's experts at each node.
     pub at_nodes: Vec<Vec<Arc<Experts<Near<u8>>>>>,
     /// The embedding, BF16 `[vocab][n]`, which the host has.
@@ -1128,8 +1129,8 @@ impl Memory {
         }
         // The cache's experts, in items that the host groups.
         let (beta, lb) = (hp.situ_beta, hp.situ_lb);
-        let (held, slots, cpu0, uses) =
-            (given.cached[ip].held.clone(), given.cached[ip].slots, cpus[0].0, given.uses.clone());
+        let (held, slots) = (given.cached[ip].borrow().held.clone(), given.cached[ip].borrow().slots);
+        let (cpu0, uses) = (cpus[0].0, given.uses.clone());
         let mut pairs = vec![];
         let access = (m.items_host.part_mut(..), m.toks_host.part_mut(..), m.rows_host.part_mut(..t * USED));
         cpu0.call(
@@ -1137,6 +1138,7 @@ impl Memory {
             (m.ids_host.part(..t * USED), access, m.count.part_mut(..)),
             move |(ids, groups, count)| -> Done {
                 let (items, toks, rows) = groups;
+                let held = held.all();
                 uses.add(ip, ids, &held);
                 count[0] = group(ids, &held, items, toks, rows, &mut pairs)? as u32;
                 Ok(())
@@ -1154,7 +1156,7 @@ impl Memory {
             let (k, e) = (given.kernels.clone(), given.cached.clone());
             let access = ((m.count.part(..), m.items.part(..), m.toks.part(..)), m.xn.part(..tn), m.act.part_mut(..));
             gpu.call(g, access, move |((count, items, toks), x, mut act)| -> Done {
-                let (c, y) = (&e[ip], count.first().map_or(0, |&y| y as usize));
+                let (c, y) = (e[ip].borrow(), count.first().map_or(0, |&y| y as usize));
                 if y == 0 {
                     return Ok(());
                 }
@@ -1200,7 +1202,7 @@ impl Memory {
             let (k, e) = (given.kernels.clone(), given.cached.clone());
             let access = ((m.count.part(..), m.items.part(..), m.toks.part(..)), m.act.part(..), m.y.part_mut(..));
             gpu.call(g, access, move |((count, items, toks), act, mut out)| -> Done {
-                let (c, y) = (&e[ip], count.first().map_or(0, |&y| y as usize));
+                let (c, y) = (e[ip].borrow(), count.first().map_or(0, |&y| y as usize));
                 if y == 0 {
                     return Ok(());
                 }
@@ -1246,14 +1248,14 @@ impl Memory {
         }
         // Each node's part of the others.
         for (p, &(place, threads)) in cpus.iter().enumerate() {
-            let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].held.clone());
+            let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
             let (room, mut picks) = (m.rooms[p].clone(), vec![]);
             let (xn, ids, wts) = (m.xn_host.part(..tn), m.ids_host.part(..t * USED), m.wts_host.part(..t * USED));
             let access = (xn, ids, wts, m.parts.part_mut(p * tn..(p + 1) * tn));
             place.call(g, access, move |(xn, ids, wts, out)| -> Done {
                 picks.clear();
                 for (i, (&id, &wt)) in ids.iter().zip(wts).enumerate() {
-                    if held.get(id as usize).is_some_and(|&slot| slot == NONE) {
+                    if held.get(id as usize) == NONE {
                         picks.push((i / USED, id as usize, wt));
                     }
                 }
@@ -1296,11 +1298,11 @@ impl Memory {
         let n32 = n as u32;
         let x = if v.starts { v.x + 1 } else { v.x };
         let (beta, lb) = (hp.situ_beta, hp.situ_lb);
-        let slots = given.cached[ip].slots;
+        let slots = given.cached[ip].borrow().slots;
         if slots > 0 {
             let (k, e) = (given.kernels.clone(), given.cached.clone());
             gpu.call(g, (m.ids.part(..USED), m.xn.part(..n), m.act.part_mut(..)), move |(ids, x, mut act)| -> Done {
-                let c = &e[ip];
+                let c = e[ip].borrow();
                 let (rows, blocks) = (2 * nff, 2 * nff / EXPERT_ROWS);
                 let g = |threads| grid([1, 1, USED * blocks], threads);
                 let [rows, k32, slots, blocks, outs] = [rows, n / 32, c.slots, blocks, nff].map(|x| x as u32);
@@ -1345,7 +1347,7 @@ impl Memory {
             });
             let (k, e) = (given.kernels.clone(), given.cached.clone());
             gpu.call(g, (m.ids.part(..USED), m.act.part(..), m.y.part_mut(..)), move |(ids, act, mut y)| -> Done {
-                let c = &e[ip];
+                let c = e[ip].borrow();
                 let blocks = n / EXPERT_ROWS;
                 let g = |threads| grid([1, 1, USED * blocks], threads);
                 let [rows, k32, slots, blocks, outs] = [n, nff / 32, c.slots, blocks, n].map(|x| x as u32);
@@ -1391,7 +1393,7 @@ impl Memory {
         }
         // Each node's part of the others.
         for (p, &(place, threads)) in cpus.iter().enumerate() {
-            let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].held.clone());
+            let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
             let uses = (p == 0).then(|| given.uses.clone());
             let (mut ordered, mut act) = (vec![0.0; n], vec![0.0; USED * node.pairs().len()]);
             let access = (
@@ -1402,12 +1404,12 @@ impl Memory {
             );
             place.call(g, access, move |(xn, ids, wts, out)| -> Done {
                 if let Some(uses) = &uses {
-                    uses.add(ip, ids, &held);
+                    uses.add(ip, ids, &held.all());
                 }
                 let mut misses = [(0, 0.0); USED];
                 let mut count = 0;
                 for (&id, &wt) in ids.iter().zip(wts) {
-                    if held.get(id as usize).is_some_and(|&slot| slot == NONE) && count < USED {
+                    if held.get(id as usize) == NONE && count < USED {
                         misses[count] = (id as usize, wt);
                         count += 1;
                     }
@@ -1430,7 +1432,7 @@ impl Memory {
             (m.rings_n.part_mut(ring..ring + n * 4), m.stack.part_mut(x * n..(x + 1) * n)),
         );
         gpu.call(g, access, move |((y, wts, ids, parts), (mut ring, mut x))| -> Done {
-            let (c, conv) = (&e[ip], &w.layers[ip].ffn_conv);
+            let (c, conv) = (e[ip].borrow(), &w.layers[ip].ffn_conv);
             let (g, slots) = (each(n, 1), c.slots as u32);
             let ex = &k.experts;
             match nodes {

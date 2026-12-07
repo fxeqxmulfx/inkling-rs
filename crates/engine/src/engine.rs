@@ -1,5 +1,6 @@
 //! The engine: the model's weights on the GPU and the NUMA nodes, the graph of a step, and its runs.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -154,7 +155,7 @@ impl Engine {
             let mut cache = Cached::new(&cuda, &hp, layer.format, &layer.factors, (0..EXPERTS).collect())?;
             let slots = free / hp.n_phys / cache.slot_bytes(&hp);
             cache.grow(&hp, slots.min(most), &mut |e, m, codes, scales| layer.fill(e, m, codes, scales))?;
-            cached.push(cache);
+            cached.push(RefCell::new(cache));
             at_nodes.push(experts::at_nodes(&hp, &layer, &nodes)?);
         }
         let given = Given {
@@ -195,7 +196,8 @@ impl Engine {
     /// of the least used it holds, as [`Cached::swaps`] chooses them, [`SWAPS`] at most.
     fn swap(&mut self) -> Result<()> {
         let uses = &self.given.uses;
-        let swaps: Vec<_> = self.given.cached.iter().enumerate().map(|(i, c)| c.swaps(&uses.of(i), SWAPS)).collect();
+        let swaps: Vec<_> =
+            self.given.cached.iter().enumerate().map(|(i, c)| c.borrow().swaps(&uses.of(i), SWAPS)).collect();
         (self.since, self.rounds) = (0, self.rounds + 1);
         if self.rounds.is_multiple_of(HALVE_EVERY) {
             uses.halve();
@@ -203,11 +205,9 @@ impl Engine {
         if swaps.iter().all(Vec::is_empty) {
             return Ok(());
         }
-        self.graph.clear();
-        self.written = None;
-        let (cuda, hp, ck) = (self.given.cuda.clone(), &self.hp, &self.ck);
-        let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
-        experts::swap(&cuda, ck, hp, cached, &swaps, &mut self.stage)?;
+        // Between runs, so that the graph's calls, which read the caches as they run, are as they were.
+        let (cuda, hp, ck) = (&self.given.cuda, &self.hp, &self.ck);
+        experts::swap(cuda, ck, hp, &self.given.cached, &swaps, &mut self.stage)?;
         // The threads that read the experts took this one off its CPU.
         if let Some(cpu) = self.spare {
             kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ()).map_err(text)?;
@@ -217,7 +217,7 @@ impl Engine {
 
     /// The experts that the GPU's cache holds, of all the layers.
     pub fn slots(&self) -> usize {
-        self.given.cached.iter().map(|c| c.slots).sum()
+        self.given.cached.iter().map(|c| c.borrow().slots).sum()
     }
 
     /// Of the experts the routing chose since the engine was made, how many, and how many the GPU's cache held.
@@ -228,7 +228,11 @@ impl Engine {
     /// Whether the GPU's cache holds each expert of each layer.
     #[cfg(test)]
     pub(crate) fn held(&self) -> Vec<Vec<bool>> {
-        self.given.cached.iter().map(|c| c.held.iter().map(|&slot| slot != experts::NONE).collect()).collect()
+        self.given
+            .cached
+            .iter()
+            .map(|c| c.borrow().held.all().iter().map(|&slot| slot != experts::NONE).collect())
+            .collect()
     }
 
     /// Makes the caches of full attention `rows` rows each, with the sequence's positions where they were, and the
@@ -239,6 +243,7 @@ impl Engine {
         self.written = None;
         let (cuda, hp, old) = (self.given.cuda.clone(), &self.hp, self.memory.rows().unwrap_or(rows));
         let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
+        let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
         if rows > old {
             // The least used experts of each layer, as many bytes of each, until the growth has the memory.
             let need = self.memory.growth(rows) + self.reserve;

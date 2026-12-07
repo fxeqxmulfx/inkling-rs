@@ -4,6 +4,7 @@
 //! some back as the caches of K and V grow, and takes them again, from the checkpoint, as they shrink. The nodes count
 //! the experts the routing chooses, and the engine puts the most used in the cache in the place of the least.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -21,6 +22,34 @@ use crate::{Result, text};
 
 /// What `table` holds of an expert that the cache does not: a number not below any count of slots.
 pub const NONE: u32 = u32::MAX;
+
+/// The slot of each expert of a layer, or [`NONE`], as the host has it: the nodes' threads read it as they run a step,
+/// and the engine changes it between steps.
+pub struct Held([AtomicU32; EXPERTS]);
+
+impl Held {
+    /// No expert held.
+    fn new() -> Held {
+        Held(std::array::from_fn(|_| AtomicU32::new(NONE)))
+    }
+
+    /// The slot of expert `e`, or [`NONE`], as of one past the layer's experts.
+    pub fn get(&self, e: usize) -> u32 {
+        self.0.get(e).map_or(NONE, |slot| slot.load(Ordering::Relaxed))
+    }
+
+    /// Makes `slot` the slot of expert `e`.
+    fn set(&self, e: usize, slot: u32) {
+        if let Some(at) = self.0.get(e) {
+            at.store(slot, Ordering::Relaxed);
+        }
+    }
+
+    /// The slot of each expert.
+    pub fn all(&self) -> [u32; EXPERTS] {
+        std::array::from_fn(|e| self.get(e))
+    }
+}
 
 /// A layer's experts as the checkpoint has them: the codes and the scales of gate_up and of down, each
 /// `[experts][rows][.]`, and the factors of each expert's two.
@@ -98,7 +127,7 @@ pub struct Cached {
     pub slots: usize,
     /// The slot of each expert, or [`NONE`]: on the GPU, and as the host has it.
     pub table: Buffer<u32>,
-    pub held: Vec<u32>,
+    pub held: Arc<Held>,
     pub gate_up: Bank,
     pub down: Bank,
     /// The factor of each expert's gate_up and down, `[128]` each.
@@ -116,7 +145,7 @@ impl Cached {
             order,
             slots: 0,
             table: cuda.upload(&[NONE; EXPERTS]).map_err(text)?,
-            held: vec![NONE; EXPERTS],
+            held: Arc::new(Held::new()),
             gate_up: Bank::new(cuda, format, 2 * nff, n)?,
             down: Bank::new(cuda, format, n, nff)?,
             factors: [gf?, df?],
@@ -161,10 +190,10 @@ impl Cached {
         self.down.resize(slots, d)?;
         for slot in self.slots..slots {
             self.write(hp, slot, self.order[slot], fill)?;
-            self.held[self.order[slot]] = slot as u32;
+            self.held.set(self.order[slot], slot as u32);
         }
         self.slots = slots;
-        self.table.write(&self.held).map_err(text)
+        self.table.write(&self.held.all()).map_err(text)
     }
 
     /// The swaps that put in the cache experts used more than some it holds, by `uses` of each, `most` at most, as
@@ -179,9 +208,9 @@ impl Cached {
             return Ok(());
         }
         for &e in &self.order[slots..self.slots] {
-            self.held[e] = NONE;
+            self.held.set(e, NONE);
         }
-        self.table.write(&self.held).map_err(text)?;
+        self.table.write(&self.held.all()).map_err(text)?;
         self.slots = slots;
         let [gu, d] = self.each(hp);
         self.gate_up.resize(slots, gu)?;
@@ -262,15 +291,16 @@ pub fn swap(
     cuda: &Cuda,
     ck: &Checkpoint,
     hp: &Hp,
-    cached: &mut [Cached],
+    cached: &[RefCell<Cached>],
     swaps: &[Vec<(usize, usize)>],
     stage: &mut Stage,
 ) -> Result<()> {
     // Where each matrix goes, in the stage and in the cache.
     let (mut coming, mut slots, mut cursors) = (vec![], vec![], [0; 3]);
     for (i, (c, swaps)) in cached.iter().zip(swaps).enumerate() {
+        let c = c.borrow();
         for &(out, e) in swaps {
-            let slot = c.held.get(out).map_or(NONE, |&s| s) as usize;
+            let slot = c.held.get(out) as usize;
             let at = c.order.iter().position(|&x| x == e);
             let Some(at) = at.filter(|&at| at >= c.slots && slot < c.slots) else {
                 return Err(format!(
@@ -297,7 +327,7 @@ pub fn swap(
             (words.host_mut().map_err(text)?, halves.host_mut().map_err(text)?, bytes.host_mut().map_err(text)?);
         let mut jobs = vec![];
         for x in &coming {
-            let format = cached.get(x.i).ok_or("a layer past the caches")?.format;
+            let format = cached.get(x.i).ok_or("a layer past the caches")?.borrow().format;
             let codes = take(&mut w, x.words.len())?;
             let scales = match format {
                 Format::Nvfp4 => take(&mut h, x.scales.len())?.as_mut_bytes(),
@@ -325,7 +355,8 @@ pub fn swap(
         failed.into_inner().unwrap_or_else(PoisonError::into_inner)?;
     }
     for x in &coming {
-        let c = cached.get_mut(x.i).ok_or("a layer past the caches")?;
+        let mut c = cached.get(x.i).ok_or("a layer past the caches")?.borrow_mut();
+        let c = &mut *c;
         let (slot, [words_each, scales_each]) = (x.slot, c.each(hp).get(x.m).copied().ok_or("a matrix past two")?);
         let (w, s) = (slot * words_each..(slot + 1) * words_each, slot * scales_each..(slot + 1) * scales_each);
         match if x.m == 0 { &mut c.gate_up } else { &mut c.down } {
@@ -340,15 +371,17 @@ pub fn swap(
         }
     }
     for (i, out, e, slot, at) in slots {
-        let c = cached.get_mut(i).ok_or("a layer past the caches")?;
+        let mut c = cached.get(i).ok_or("a layer past the caches")?.borrow_mut();
         // The expert of a slot is the one at its place in the order.
         c.order.swap(slot, at);
-        c.held[out] = NONE;
-        c.held[e] = slot as u32;
+        c.held.set(out, NONE);
+        c.held.set(e, slot as u32);
     }
-    for (c, swaps) in cached.iter_mut().zip(swaps) {
+    for (c, swaps) in cached.iter().zip(swaps) {
         if !swaps.is_empty() {
-            c.table.write(&c.held).map_err(text)?;
+            let mut c = c.borrow_mut();
+            let held = c.held.all();
+            c.table.write(&held).map_err(text)?;
         }
     }
     cuda.sync().map_err(text)
