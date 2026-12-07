@@ -1,11 +1,12 @@
 //! The positions of the slots of full attention that the window of the GPU's rings has moved past, where a sequence is
 //! longer than the GPU's memory holds the caches of. Each node holds the K and V of its blocks of [`BLOCK`] positions,
-//! as many as another, in page-locked memory of its own, which the GPU copies each position's rows to as it writes them
-//! to its ring. A token's queries go to the nodes, which give the partials of the positions before its window, the
-//! GPU's first chunks, before those of its ring's; a batch's stay at the GPU, which takes copies of the nodes' blocks,
-//! a few at a time, and keeps the softmax of the positions before each query's window for `flash` to merge; and the
-//! GPU brings the window back from the nodes where a sequence goes back to a position whose window the ring has moved
-//! past.
+//! as many as another, in page-locked memory of its own, which the GPU writes each position's rows to as it writes them
+//! to its ring: of a block, each kv head's values of each row, a head's after another's, so that a node's threads read
+//! a head's keys in a run. A token's queries go to the nodes, which give the partials of the positions before its
+//! window, the GPU's first chunks, before those of its ring's; a batch's stay at the GPU, which takes copies of the
+//! nodes' blocks, a few at a time, and keeps the softmax of the positions before each query's window for `flash` to
+//! merge; and the GPU brings the window back from the nodes where a sequence goes back to a position whose window the
+//! ring has moved past.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -15,7 +16,7 @@ use kernite_cuda::{Buffer, Cuda};
 use kernite_graph::{Common, CpuPlace, Gpu, Graph, Mem, QueuePlace};
 use kernite_graph_engine::Node;
 
-use super::{Done, Kernels, Kv, buffer, common, grid};
+use super::{Done, Kernels, Kv, buffer, common, grid, part, part_mut};
 use crate::shape::{CHUNK, GROUP, HEAD, HEADS, KV, KV_HEADS};
 use crate::{Result, text};
 
@@ -81,6 +82,12 @@ impl Layout {
     }
 }
 
+/// Where `keep` and `back` take row `row` of a node's memory, of one of its blocks: `32 (8192 b + w)`, of row `w` of
+/// block `b`, in runs of 4 values.
+fn base(row: usize) -> u32 {
+    (32 * (8 * BLOCK * (row / BLOCK) + row % BLOCK)) as u32
+}
+
 /// Positions `x` split at the multiples of [`BLOCK`]: each block, and its positions.
 fn blocks(x: Range<usize>) -> impl Iterator<Item = (usize, Range<usize>)> {
     let each = move |b: usize| (b, x.start.max(b * BLOCK)..x.end.min((b + 1) * BLOCK));
@@ -96,8 +103,9 @@ fn ring_rows(cap: usize, x: &Range<usize>) -> Range<usize> {
 /// The positions the nodes hold, and what their calls share.
 pub struct Far {
     pub layout: Layout,
-    /// Of each node, of each slot of full attention, K and then V, `[slots][2][blocks BLOCK + 1][KV]`, as
-    /// [`Layout::rows`] has them.
+    /// Of each node, of each slot of full attention, K and then V, each `[blocks][8][BLOCK][128]` and a row of `KV`
+    /// after them, of the rows that [`Layout::rows`] gives: of a block, each kv head's values of each row, a head's
+    /// after another's.
     stores: Vec<Mem<Common<u16>>>,
     /// A token's queries, clipped, and then its sinks, `[HEADS HEAD + HEADS]`.
     q: Mem<Common<f32>>,
@@ -156,14 +164,14 @@ impl Far {
         Ok(Far { layout, stores, q, parts, scratch: scratch?, staged, acc, ml })
     }
 
-    /// Writes to `g` the copies, at `gpu` by `cuda`, of the rows of K and V of slot `il` of `kv`, slot `j` of full
-    /// attention, of the `t` positions from `pos`'s to the nodes that hold them.
+    /// Writes to `g` the launches of `keep`, at `gpu`, that write the rows of K and V of slot `il` of `kv`, slot `j`
+    /// of full attention, of the `t` positions from `pos`'s to the nodes that hold them.
     #[allow(clippy::too_many_arguments)]
     pub fn keep(
         &mut self,
         g: &mut Graph<'static>,
         gpu: QueuePlace<Gpu>,
-        cuda: &Cuda,
+        kernels: &Rc<Kernels>,
         kv: &Rc<Kv>,
         pos: &Mem<[u32]>,
         il: usize,
@@ -172,7 +180,7 @@ impl Far {
     ) {
         let (layout, each) = (self.layout, self.layout.rows_of_slot() * KV);
         for (p, store) in self.stores.iter_mut().enumerate() {
-            let (c, kv) = (cuda.clone(), kv.clone());
+            let (k, kv) = (kernels.clone(), kv.clone());
             gpu.call(g, (pos.part(..), store.part_mut(layout.slot(j))), move |(pos, mut kept)| -> Done {
                 let first = pos.first().map_or(0, |&p| p as usize);
                 let ([kc, vc], at) = kv.caches(il)?;
@@ -181,9 +189,10 @@ impl Far {
                     let (ring, rows) = (ring_rows(cap, &x), layout.rows(b, &x));
                     for (values, cache) in [kc, vc].into_iter().enumerate() {
                         let cache = cache.borrow();
-                        let from = cache.part(at.start + ring.start * KV..at.start + ring.end * KV);
-                        let to = kept.part_mut(values * each + rows.start * KV..values * each + rows.end * KV);
-                        c.copy(&mut to.ok_or("rows past a node's")?, &from.ok_or("rows past the ring")?)?;
+                        let mut to = kept.part_mut(values * each..(values + 1) * each).ok_or("past a node's")?;
+                        let (g, from, runs) =
+                            (grid([ring.len(), 8, 1], [32, 1, 1]), part(&cache, at.clone())?, 32 * ring.len());
+                        k.prefill.keep(g, &from, &mut to, ring.start as u32, base(rows.start), runs as u32)?;
                     }
                 }
                 Ok(())
@@ -281,7 +290,7 @@ impl Far {
                     }
                     let g = grid([KV_HEADS, t.div_ceil(16), 1], [4, 8, 1]);
                     let fresh = u32::from(p == 0 && from == 0);
-                    let [t32, first, count, last] = [t, first, count * BLOCK, from + count - 1].map(|x| x as u32);
+                    let [t32, first, count, last] = [t, first, count, from + count - 1].map(|x| x as u32);
                     let [nodes, node, window] = [layout.nodes, p, layout.window].map(|x| x as u32);
                     let [qstride, sinks] = [qrows / 4, sinks.start].map(|x| x as u32);
                     for h in 0..GROUP as u32 {
@@ -319,14 +328,14 @@ impl Far {
         }
     }
 
-    /// Writes to `g` the copies, at `gpu` by `cuda`, that bring back to the ring of slot `il` of `kv`, slot `j` of full
-    /// attention, the positions of the window of a token at `pos` that it has moved past, of a sequence of `len`.
+    /// Writes to `g` the launches of `back`, at `gpu`, that bring back to the ring of slot `il` of `kv`, slot `j` of
+    /// full attention, the positions of the window of a token at `pos` that it has moved past, of a sequence of `len`.
     #[allow(clippy::too_many_arguments)]
     pub fn back(
         &self,
         g: &mut Graph<'static>,
         gpu: QueuePlace<Gpu>,
-        cuda: &Cuda,
+        kernels: &Rc<Kernels>,
         kv: &Rc<Kv>,
         il: usize,
         j: usize,
@@ -339,15 +348,21 @@ impl Far {
             return;
         }
         for (b, x) in blocks(gone) {
-            let (c, kv, (ring, rows)) = (cuda.clone(), kv.clone(), (ring_rows(cap, &x), layout.rows(b, &x)));
+            let (k, kv, (ring, rows)) = (kernels.clone(), kv.clone(), (ring_rows(cap, &x), layout.rows(b, &x)));
             let store = &self.stores[b % layout.nodes];
             gpu.call(g, store.part(layout.slot(j)), move |kept| -> Done {
                 let ([kc, vc], at) = kv.caches(il)?;
                 for (values, cache) in [kc, vc].into_iter().enumerate() {
                     let mut cache = cache.borrow_mut();
-                    let to = cache.part_mut(at.start + ring.start * KV..at.start + ring.end * KV);
-                    let from = kept.part(values * each + rows.start * KV..values * each + rows.end * KV);
-                    c.copy(&mut to.ok_or("rows past the ring")?, &from.ok_or("rows past a node's")?)?;
+                    let from = kept.part(values * each..(values + 1) * each).ok_or("past a node's")?;
+                    let g = grid([8, ring.len(), 1], [32, 1, 1]);
+                    k.prefill.back(
+                        g,
+                        &from,
+                        &mut part_mut(&mut cache, at.clone())?,
+                        ring.start as u32,
+                        base(rows.start),
+                    )?;
                 }
                 Ok(())
             });

@@ -762,15 +762,17 @@ pub mod kernels {
         bra(each_token);
         label(stored);
     }
+
     /// The partials of a batch of `tokens` at positions `pos` on, of query head `3 ctaid.x + j` of kv head `ctaid.x`,
-    /// of `count` keys of `k` and `v` `[count][8][128]`, f16, of positions that node `node` of `nodes` holds, in blocks
-    /// of 1024, `nodes` blocks apart: its blocks from block `last` of its down, and each block's positions from its
-    /// last down, so that row `r` is position `1024 ((last - r / 1024) nodes + node) + 1023 - r % 1024`. A query at
-    /// position `p` takes the keys before its window, `p + 1 - window`, and the others none; a key's score is `scale
-    /// q . k - sink`, as `flash`'s of a key past the relative profiles. They join each query's softmax in `acc` and `ml`,
-    /// or start it where `fresh` is 1: the sums of the values weighed, `[tokens][3072]`, as `flash` writes its output,
-    /// and the most score and the sum of the exps, `[3][tokens][32][2]`, of head `3 kvh + j` at `4 kvh` to `4 kvh + 3`
-    /// of a token's 32, the same at each. The blocks, their queries and their tiles are `flash`'s.
+    /// of the keys of `blocks` blocks of `k` and `v` `[blocks][8][1024][128]`, f16, each block's kv heads' 128 values
+    /// of each of its rows, a head's after another's, as `keep` writes them, of positions that node `node` of `nodes`
+    /// holds, in blocks of 1024, `nodes` blocks apart: its blocks from block `last` of its down, and each block's
+    /// positions from its last down, so that row `r` is position `1024 ((last - r / 1024) nodes + node) + 1023 - r %
+    /// 1024`. A query at position `p` takes the keys before its window, `p + 1 - window`, and the others none; a key's
+    /// score is `scale q . k - sink`, as `flash`'s of a key past the relative profiles. They join each query's softmax
+    /// in `acc` and `ml`, or start it where `fresh` is 1: the sums of the values weighed, `[tokens][3072]`, as `flash`
+    /// writes its output, and the most score and the sum of the exps, `[3][tokens][32][2]`, of head `3 kvh + j` at `4
+    /// kvh` to `4 kvh + 3` of a token's 32, the same at each. The blocks, their queries and their tiles are `flash`'s.
     pub extern "ptx-kernel" fn far(
         q: *const f32,
         qp: *const f32,
@@ -780,7 +782,7 @@ pub mod kernels {
         ml: *mut f32,
         tokens: u32,
         pos: u32,
-        count: u32,
+        blocks: u32,
         last: u32,
         nodes: u32,
         node: u32,
@@ -879,15 +881,27 @@ pub mod kernels {
             mov.f32(o[i], 0.0);
         }
         // The keys, 16 at a time.
-        let (kb, key, ce, cv): (u32, u32, u32, u32);
+        // Of each block, 16 at a time: key `kb` is row `tw` of block `bi`.
+        let (kb, key, count, ce, cv, bi, tw, base): (u32, u32, u32, u32, u32, u32, u32, u32);
+        mul.lo.u32(count, blocks, 1024);
         mul.lo.u32(ce, count, 512);
         shl.b32(cv, ce, 1);
         mov.u32(kb, 0);
+        mov.u32(bi, 0);
         label(each_block);
-        setp.ge.u32(past, kb, count);
+        setp.ge.u32(past, bi, blocks);
         if past {
             bra(keys_done);
         }
+        mov.u32(tw, 0);
+        label(each_tile);
+        setp.ge.u32(past, tw, 1024);
+        if past {
+            bra(block_done);
+        }
+        // The row of the kv head's 128 values of the tile's first key.
+        mad.lo.u32(base, bi, 8, kvh);
+        mad.lo.u32(base, base, 1024, tw);
         {
             // The scores of the 16 keys from `kb`: `s[4 nt + 2 w + p]` of row g + 8w and key `kb + 8 nt + 2c + p`.
             let s: [f32; 8];
@@ -896,17 +910,15 @@ pub mod kernels {
             }
             for nt in 0..2 {
                 let (row, col): (u32, u32);
-                add.u32(key, kb, (8 * nt) as u32);
-                add.u32(key, key, g);
-                mov.u32(row, key);
+                add.u32(row, base, (8 * nt) as u32);
+                add.u32(row, row, g);
                 for ks in 0..8 {
                     let b: [f16x2; 2];
                     let pair: [b16; 2];
                     for half in 0..2 {
                         cvt.rn.f16x2.f32(b[half], 0.0, 0.0);
-                        mad.lo.u32(col, kvh, 64, c);
-                        add.u32(col, col, (8 * ks + 4 * half) as u32);
-                        mad.lo.u32(e, row, 512, col);
+                        add.u32(col, c, (8 * ks + 4 * half) as u32);
+                        mad.lo.u32(e, row, 64, col);
                         setp.lt.u32(inside, e, ce);
                         mad.wide.u32(at, e, 4, k);
                         if inside {
@@ -1005,7 +1017,7 @@ pub mod kernels {
             // V^T, as the first: dimensions g and g + 8 of each 16, of keys 2c, 2c + 1, and 8 after.
             let vkey: [u32; 4];
             for j in 0..4 {
-                add.u32(vkey[j], kb, (8 * (j / 2) + j % 2) as u32);
+                add.u32(vkey[j], base, (8 * (j / 2) + j % 2) as u32);
                 mad.lo.u32(vkey[j], c, 2, vkey[j]);
             }
             for mt in 0..8 {
@@ -1016,10 +1028,9 @@ pub mod kernels {
                         for p in 0..2 {
                             let (row, col): (u32, u32);
                             mov.b16(pair[p], 0);
-                            mad.lo.u32(col, kvh, 128, g);
-                            add.u32(col, col, (16 * mt + 8 * hh) as u32);
+                            add.u32(col, g, (16 * mt + 8 * hh) as u32);
                             mov.u32(row, vkey[2 * kh + p]);
-                            mad.lo.u32(e, row, 1024, col);
+                            mad.lo.u32(e, row, 128, col);
                             setp.lt.u32(inside, e, cv);
                             mad.wide.u32(at, e, 2, v);
                             if inside {
@@ -1039,8 +1050,12 @@ pub mod kernels {
                 }
             }
             add.u32(kb, kb, 16);
-            bra(each_block);
+            add.u32(tw, tw, 16);
+            bra(each_tile);
         }
+        label(block_done);
+        add.u32(bi, bi, 1);
+        bra(each_block);
         label(keys_done);
         // Each row's sum.
         for w in 0..2 {
@@ -1173,6 +1188,67 @@ pub mod kernels {
         bra(each_token);
         label(stored);
     }
+
+    /// Copies rows `from` on of `ring` `[rows][1024]`, f16, the K or V of a run of positions in one block, a row each
+    /// `ctaid.x`, to the rows from `base` on of a block of `kept` `[blocks][8][1024][128]`, whose kv heads' 128 values
+    /// of each of its rows are a head's after another's: `base` is `32 (8192 b + w)` of row `w` of block `b`, as runs
+    /// of 4 values are counted, and `runs` is 32 of each row, 32768 at most. A block of 32 threads takes a head's row,
+    /// the head `ctaid.y`, and a thread a run.
+    pub extern "ptx-kernel" fn keep(ring: *const u16, kept: *mut u16, from: u32, base: u32, runs: u32) {
+        let (r, size, x, y, i, e): (u32, u32, u32, u32, u32, u32);
+        let past: pred;
+        let at: u64;
+        let p: [b16; 4];
+        mov.u32(r, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(x, tid.x);
+        mov.u32(y, ctaid.y);
+        mad.lo.u32(i, r, size, x);
+        setp.ge.u32(past, i, 32768);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, i, runs);
+        if past {
+            ret();
+        }
+        add.u32(e, from, r);
+        mad.lo.u32(e, e, 256, x);
+        mad.lo.u32(e, y, 32, e);
+        mad.wide.u32(at, e, 8, ring);
+        ld.global.nc.v4.b16((p[0], p[1], p[2], p[3]), [at]);
+        mad.lo.u32(e, y, 32768, i);
+        add.u32(e, e, base);
+        mad.wide.u32(at, e, 8, kept);
+        st.global.v4.b16([at], (p[0], p[1], p[2], p[3]));
+    }
+
+    /// Copies back what `keep` copied: the rows from `base` on of a block of `kept`, a row each `ctaid.y`, to rows `to`
+    /// on of `ring`, as `keep` has them. A block of 32 threads takes a head's row, the head `ctaid.x`.
+    pub extern "ptx-kernel" fn back(kept: *const u16, ring: *mut u16, to: u32, base: u32) {
+        let (y, size, x, r, i, e): (u32, u32, u32, u32, u32, u32);
+        let past: pred;
+        let at: u64;
+        let p: [b16; 4];
+        mov.u32(y, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(x, tid.x);
+        mov.u32(r, ctaid.y);
+        mad.lo.u32(i, y, size, x);
+        setp.ge.u32(past, i, 256);
+        if past {
+            ret();
+        }
+        mad.lo.u32(e, y, 32768, base);
+        mad.lo.u32(e, r, 32, e);
+        add.u32(e, e, x);
+        mad.wide.u32(at, e, 8, kept);
+        ld.global.v4.b16((p[0], p[1], p[2], p[3]), [at]);
+        add.u32(e, to, r);
+        mad.lo.u32(e, e, 256, i);
+        mad.wide.u32(at, e, 8, ring);
+        st.global.v4.b16([at], (p[0], p[1], p[2], p[3]));
+    }
 }
 
 #[cfg(test)]
@@ -1180,6 +1256,18 @@ mod tests {
     use kernite_cuda::{Cuda, Grid, f16};
 
     use super::kernels::Kernels;
+
+    /// Rows of 1024 values, a multiple of 1024 of them, as `keep` writes them: of each block, each kv head's 128 values
+    /// of each row, a head's after another's.
+    fn heads(rows: &[u16]) -> Vec<u16> {
+        let mut out = vec![];
+        for b in rows.chunks(1024 * 1024) {
+            for g in 0..8 {
+                (0..1024).for_each(|r| out.extend_from_slice(&b[r * 1024 + g * 128..][..128]));
+            }
+        }
+        out
+    }
 
     /// `far`'s softmax of each query and head over the positions before its window, of two launches, a block each,
     /// the first of which starts it: the most score and the sum of the exps of the scores less it, and the values
@@ -1211,10 +1299,10 @@ mod tests {
         let (mut acc, mut ml) = (cuda.alloc::<f32>(t * 3072).unwrap(), cuda.alloc::<f32>(t * 192).unwrap());
         for (b, fresh) in [(1, 1), (0, 0)] {
             let at = (1 - b) * 1024 * 1024..(2 - b) * 1024 * 1024;
-            let (kb, vb) = (cuda.upload(&kh[at.clone()]).unwrap(), cuda.upload(&vh[at]).unwrap());
+            let (kb, vb) = (cuda.upload(&heads(&kh[at.clone()])).unwrap(), cuda.upload(&heads(&vh[at])).unwrap());
             for j in 0..3 {
                 let g = Grid { blocks: [8, t.div_ceil(16) as u32, 1], threads: [4, 8, 1], shared: 0 };
-                let at = [t, pos, 1024, b, 1, 0, window, 8, 0, j, fresh].map(|x| x as u32);
+                let at = [t, pos, 1, b, 1, 0, window, 8, 0, j, fresh].map(|x| x as u32);
                 k.far(
                     g, &qg, &qpg, &kb, &vb, &mut acc, &mut ml, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7],
                     at[8], at[9], at[10], scale,
@@ -1280,11 +1368,12 @@ mod tests {
         let (kc, vc) = (cuda.upload(&kh).unwrap(), cuda.upload(&vh).unwrap());
         let proj = cuda.alloc::<u32>((32 + 1024) * 8).unwrap();
         // Positions 0 to 1023, the ring's last 1024 rows, as a node's block 0.
-        let (kb, vb) = (cuda.upload(&kh[1024 * 1024..]).unwrap(), cuda.upload(&vh[1024 * 1024..]).unwrap());
+        let (kb, vb) =
+            (cuda.upload(&heads(&kh[1024 * 1024..])).unwrap(), cuda.upload(&heads(&vh[1024 * 1024..])).unwrap());
         let (mut acc, mut ml) = (cuda.alloc::<f32>(t * 3072).unwrap(), cuda.alloc::<f32>(t * 192).unwrap());
         let g = Grid { blocks: [8, t.div_ceil(16) as u32, 1], threads: [4, 8, 1], shared: 0 };
         for j in 0..3 {
-            let at = [t, pos, 1024, 0, 1, 0, window, 24, 0, j, 1].map(|x| x as u32);
+            let at = [t, pos, 1, 0, 1, 0, window, 24, 0, j, 1].map(|x| x as u32);
             k.far(
                 g, &qg, &qpg, &kb, &vb, &mut acc, &mut ml, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7],
                 at[8], at[9], at[10], scale,

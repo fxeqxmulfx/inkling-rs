@@ -1,6 +1,6 @@
 //! The attention of a token to the keys of a slot of full attention that the GPU's window has moved past, which the
-//! host holds: rows of the slot's 8 kv heads' 128 f16 values, of K and of V, as the GPU's caches have them. A node
-//! takes chunks of the rows; each of its threads keeps the softmax of each kv head's 3 query heads over the chunks it
+//! host holds: blocks of rows of the slot's 8 kv heads' 128 f16 values, of K and of V, each kv head's values of each
+//! row of a block a head's after another's, so that a head's keys are a run. A node takes chunks of the rows; each of its threads keeps the softmax of each kv head's 3 query heads over the chunks it
 //! takes, as `partials` keeps a chunk's on the GPU, and the node merges its threads': the most score `m`, the sum `l`
 //! of `e^(s - m)`, and the sum of the values weighed so, which `reduce` on the GPU merges with the GPU's chunks.
 
@@ -10,14 +10,16 @@ use kernite_cpu::{Error, Grid, Items, Rows, launch_parts};
 
 /// The f16 values of a row of K or V: 8 kv heads of 128.
 const ROW: usize = 1024;
+/// The rows of a block, whose values are those of each kv head in turn: its 128 of each row, a row after another.
+pub const BLOCK: usize = 1024;
 /// The floats of the softmax of a kv head's 3 query heads: their most scores, their sums, and their values' sums.
 const STATE: usize = 6 + 3 * 128;
 /// A thread's floats: the softmax of each of the 8 kv heads, and the scores of a chunk's 128 keys of each query head.
 pub const SCRATCH: usize = 8 * STATE + 3 * 128;
 
 /// The softmax partials of a token's query heads, `q` `[24][128]`, over the keys and values `k` and `v`,
-/// `[rows][8][128]`, of the rows of each of `chunks`, 128 at most each, on the threads of `grid`: `k` and `v` have a
-/// row past the last that a chunk reaches, so that a kv head's values of each row are 1024 in a row from the row's own.
+/// `[blocks][8][BLOCK][128]` and a row of 1024 after them, of the rows of each of `chunks`, 128 at most each, of one
+/// block each, on the threads of `grid`.
 /// Head `h`'s score of a key is `scale q[h] . k - sinks[h]`, as on the GPU. Of kv head `g`, the values' sum of query
 /// head `3 g + j` goes to row `g` of `acc[j]`, `[8][128]`, and its most score and its sum to floats `j` and `3 + j` of
 /// row `g` of `ml`, `[8][128]`: a sum of 0 where there is no key. `scratch` has [`SCRATCH`] floats for each thread; a
@@ -35,8 +37,12 @@ pub fn partials(
     ml: &mut [f32],
 ) -> Result<(), Error> {
     assert!(q.len() == 24 * 128 && sinks.len() == 24, "{} queries' floats and {} sinks", q.len(), sinks.len());
-    let rows = k.len().min(v.len()) / ROW;
-    assert!(chunks.iter().all(|c| c.len() <= 128 && c.end < rows), "a chunk of more than 128 rows or past {rows}");
+    let rows = k.len().min(v.len()).saturating_sub(ROW) / ROW / BLOCK * BLOCK;
+    let within = |c: &Range<usize>| c.is_empty() || c.start / BLOCK == (c.end - 1) / BLOCK;
+    assert!(
+        chunks.iter().all(|c| c.len() <= 128 && c.end <= rows && within(c)),
+        "a chunk of more than 128 rows, or past {rows}, or of two blocks"
+    );
     let q: Vec<f32> = q.iter().map(|x| x * scale).collect();
     // Each thread's softmax of each kv head has no key yet, and so has that of a thread that takes none.
     for thread in scratch.as_chunks_mut::<SCRATCH>().0 {
@@ -57,9 +63,10 @@ pub fn partials(
             else {
                 continue;
             };
-            // The 1024 values from the kv head's of the chunk's first row, of each row, and of V the 96 after, which
+            // The kv head's 128 values of each row of the chunk, in a run in its block, and of V the 96 after, which
             // its last 32 dimensions' are as many from.
-            let at = rows.start * ROW + g * 128..rows.end * ROW + g * 128;
+            let start = ((rows.start / BLOCK * 8 + g) * BLOCK + rows.start % BLOCK) * 128;
+            let at = start..start + rows.len() * 128;
             let k = k.get(at.clone()).unwrap_or_default();
             let v = v.get(at.start..at.end + 96).unwrap_or_default();
             chunk(q, sinks, k, v, rows.len(), state, s);
@@ -70,7 +77,7 @@ pub fn partials(
 }
 
 /// Takes `count` keys and values into `state`, the softmax of a kv head's 3 query heads `q`, `[3][128]`, less their
-/// `sinks`: `k` has 1024 values of each key, its 128 first, and `v` so and 96 after. `s` is room for the scores.
+/// `sinks`: `k` has 128 values of each key, and `v` so and 96 after. `s` is room for the scores.
 fn chunk(q: &[f32], sinks: &[f32], k: &[u16], v: &[u16], count: usize, state: &mut [f32; STATE], s: &mut [f32]) {
     if count == 0 {
         return;
@@ -93,7 +100,7 @@ fn chunk(q: &[f32], sinks: &[f32], k: &[u16], v: &[u16], count: usize, state: &m
         *l += row[..count.min(128)].iter().sum::<f32>();
     }
     for d in (0..128).step_by(32) {
-        kernels::weigh(s, v.get(d..d + count * ROW).unwrap_or_default(), &mut state[6 + d..]);
+        kernels::weigh(s, v.get(d..d + count * 128).unwrap_or_default(), &mut state[6 + d..]);
     }
 }
 
@@ -161,21 +168,58 @@ mod kernels {
         vmovaps(x, n);
     }
 
-    /// The scores of keys: `s[128 j + i]`, query `j` of `q`, `[3][128]`, times key `i`, the first 128 f16 values of
-    /// elements `1024 i` to `1024 i + 1023` of `k`: 128 keys at most, as many as `k` has rows of 1024.
+    /// The scores of keys: `s[128 j + i]`, query `j` of `q`, `[3][128]`, times key `i`, f16 values `128 i` to `128 i +
+    /// 127` of `k`: 128 keys at most, as many as `k` has rows of 128.
+    ///
+    /// Four keys at a time, whose 12 sums stay in registers with the queries' 3 vectors of each 8 dimensions, so that
+    /// the loads of 4 rows are in flight at once and no sum waits for its last; then the keys left one at a time.
     pub extern "sysv64" fn scores(q: &[f32], k: &[u16], s: &mut [f32]) {
         let (i, e, end): (gpr, gpr, gpr);
-        let (t, h): (ymm, ymm);
-        let a: [ymm; 3];
+        let t: ymm;
+        let b: [ymm; 3];
+        let a: [ymm; 12];
         cmp(q.len, 384);
         jb(done);
         zero(i);
         zero(e);
-        label(key);
+        label(four);
+        lea(end, [i + 260]);
+        cmp(end, s.len);
+        ja(one);
+        lea(end, [e + 512]);
+        cmp(end, k.len);
+        ja(one);
+        for x in a {
+            zero(x);
+        }
+        for d in 0..16 {
+            for j in 0..3 {
+                vmovups(b[j], [q + 512 * j + 32 * d]);
+            }
+            for n in 0..4 {
+                vcvtph2ps(t, [k + e * 2 + 256 * n + 16 * d]);
+                for j in 0..3 {
+                    vfmadd231ps(a[4 * j + n], b[j], t);
+                }
+            }
+        }
+        // Of each query, the 4 keys' sums: pairs, then quads, of each half, and then the halves.
+        for j in 0..3 {
+            vhaddps(a[4 * j], a[4 * j], a[4 * j + 1]);
+            vhaddps(a[4 * j + 2], a[4 * j + 2], a[4 * j + 3]);
+            vhaddps(a[4 * j], a[4 * j], a[4 * j + 2]);
+            vextractf128(t.xmm, a[4 * j], 1);
+            vaddps(a[4 * j].xmm, a[4 * j].xmm, t.xmm);
+            vmovups([s + i * 4 + 512 * j], a[4 * j].xmm);
+        }
+        add(i, 4);
+        add(e, 512);
+        jmp(four);
+        label(one);
         lea(end, [i + 257]);
         cmp(end, s.len);
         ja(done);
-        lea(end, [e + 1024]);
+        lea(end, [e + 128]);
         cmp(end, k.len);
         ja(done);
         for j in 0..3 {
@@ -188,12 +232,12 @@ mod kernels {
             }
         }
         for j in 0..3 {
-            hsum(a[j], h);
+            hsum(a[j], b[0]);
             vmovss([s + i * 4 + 512 * j], a[j].xmm);
         }
         add(i, 1);
-        add(e, 1024);
-        jmp(key);
+        add(e, 128);
+        jmp(one);
         label(done);
     }
 
@@ -218,8 +262,8 @@ mod kernels {
     }
 
     /// `acc[128 j + d] += sum p[128 j + i] v_i[d]` of query `j` of 3 and dimension `d` of 32, of each value `i` of
-    /// `v`, the first 32 f16 values of its elements `1024 i` to `1024 i + 1023`: 128 at most, as many as `v` has rows
-    /// of 1024. `acc` has 288 floats at least.
+    /// `v`, the first 32 f16 values of its elements `128 i` to `128 i + 127`: 128 at most, as many as `v` has rows of
+    /// 128. `acc` has 288 floats at least.
     ///
     /// The 12 vectors of the sums stay in registers, and each value's 3 weights are broadcast once.
     pub extern "sysv64" fn weigh(p: &[f32], v: &[u16], acc: &mut [f32]) {
@@ -240,7 +284,7 @@ mod kernels {
         lea(end, [i + 257]);
         cmp(end, p.len);
         ja(stored);
-        lea(end, [e + 1024]);
+        lea(end, [e + 128]);
         cmp(end, v.len);
         ja(stored);
         for j in 0..3 {
@@ -253,7 +297,7 @@ mod kernels {
             }
         }
         add(i, 1);
-        add(e, 1024);
+        add(e, 128);
         jmp(key);
         label(stored);
         for j in 0..3 {
@@ -300,8 +344,9 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((seed >> 33) as u32 % 2000) as f32 / 1000.0 - 1.0
         };
-        let rows = 301;
-        let (k, v): (Vec<u16>, Vec<u16>) = (0..rows * ROW).map(|_| (half(next()), half(next()))).unzip();
+        let (k, v): (Vec<u16>, Vec<u16>) = (0..(BLOCK + 1) * ROW).map(|_| (half(next()), half(next()))).unzip();
+        // Value `d` of kv head `g` of row `r` of the block.
+        let at = |r: usize, g: usize, d: usize| (g * BLOCK + r) * 128 + d;
         let q: Vec<f32> = (0..24 * 128).map(|_| next()).collect();
         let sinks: Vec<f32> = (0..24).map(|_| next()).collect();
         let chunks = [0..128, 128..128, 128..200, 250..300];
@@ -315,8 +360,7 @@ mod tests {
         for h in 0..24 {
             let (g, j) = (h / 3, h % 3);
             let score = |r: usize| -> f64 {
-                let dot: f64 =
-                    (0..128).map(|d| f64::from(q[h * 128 + d]) * f64::from(value(k[r * ROW + g * 128 + d]))).sum();
+                let dot: f64 = (0..128).map(|d| f64::from(q[h * 128 + d]) * f64::from(value(k[at(r, g, d)]))).sum();
                 f64::from(scale) * dot - f64::from(sinks[h])
             };
             let most = keys.iter().map(|&r| score(r)).fold(f64::NEG_INFINITY, f64::max);
@@ -327,11 +371,8 @@ mod tests {
             assert!((l_at - sum).abs() <= 1e-4 * sum, "head {h}: sum {l_at} for {sum}");
             let acc = [&a0, &a1, &a2][j];
             for d in 0..128 {
-                let want: f64 = keys
-                    .iter()
-                    .map(|&r| (score(r) - most).exp() * f64::from(value(v[r * ROW + g * 128 + d])))
-                    .sum::<f64>()
-                    / sum;
+                let want: f64 =
+                    keys.iter().map(|&r| (score(r) - most).exp() * f64::from(value(v[at(r, g, d)]))).sum::<f64>() / sum;
                 let got = f64::from(acc[g * 128 + d]) * (m - most).exp() / l_at;
                 assert!((got - want).abs() <= 1e-4, "head {h} dimension {d}: {got} for {want}");
             }

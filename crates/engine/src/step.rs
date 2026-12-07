@@ -1248,7 +1248,7 @@ impl Memory {
                 },
             );
             if let (Some(far), Some(j)) = (&mut m.far, full) {
-                far.keep(g, gpu, &given.cuda, &m.kv, &m.pos, il, j, t);
+                far.keep(g, gpu, &given.kernels, &m.kv, &m.pos, il, j, t);
             }
         } else {
             for (values, proj, d, rings) in
@@ -1296,7 +1296,7 @@ impl Memory {
                 });
             }
             if let (Some(far), Some(j)) = (&mut m.far, full) {
-                far.keep(g, gpu, &given.cuda, &m.kv, &m.pos, il, j, t);
+                far.keep(g, gpu, &given.kernels, &m.kv, &m.pos, il, j, t);
             }
             let of_tokens = |p: &std::ops::Range<usize>| p.start..(t - 1) * qrows + p.end;
             let (k, w, q32) = (given.kernels.clone(), given.weights.clone(), qrows as u32);
@@ -1984,7 +1984,7 @@ impl Memory {
         }
         if let Some(far) = m.far.as_ref().filter(|_| back) {
             for (j, &il) in m.kv.full.iter().enumerate() {
-                far.back(g, gpu, cuda, &m.kv, il, j, pos, len);
+                far.back(g, gpu, &given.kernels, &m.kv, il, j, pos, len);
             }
         }
         if saved == Saved::Checkpoint || pos == 0 {
