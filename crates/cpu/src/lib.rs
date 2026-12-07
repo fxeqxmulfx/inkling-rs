@@ -12,6 +12,7 @@
 
 mod dense;
 mod experts;
+pub mod far;
 pub mod mxfp8;
 pub mod nvfp4;
 mod situ;

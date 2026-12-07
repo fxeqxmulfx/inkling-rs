@@ -46,6 +46,10 @@ pub struct Options {
     /// The rows of the vocabulary head that the GPU holds, the nodes holding the others; where none, as many as leave
     /// room besides the projections for those caches.
     pub head: Option<usize>,
+    /// The most rows of each cache of full attention, a multiple of 1024, past which it is a ring of the window of a
+    /// token's last positions, the nodes holding all of them; where none, as many as the GPU's memory holds, where
+    /// that is less than `ctx`'s.
+    pub ring: Option<usize>,
 }
 
 impl Default for Options {
@@ -59,6 +63,7 @@ impl Default for Options {
             outputs: None,
             qkv: None,
             head: None,
+            ring: None,
         }
     }
 }
@@ -275,8 +280,25 @@ impl Engine {
             }
         }
         drop(all);
+        // A sequence longer than the GPU's memory holds the caches of full attention of: each is a ring of the window
+        // of a token's last positions, with room for a batch's after them, as a sliding window's is, and the nodes
+        // hold all the positions.
         let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
-        let ctx = options.ctx.min(memory.longest(free));
+        let longest = memory.longest(free);
+        let staged = crate::step::far::gpu_bytes(batch, granule);
+        let ring = options
+            .ring
+            .or_else(|| (options.ctx > longest).then(|| memory.longest(free.saturating_sub(staged)) + 16))
+            .filter(|&rows| rows < options.ctx + 16);
+        let ctx = match ring {
+            Some(rows) => {
+                let window = rows.saturating_sub(T_MAX.max(batch));
+                let threads: Vec<usize> = cpus.iter().map(|&(_, threads)| threads).collect();
+                memory.far(&mut graph, &cuda, &nodes, &threads, (options.ctx, rows, window), spare)?;
+                options.ctx
+            }
+            None => options.ctx.min(longest),
+        };
         if ctx < options.ctx.min(batch) {
             return Err(format!("the GPU's memory left holds the caches of a sequence of {ctx} tokens, under a batch"));
         }
@@ -413,11 +435,14 @@ impl Engine {
         if pos + tokens.len() > self.ctx {
             return Err(format!("a sequence of {} tokens; the engine was made for {}", pos + tokens.len(), self.ctx));
         }
-        // The caches of full attention grow by a quarter at least, so that a long sequence copies its rows few times.
+        // The caches of full attention grow by a quarter at least, so that a long sequence copies its rows few times,
+        // to a ring's rows at most.
+        let most = self.memory.ring().unwrap_or(usize::MAX);
         if let Some(rows) = self.memory.rows()
             && pos + tokens.len() + 16 > rows
+            && rows < most
         {
-            self.fit(full_rows((pos + tokens.len()).max(rows + rows / 4), self.ctx))?;
+            self.fit(full_rows((pos + tokens.len()).max(rows + rows / 4), self.ctx).min(most))?;
         }
         if self.written != Some(tokens.len()) {
             self.graph.clear();
@@ -441,7 +466,7 @@ impl Engine {
     fn save(&mut self, saved: Saved, pos: usize, back: bool) -> Result<()> {
         self.graph.clear();
         self.written = None;
-        self.memory.save(&mut self.graph, &self.given, self.gpu, saved, pos, back);
+        self.memory.save(&mut self.graph, &self.given, self.gpu, saved, pos, back, self.tokens.len());
         self.graph.run().map_err(text)?;
         self.graph.clear();
         Ok(())

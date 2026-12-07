@@ -526,6 +526,7 @@ mod tests {
             outputs: None,
             qkv: None,
             head: None,
+            ring: None,
         };
         let free = || cuda.memory().unwrap().0;
         let left = Engine::load(&dir.0, &options(Some(0), 0)).map(|_engine| free()).unwrap();
@@ -543,6 +544,58 @@ mod tests {
         for (k, (got, want)) in got.iter().zip(&want).enumerate() {
             let (worst, most) = apart(got, want);
             assert!(worst <= 1e-2 * most.max(1.0), "logits {k}: {worst} apart; {says}");
+        }
+    }
+
+    /// A sequence longer than the rings of full attention, whose positions before a token's window the nodes hold:
+    /// the logits are those of the engine whose caches hold all the positions, which the reference's are in tests
+    /// above, of tokens decoded past the window and of a prompt gone back to, whose window the rings have moved past,
+    /// which the nodes give back. Of prompts whose batches' queries take positions before their windows, of the blocks
+    /// of both nodes, and of tokens after them, they are as close as the reference's: the softmax of those positions
+    /// and that of the window, merged, round to F16 apart from the softmax of all, and both engines' logits are as far
+    /// from the reference's, 8e-3 of a prompt of 1800 positions. Without the nodes' they are 2e-2 apart of that one,
+    /// whose last token takes 8 of theirs. It runs where a GPU is.
+    #[test]
+    fn the_nodes_hold_the_positions_past_the_rings_and_the_logits_stay_those_of_caches_of_all() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(7);
+        let dir = Scratch::new("ring");
+        s.write(&dir.0).unwrap();
+        let prompt: Vec<u32> = (0..1700).map(|i| (i * 7 % 50) as u32).collect();
+        let tail: Vec<u32> = (0..1500).map(|i| (i * 11 % 50) as u32).collect();
+        // Rings of 2048 rows, whose windows are 1792 positions, past a batch's 256 after them.
+        let options = |ring| Options { ctx: 4096, nodes: Some(2), batch: Some(128), ring, ..Options::default() };
+        let (mut all, mut ring) = (Engine::load(&dir.0, &options(None)), Engine::load(&dir.0, &options(Some(2048))));
+        let (all, ring) = (all.as_mut().unwrap(), ring.as_mut().unwrap());
+        let within = |part: f32| {
+            move |k: usize, got: &[f32], want: &[f32]| {
+                let (worst, most) = apart(got, want);
+                assert!(worst <= part * most.max(1.0), "logits {k}: {worst} apart");
+            }
+        };
+        let (close, near) = (within(1e-3), within(1e-2));
+        let feed = |d: &mut Engine, prompt: &[u32]| d.feed(prompt, &mut |_, _| {}).unwrap().0;
+        close(0, &feed(ring, &prompt), &feed(all, &prompt));
+        for (k, &t) in tail.iter().enumerate() {
+            close(1 + k, &ring.decode(t).unwrap(), &all.decode(t).unwrap());
+        }
+        // The window of position 1700 is from 0; the rings hold 1152 on.
+        let again: Vec<u32> = prompt.iter().copied().chain([9]).collect();
+        close(1501, &feed(ring, &again), &feed(all, &again));
+        for (k, t) in [5, 6, 7].into_iter().enumerate() {
+            close(1502 + k, &ring.decode(t).unwrap(), &all.decode(t).unwrap());
+        }
+        let long: Vec<u32> = (0..1800).map(|i| (i * 13 % 47) as u32).collect();
+        near(1505, &feed(ring, &long), &feed(all, &long));
+        let long: Vec<u32> = (0..3300).map(|i| (i * 13 % 47) as u32).collect();
+        near(1506, &feed(ring, &long), &feed(all, &long));
+        let longer: Vec<u32> = long.iter().copied().chain((0..400).map(|i| (i * 3 % 50) as u32)).collect();
+        near(1507, &feed(ring, &longer), &feed(all, &longer));
+        for (k, t) in [1, 2, 3].into_iter().enumerate() {
+            near(1508 + k, &ring.decode(t).unwrap(), &all.decode(t).unwrap());
         }
     }
 

@@ -52,6 +52,7 @@ fn main() -> Result<(), String> {
         outputs: None,
         qkv: None,
         head: None,
+        ring: None,
     };
     let ui = arg(&a, "--ui").map(PathBuf::from);
     let mut notes = compact::Notes { every: num("--summary-every", 1024)?, ..Default::default() };
