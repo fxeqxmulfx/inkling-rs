@@ -21,9 +21,12 @@ the README gave; its own are to be measured.
   and the driver runs Ampere's on Ada and Hopper too. The kernels are PTX built with the crate, ISA 7.0 at most: no
   CUDA toolkit is needed. The GPU holds the dense weights, 0.1 GiB, beside the driver's 0.2, and, as far as they leave
   room for the caches of K and V of 8192 tokens, the attention's projections, 1.2 GiB, and the vocabulary head's 0.9:
-  the nodes hold what it does not. 2 GB at least: there a context of 9200 tokens. Its other memory is the
-  caches of K and V, which a longer sequence takes more of, and the experts'.
-- RAM for the experts: the NUMA nodes hold all of them, 14.6 GiB, each node a part of each expert in its own memory.
+  the nodes hold what it does not. 2 GB at least, of any context: past the sequence whose caches of full attention
+  the GPU's memory holds, the nodes hold them (below). Its other memory is the caches of K and V, which a longer
+  sequence takes more of, and the experts'.
+- RAM for the experts: the NUMA nodes hold all of them, 14.6 GiB, each node a part of each expert in its own memory;
+  and where the GPU's memory does not hold the caches of K and V of `--ctx`, 32 KiB of each position: 4 GiB of
+  131072.
 - Rust through rustup: `rust-toolchain.toml` pins 1.100.0, which kernite needs.
 - kernite as its `sm120` branch has it, which is not published yet: `[workspace.dependencies]` in `Cargo.toml` points at
   a checkout of it, which the build needs at that path, or at the one written there instead.
@@ -42,7 +45,7 @@ tools/fetch-ui.sh           # llama.cpp's chat UI, into ./ui (optional)
 
 Open http://127.0.0.1:8080 to chat. `run-inkling-rs.sh` reads `MODEL` (the checkpoint's directory), `CTX` (131072),
 `PORT`, `HOST`, `GPU` (`blackwell`, or `ampere`: the GPUs the build is for, by the GPU's compute capability where it
-is not set) and `MEM_MAX` (20G). The server runs in a
+is not set) and `MEM_MAX` (28G). The server runs in a
 systemd scope of its own, with that memory limit and no swap. If memory runs out, the server stops, not the terminal it
 was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the limit off. The script passes its arguments
 on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below).
@@ -186,6 +189,15 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   and the cache of experts gives back its least used slots for the memory. A new prompt that needs less than half the
   rows makes them smaller again, and the cache takes the experts back, from the checkpoint. A short chat runs with all
   of the GPU's memory for experts, whatever `--ctx` is.
+- A sequence longer than the GPU's memory holds the caches of full attention of, 131072 tokens on a GPU of 2 GB: each of
+  those caches is a ring of the window of a token's last positions, with room for a batch after them, and the NUMA nodes
+  hold every position, in blocks of 1024 dealt to them in turn, in page-locked memory of each node's own, which the GPU
+  writes each new row to (the kernel `keep`). Of a block, each kv head's keys are a run, so that a node's AVX2 kernels
+  read them at 47 GB/s in a decode, of the 67 that a node's memory gives. A token's queries go to the nodes, whose cores
+  give the softmax partials of the positions before its window, which the GPU merges with its ring's; a batch's stay on
+  the GPU, which copies each node's blocks to it, 4 at a time, and the kernel `far` keeps the softmax of the positions
+  before each query's window, which `flash` merges. A sequence that goes back to a position whose window its ring has
+  moved past brings the window back from the nodes.
 - At the end of a prompt the engine saves the rings of the short convolutions and the sliding windows' rows, in
   page-locked memory, so that a chat UI's history sent again goes back to it with no prefill; and at a checkpoint the
   rings, for a branch of up to 256 tokens that is dropped after (the progress notes of the API).
@@ -196,11 +208,13 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 
 `cargo test` runs the CPU's tests, and with a GPU the engine's: a checkpoint of the engine's shape made from a seed,
 whose logits the engine gives as the reference does, decoded and prefilled, with its experts on the GPU, on the nodes
-and on both, and as its caches of full attention grow and shrink.
+and on both, as its caches of full attention grow and shrink, and as the nodes hold the positions past their rings.
 
-`ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--slots N] [--nodes N]` prefills a
-chat's question, or the first `--depth` tokens of a text, and decodes; it says the speed, and the share of the routing's
-experts that the GPU's cache held, every 32 tokens. `tools/ab.sh` runs it on variants of the environment, interleaved.
+`ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--slots N] [--nodes N]
+[--outputs N] [--qkv N] [--head N] [--ring N]` prefills a chat's question, or the first `--depth` tokens of a text, and
+decodes; it says the speed, and the share of the routing's experts that the GPU's cache held, every 32 tokens.
+`--ring N` makes each cache of full attention N rows at most, past which the nodes hold the positions, as on a smaller
+GPU. `tools/ab.sh` runs it on variants of the environment, interleaved.
 `tools/agentic-check.py [--url U] [--until 90000]` drives one long tool-using turn against a running server and checks
 that it compacts without closing the thinking, that each call after the first reuses 95% of its prompt from the cache,
 and that a malformed tool call in the history is accepted.
