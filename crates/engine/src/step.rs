@@ -167,8 +167,8 @@ fn gemv_normed(
     gemv_of::<1>(k, d, x, x, g, y, eps)
 }
 
-/// `y = d x` of `x` as `gemv` takes it of `P`: of a block for each 2, 8 or 32 rows, as many as leave the GPU about 64
-/// blocks at least, and of a warp for each 256 of `k`, 16 at most.
+/// `y = d x` of `x` as `gemv` takes it of `P`: of a block for each 2, 8 or 32 rows, as many as leave the GPU some 500
+/// blocks at least, which keep more of its reads in flight, and of a warp for each 256 of `k`, 16 at most.
 fn gemv_of<const P: usize>(
     k: &Kernels,
     d: &Dense,
@@ -181,8 +181,8 @@ fn gemv_of<const P: usize>(
     let (rows, quads) = (d.rows as u32, (d.k / 8 / P.max(1)) as u32);
     let block = |r: usize| grid([1, d.rows.div_ceil(r), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
     match d.rows {
-        4096.. => k.dense.gemv::<32, P>(block(32), &d.w, x, x2, g, y, rows, quads, eps)?,
-        512.. => k.dense.gemv::<8, P>(block(8), &d.w, x, x2, g, y, rows, quads, eps)?,
+        8192.. => k.dense.gemv::<32, P>(block(32), &d.w, x, x2, g, y, rows, quads, eps)?,
+        4096.. => k.dense.gemv::<8, P>(block(8), &d.w, x, x2, g, y, rows, quads, eps)?,
         _ => k.dense.gemv::<2, P>(block(2), &d.w, x, x2, g, y, rows, quads, eps)?,
     }
     Ok(())
