@@ -14,6 +14,15 @@
 
 #[kernite_macros::kernels(consts = crate::has)]
 pub mod kernels {
+    /// The sum of `v` over the 32 lanes of the warp, into each lane's `v`.
+    fn warp_sum(v: f32) {
+        let w: f32;
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(w, v, half, 31, 0xffffffff);
+            add.rn.f32(v, v, w);
+        }
+    }
+
     /// `tanh(v)`, into `v`: `(1 - e) / (1 + e)` of `e = exp(-2 |v|)`, with the sign of `v`.
     fn tanh(v: f32) {
         let (a, e, d): (f32, f32, f32);
@@ -38,9 +47,10 @@ pub mod kernels {
     /// The 8 experts of token `ctaid.y` of `tokens`, by a block of 128, a thread an expert: those of the largest
     /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
     /// and their sigmoids over the 8's sum, times `scale`, into `wts`. Each into `ids_h` and `wts_h` too, and the
-    /// token's input to the experts, `x`, `quads` runs of 4 floats, into `x_h`: memory that the host reads, for the
-    /// experts that the CPUs have. And `x` again into `x_w`, its runs of 4 in the order that [`nvfp4`]'s gate and up
-    /// read: the first 4 of each run of 32 in turn, then the second 4 of each, and on to the eighth.
+    /// token's input to the experts, `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, or `x` itself
+    /// where `normed` is not 0, into `x_n` and `x_h`: memory that the host reads, for the experts that the CPUs have.
+    /// And into `x_w` again, its runs of 4 in the order that [`nvfp4`]'s gate and up read: the first 4 of each run of
+    /// 32 in turn, then the second 4 of each, and on to the eighth.
     ///
     /// A thread counts the keys before its own, and then finds the expert of its rank, 4 words of shared memory a load,
     /// in code with no loop, so that its loads do not wait for each other; the first 8 lanes trade the 8's sigmoids.
@@ -48,8 +58,10 @@ pub mod kernels {
         logits: *const f32,
         bias: *const f32,
         x: *const f32,
+        g: *const f32,
         ids: *mut u32,
         wts: *mut f32,
+        x_n: *mut f32,
         x_h: *mut f32,
         x_w: *mut f32,
         ids_h: *mut u32,
@@ -57,9 +69,12 @@ pub mod kernels {
         tokens: u32,
         quads: u32,
         scale: f32,
+        eps: f32,
+        normed: u32,
     ) {
-        // Keys at 0, sigmoids at 512, ranks at 1024.
+        // Keys at 0, sigmoids at 512, ranks at 1024; and each thread's sum of squares.
         let words: shared<[u32; 384], 16>;
+        let squares: shared<[f32; 128]>;
         let (t, token, e, rank, id, base, mine): (u32, u32, u32, u32, u32, u32, u32);
         let (l, b, sig, key, s, sum, got): (f32, f32, f32, f32, f32, f32, f32);
         let (past, inside, more, tie): (pred, pred, pred, pred);
@@ -70,10 +85,62 @@ pub mod kernels {
         if past {
             ret();
         }
-        // The token's input, for the host: runs of 4 floats, each thread's `tid.x` and every `ntid.x` after.
-        let (q, size, runs, k, from): (u32, u32, u32, u32, u32);
-        let run: [f32; 4];
+        // The token's input normed, its squares summed 4 values at a time, `ntid.x` apart, as `rms_norm` sums them;
+        // then runs of 4 floats, each thread's `tid.x` and every `ntid.x` after.
+        let (q, size, runs, k, from, n, i): (u32, u32, u32, u32, u32, u32, u32);
+        let (run, gs): ([f32; 4], [f32; 4]);
+        let (ss, f, v): (f32, f32, f32);
         mov.u32(size, ntid.x);
+        shl.b32(n, quads, 2);
+        mov.f32(ss, 0.0);
+        mov.u32(i, t);
+        label(squaring);
+        setp.ge.u32(past, i, n);
+        if past {
+            bra(squared);
+        }
+        for u in 0..4 {
+            let (j, has): (u32, pred);
+            mad.lo.u32(j, size, u as u32, i);
+            setp.lt.u32(has, j, n);
+            mad.lo.u32(e, token, n, j);
+            mad.wide.u32(at, e, 4, x);
+            mov.f32(run[u], 0.0);
+            if has {
+                ld.global.nc.f32(run[u], [at]);
+            }
+        }
+        for u in 0..4 {
+            fma.rn.f32(ss, run[u], run[u], ss);
+        }
+        mad.lo.u32(i, size, 4, i);
+        bra(squaring);
+        label(squared);
+        warp_sum(ss);
+        mov.u32(base, squares);
+        setp.ge.u32(past, t, 128);
+        if past {
+            bra(stored);
+        }
+        mad.lo.u32(mine, t, 4, base);
+        st.shared.f32([mine], ss);
+        label(stored);
+        bar.sync(0);
+        mov.f32(ss, 0.0);
+        for w in 0..4 {
+            ld.shared.f32(v, [base + 128 * w]);
+            add.rn.f32(ss, ss, v);
+        }
+        cvt.rn.f32.u32(f, n);
+        div.rn.f32(ss, ss, f);
+        add.rn.f32(ss, ss, eps);
+        sqrt.rn.f32(ss, ss);
+        rcp.rn.f32(f, ss);
+        let raw: pred;
+        setp.eq.u32(raw, normed, 0);
+        if !raw {
+            mov.f32(f, 1.0);
+        }
         shr.b32(runs, quads, 3);
         mov.u32(q, t);
         label(copying);
@@ -84,6 +151,19 @@ pub mod kernels {
         mad.lo.u32(e, token, quads, q);
         mad.wide.u32(at, e, 16, x);
         ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
+        mad.wide.u32(at, q, 16, g);
+        for u in 0..4 {
+            mov.f32(gs[u], 1.0);
+        }
+        if raw {
+            ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at]);
+        }
+        for u in 0..4 {
+            mul.rn.f32(run[u], run[u], f);
+            mul.rn.f32(run[u], run[u], gs[u]);
+        }
+        mad.wide.u32(at, e, 16, x_n);
+        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
         mad.wide.u32(at, e, 16, x_h);
         st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
         // The 4 that go at `q` of `x_w`: the `k`-th of run `q % runs` of 32.
@@ -102,9 +182,20 @@ pub mod kernels {
         if past {
             bra(placed);
         }
+        mad.wide.u32(at, from, 16, g);
+        for u in 0..4 {
+            mov.f32(gs[u], 1.0);
+        }
+        if raw {
+            ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at]);
+        }
         mad.lo.u32(from, token, quads, from);
         mad.wide.u32(at, from, 16, x);
         ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
+        for u in 0..4 {
+            mul.rn.f32(run[u], run[u], f);
+            mul.rn.f32(run[u], run[u], gs[u]);
+        }
         mad.wide.u32(at, e, 16, x_w);
         st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
         label(placed);

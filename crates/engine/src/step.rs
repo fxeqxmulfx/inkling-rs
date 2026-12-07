@@ -1140,23 +1140,35 @@ impl Memory {
         } else {
             m.ffn.part(..tn)
         };
-        let (k, w) = (given.kernels.clone(), given.weights.clone());
-        gpu.call(g, (src, m.xn.part_mut(..tn)), move |(x, mut y)| -> Done {
-            Ok(k.vector.rms_norm(norms(t), &x, &w.layers[ip].ffn_norm, &mut y, n32, t32, n32, eps)?)
-        });
+        // A batch's input normed, for its router and the experts; a token's router and route norm it.
         let (k, w, scale, e) = (given.kernels.clone(), given.weights.clone(), hp.w_scale, hp.n_expert);
         // The experts and their weights, on the GPU and for the nodes, with the input.
         let (used, outs) = (m.ids.part_mut(..t * USED), m.wts.part_mut(..t * USED));
         let host = (m.xn_host.part_mut(..tn), m.ids_host.part_mut(..t * USED), m.wts_host.part_mut(..t * USED));
-        let access = ((m.xn.part(..tn), m.logits_r.part_mut(..t * e), used, outs), (m.xw.part_mut(..tn), host));
-        gpu.call(g, access, move |((x, mut logits, mut ids, mut wts), (mut xw, (mut xh, mut ih, mut wh)))| -> Done {
-            let l = &w.layers[ip];
-            product(&k, &l.router, &x, &mut logits, t)?;
+        let (inputs, normed) = ((src, m.normed.part_mut(..tn), m.xn.part_mut(..tn)), m.logits_r.part_mut(..t * e));
+        let access = ((inputs, normed, used, outs), (m.xw.part_mut(..tn), host));
+        gpu.call(g, access, move |(((x, mut normed, mut xn), mut logits, mut ids, mut wts), (mut xw, host))| -> Done {
+            let (l, (mut xh, mut ih, mut wh)) = (&w.layers[ip], host);
+            let (norm, bias) = (&l.ffn_norm, &l.router_bias);
             let (g, quads) = (grid([1, t, 1], [128, 1, 1]), (n / 4) as u32);
-            let bias = &l.router_bias;
-            Ok(k.experts.route(
-                g, &logits, bias, &x, &mut ids, &mut wts, &mut xh, &mut xw, &mut ih, &mut wh, t32, quads, scale,
-            )?)
+            match t {
+                1 => {
+                    gemv_normed(&k, &l.router, &x, norm, &mut logits, eps)?;
+                    k.experts.route(
+                        g, &logits, bias, &x, norm, &mut ids, &mut wts, &mut xn, &mut xh, &mut xw, &mut ih, &mut wh,
+                        t32, quads, scale, eps, 0,
+                    )?
+                }
+                _ => {
+                    k.vector.rms_norm(norms(t), &x, norm, &mut normed, n32, t32, n32, eps)?;
+                    product(&k, &l.router, &normed, &mut logits, t)?;
+                    k.experts.route(
+                        g, &logits, bias, &normed, norm, &mut ids, &mut wts, &mut xn, &mut xh, &mut xw, &mut ih,
+                        &mut wh, t32, quads, scale, eps, 1,
+                    )?
+                }
+            }
+            Ok(())
         });
         if t == 1 {
             m.token_experts(g, given, gpu, cpus, v);
