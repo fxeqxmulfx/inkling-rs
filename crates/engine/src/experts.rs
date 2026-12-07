@@ -159,11 +159,7 @@ impl Cached {
 
     /// The codes and scales of a slot of gate_up and of down, as the banks hold them.
     fn each(&self, hp: &Hp) -> [[usize; 2]; 2] {
-        let (n, nff) = (hp.n_embd, hp.n_ff_exp);
-        [(2 * nff, n), (n, nff)].map(|(rows, k)| {
-            let [qw, sw] = self.format.row(k);
-            [rows * qw / 4, if self.format == Format::Nvfp4 { rows * sw / 2 } else { rows * sw }]
-        })
+        each(hp, self.format)
     }
 
     /// Writes expert `e`'s gate_up and down to slot `slot`, with what `fill` gives.
@@ -218,34 +214,45 @@ impl Cached {
     }
 }
 
+/// The codes and scales of a slot of gate_up and of down of a layer of `format`, as the banks hold them: the codes as
+/// words, and the scales as elements of the bank of the format.
+fn each(hp: &Hp, format: Format) -> [[usize; 2]; 2] {
+    let (n, nff) = (hp.n_embd, hp.n_ff_exp);
+    [(2 * nff, n), (n, nff)].map(|(rows, k)| {
+        let [qw, sw] = format.row(k);
+        [rows * qw / 4, if format == Format::Nvfp4 { rows * sw / 2 } else { rows * sw }]
+    })
+}
+
+/// The experts that a round of swaps reads into the stage at once, for the GPU to copy them from there before the
+/// next are read.
+const STAGED: usize = 8;
+
 /// Page-locked memory that the experts coming into the caches are read into from the checkpoint, by threads at once,
-/// and that the GPU copies them from: of each type of the banks' elements, as much as a round of swaps has taken at
-/// most.
-#[derive(Default)]
+/// and that the GPU copies them from: of each type of the banks' elements, as much as [`STAGED`] experts of either
+/// format take.
 pub struct Stage {
-    words: Option<Unified<'static, u32>>,
-    halves: Option<Unified<'static, u16>>,
-    bytes: Option<Unified<'static, u8>>,
+    words: Unified<'static, u32>,
+    halves: Unified<'static, u16>,
+    bytes: Unified<'static, u8>,
 }
 
-/// `memory`, made `len` elements at least.
-fn at_least<'m, T: Plain>(
-    cuda: &Cuda,
-    memory: &'m mut Option<Unified<'static, T>>,
-    len: usize,
-) -> Result<&'m mut Unified<'static, T>> {
-    if memory.as_ref().is_none_or(|memory| memory.len() < len) {
-        *memory = None;
-        *memory = Some(cuda.pinned(len.max(1)).map_err(text)?);
+impl Stage {
+    /// The stage of the experts of `hp`, made as the engine loads: the driver takes some milliseconds to lock each
+    /// megabyte of it, which a round of swaps would wait for.
+    pub fn new(cuda: &Cuda, hp: &Hp) -> Result<Stage> {
+        let sum = |format| {
+            let [[gw, gs], [dw, ds]] = each(hp, format);
+            [gw + dw, gs + ds]
+        };
+        let ([nw, ns], [mw, ms]) = (sum(Format::Nvfp4), sum(Format::Mxfp8));
+        Ok(Stage {
+            words: cuda.pinned(STAGED * nw.max(mw)).map_err(text)?,
+            halves: cuda.pinned(STAGED * ns).map_err(text)?,
+            bytes: cuda.pinned(STAGED * ms).map_err(text)?,
+        })
     }
-    memory.as_mut().ok_or_else(|| "no stage".into())
 }
-
-/// The matrices that a thread reads of those coming into the caches.
-const READS: usize = 4;
-
-/// The threads that read them, at most.
-const READERS: usize = 16;
 
 /// What `mutex` guards, whether or not a thread panicked with it.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -259,10 +266,11 @@ fn take<'a, T>(rest: &mut &'a mut [T], len: usize) -> Result<&'a mut [T]> {
     Ok(first)
 }
 
-/// A matrix of an expert coming into a layer's cache: the layer, the expert and the matrix, and where in the stage its
-/// codes and scales go, as words and as the scales' type.
+/// A matrix of an expert coming into a layer's cache: the layer, its format, the expert and the matrix, the slot, and
+/// where in the stage its codes and scales go, as words and as the scales' type.
 struct Coming {
     i: usize,
+    format: Format,
     e: usize,
     m: usize,
     slot: usize,
@@ -283,10 +291,10 @@ fn put<T: Plain>(
 }
 
 /// Puts in each layer's cache the experts that `swaps` gives it, `(out, e)` each: expert `e`, which it does not hold, in
-/// the slot of expert `out`, which it holds. Threads read the checkpoint's codes and scales of all of them at once into
-/// `stage`, a thread for each [`READS`] matrices, [`READERS`] at most, and the GPU then copies them from there into the
-/// slots. The threads are a grid of kernite-cpu's on no CPU in particular, which leaves the calling thread on all the
-/// CPUs it may run on.
+/// the slot of expert `out`, which it holds. Of each [`STAGED`] of them, threads read the checkpoint's codes and scales
+/// at once into `stage`, a thread for each matrix, and the GPU then copies them from there into the slots, as the next
+/// are read where the host has waited for it. The threads are a grid of kernite-cpu's on no CPU in particular, which
+/// leaves the calling thread on all the CPUs it may run on.
 pub fn swap(
     cuda: &Cuda,
     ck: &Checkpoint,
@@ -295,8 +303,8 @@ pub fn swap(
     swaps: &[Vec<(usize, usize)>],
     stage: &mut Stage,
 ) -> Result<()> {
-    // Where each matrix goes, in the stage and in the cache.
-    let (mut coming, mut slots, mut cursors) = (vec![], vec![], [0; 3]);
+    // The slot that each takes, and its place in the order.
+    let mut slots = vec![];
     for (i, (c, swaps)) in cached.iter().zip(swaps).enumerate() {
         let c = c.borrow();
         for &(out, e) in swaps {
@@ -307,70 +315,66 @@ pub fn swap(
                     "expert {e} put in the place of {out}: the cache holds the first, or not the second"
                 ));
             };
-            slots.push((i, out, e, slot, at));
-            for (m, [words, scales]) in c.each(hp).into_iter().enumerate() {
-                let kind = if c.format == Format::Nvfp4 { 1 } else { 2 };
+            slots.push((i, c.format, out, e, slot, at));
+        }
+    }
+    for chunk in slots.chunks(STAGED) {
+        // Where each matrix goes, in the stage and in the cache.
+        let (mut coming, mut cursors) = (vec![], [0; 3]);
+        for &(i, format, _, e, slot, _) in chunk {
+            for (m, [words, scales]) in each(hp, format).into_iter().enumerate() {
+                let kind = if format == Format::Nvfp4 { 1 } else { 2 };
                 let (w, s) = (cursors[0], cursors[kind]);
                 (cursors[0], cursors[kind]) = (w + words, s + scales);
-                coming.push(Coming { i, e, m, slot, words: w..w + words, scales: s..s + scales });
+                coming.push(Coming { i, format, e, m, slot, words: w..w + words, scales: s..s + scales });
             }
         }
-    }
-    if coming.is_empty() {
-        return Ok(());
-    }
-    let words = at_least(cuda, &mut stage.words, cursors[0])?;
-    let halves = at_least(cuda, &mut stage.halves, cursors[1])?;
-    let bytes = at_least(cuda, &mut stage.bytes, cursors[2])?;
-    {
-        let (mut w, mut h, mut b) =
-            (words.host_mut().map_err(text)?, halves.host_mut().map_err(text)?, bytes.host_mut().map_err(text)?);
-        let mut jobs = vec![];
-        for x in &coming {
-            let format = cached.get(x.i).ok_or("a layer past the caches")?.borrow().format;
-            let codes = take(&mut w, x.words.len())?;
-            let scales = match format {
-                Format::Nvfp4 => take(&mut h, x.scales.len())?.as_mut_bytes(),
-                Format::Mxfp8 => take(&mut b, x.scales.len())?,
-            };
-            jobs.push((x, format, codes, scales));
-        }
-        // A grid on no CPU in particular, which the system puts where the CPUs are free: the thread that runs the
-        // graph is on one CPU, which its own threads would share.
-        let threads = jobs.len().div_ceil(READS).min(READERS);
-        let mut groups: Vec<Vec<_>> = (0..threads).map(|_| vec![]).collect();
-        for (k, job) in jobs.into_iter().enumerate() {
-            groups.get_mut(k % threads).ok_or("no reader")?.push(job);
-        }
-        let (groups, failed) = (groups.into_iter().map(Mutex::new).collect::<Vec<_>>(), Mutex::new(Ok(())));
-        kernite_cpu::launch(kernite_cpu::Grid::new(1, threads), |place| {
-            let group = groups.get(place.tid()[0]).map(|group| std::mem::take(&mut *lock(group)));
-            for (x, format, codes, scales) in group.into_iter().flatten() {
-                if let Err(error) = fill(ck, hp, x.i, format, x.e, x.m, codes.as_mut_bytes(), scales) {
+        {
+            // The host reaches the stage once the GPU has copied what it held.
+            let Stage { words, halves, bytes } = &mut *stage;
+            let (mut w, mut h, mut b) =
+                (words.host_mut().map_err(text)?, halves.host_mut().map_err(text)?, bytes.host_mut().map_err(text)?);
+            let mut jobs = vec![];
+            for x in &coming {
+                let codes = take(&mut w, x.words.len())?;
+                let scales = match x.format {
+                    Format::Nvfp4 => take(&mut h, x.scales.len())?.as_mut_bytes(),
+                    Format::Mxfp8 => take(&mut b, x.scales.len())?,
+                };
+                jobs.push(Mutex::new(Some((x, codes, scales))));
+            }
+            // A grid on no CPU in particular, which the system puts where the CPUs are free: the thread that runs the
+            // graph is on one CPU, which its own threads would share.
+            let failed = Mutex::new(Ok(()));
+            kernite_cpu::launch(kernite_cpu::Grid::new(1, jobs.len()), |place| {
+                let job = jobs.get(place.tid()[0]).and_then(|job| lock(job).take());
+                if let Some((x, codes, scales)) = job
+                    && let Err(error) = fill(ck, hp, x.i, x.format, x.e, x.m, codes.as_mut_bytes(), scales)
+                {
                     *lock(&failed) = Err(error);
                 }
-            }
-        })
-        .map_err(text)?;
-        failed.into_inner().unwrap_or_else(PoisonError::into_inner)?;
-    }
-    for x in &coming {
-        let mut c = cached.get(x.i).ok_or("a layer past the caches")?.borrow_mut();
-        let c = &mut *c;
-        let (slot, [words_each, scales_each]) = (x.slot, c.each(hp).get(x.m).copied().ok_or("a matrix past two")?);
-        let (w, s) = (slot * words_each..(slot + 1) * words_each, slot * scales_each..(slot + 1) * scales_each);
-        match if x.m == 0 { &mut c.gate_up } else { &mut c.down } {
-            Bank::Nvfp4(codes, scales) => {
-                put(cuda, codes, w, words, x.words.clone())?;
-                put(cuda, scales, s, halves, x.scales.clone())?;
-            }
-            Bank::Mxfp8(codes, scales) => {
-                put(cuda, codes, w, words, x.words.clone())?;
-                put(cuda, scales, s, bytes, x.scales.clone())?;
+            })
+            .map_err(text)?;
+            failed.into_inner().unwrap_or_else(PoisonError::into_inner)?;
+        }
+        for x in &coming {
+            let mut c = cached.get(x.i).ok_or("a layer past the caches")?.borrow_mut();
+            let c = &mut *c;
+            let (slot, [words_each, scales_each]) = (x.slot, c.each(hp).get(x.m).copied().ok_or("a matrix past two")?);
+            let (w, s) = (slot * words_each..(slot + 1) * words_each, slot * scales_each..(slot + 1) * scales_each);
+            match if x.m == 0 { &mut c.gate_up } else { &mut c.down } {
+                Bank::Nvfp4(codes, scales) => {
+                    put(cuda, codes, w, &stage.words, x.words.clone())?;
+                    put(cuda, scales, s, &stage.halves, x.scales.clone())?;
+                }
+                Bank::Mxfp8(codes, scales) => {
+                    put(cuda, codes, w, &stage.words, x.words.clone())?;
+                    put(cuda, scales, s, &stage.bytes, x.scales.clone())?;
+                }
             }
         }
     }
-    for (i, out, e, slot, at) in slots {
+    for (i, _, out, e, slot, at) in slots {
         let mut c = cached.get(i).ok_or("a layer past the caches")?.borrow_mut();
         // The expert of a slot is the one at its place in the order.
         c.order.swap(slot, at);

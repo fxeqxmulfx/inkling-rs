@@ -158,6 +158,7 @@ impl Engine {
             cached.push(RefCell::new(cache));
             at_nodes.push(experts::at_nodes(&hp, &layer, &nodes)?);
         }
+        let stage = experts::Stage::new(&cuda, &hp)?;
         let given = Given {
             hp: hp.clone(),
             cuda,
@@ -187,7 +188,7 @@ impl Engine {
             saved,
             since,
             rounds,
-            stage: experts::Stage::default(),
+            stage,
             spare,
         })
     }
