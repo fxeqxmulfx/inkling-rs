@@ -21,6 +21,7 @@
 //! stream. A batch's short convolutions read the 3 inputs of their rings before the batch's, and leave its last 3.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -180,10 +181,11 @@ fn gemv_of<const P: usize>(
 ) -> Done {
     let (rows, quads) = (d.rows as u32, (d.k / 8 / P.max(1)) as u32);
     let block = |r: usize| grid([1, d.rows.div_ceil(r), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
+    let (w, two) = (&d.w, if P == 2 { quads } else { 0 });
     match d.rows {
-        8192.. => k.dense.gemv::<32, P>(block(32), &d.w, x, x2, g, y, rows, quads, eps)?,
-        4096.. => k.dense.gemv::<8, P>(block(8), &d.w, x, x2, g, y, rows, quads, eps)?,
-        _ => k.dense.gemv::<2, P>(block(2), &d.w, x, x2, g, y, rows, quads, eps)?,
+        8192.. => k.dense.gemv::<32, P>(block(32), w, x, x2, g, y, rows, quads, eps, 0, 0, quads, two, 1)?,
+        4096.. => k.dense.gemv::<8, P>(block(8), w, x, x2, g, y, rows, quads, eps, 0, 0, quads, two, 1)?,
+        _ => k.dense.gemv::<2, P>(block(2), w, x, x2, g, y, rows, quads, eps, 0, 0, quads, two, 1)?,
     }
     Ok(())
 }
@@ -410,7 +412,7 @@ impl Memory {
             ins: f(g, 3 * b * n)?,
             ctl: f(g, 4 * b * n)?,
             both: f(g, b * 2 * n)?,
-            gates: f(g, b * GATES)?,
+            gates: f(g, b.max(3) * GATES)?,
             msgs: f(g, 4 * b * n)?,
             normed: f(g, 3 * b * n)?,
             qproj: f(g, b * qrows)?,
@@ -502,9 +504,6 @@ pub enum Want {
 /// What a call gives the graph.
 type Done = std::result::Result<(), kernite_graph::AnyError>;
 
-/// The message that each controller takes, of the q, k and v inputs and the experts', by its row of the messages.
-const MSG: [usize; 4] = [0, 2, 3, 1];
-
 /// Where an input of the attention is: the current stream, a mix of the streams, or a controller's output; each a row
 /// of `t` tokens.
 #[derive(Clone, Copy)]
@@ -515,25 +514,26 @@ enum Input {
 }
 
 /// Where a controller's input is: the current stream, a mix of the streams, or the experts' input.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Cur {
     Stack(usize),
     Ins(usize),
     Ffn,
 }
 
-/// The part of `size` floats that `at` is.
+/// The part of `rows` rows of `size` floats from `at` on.
 fn cur<'a>(
     stack: &'a Mem<Buffer<f32>>,
     ins: &'a Mem<Buffer<f32>>,
     ffn: &'a Mem<Buffer<f32>>,
     size: usize,
     at: Cur,
+    rows: usize,
 ) -> Read<'a, Buffer<f32>> {
     match at {
-        Cur::Stack(row) => stack.part(row * size..(row + 1) * size),
-        Cur::Ins(row) => ins.part(row * size..(row + 1) * size),
-        Cur::Ffn => ffn.part(..size),
+        Cur::Stack(row) => stack.part(row * size..(row + rows) * size),
+        Cur::Ins(row) => ins.part(row * size..(row + rows) * size),
+        Cur::Ffn => ffn.part(..rows * size),
     }
 }
 
@@ -735,7 +735,7 @@ impl Memory {
             if lp {
                 let (k, w, s) = (given.kernels.clone(), given.weights.clone(), v.bank);
                 gpu.call(g, (m.bank.part(..s * tn), m.msgs.part_mut(..4 * tn)), move |(bank, mut msgs)| -> Done {
-                    let msg_q = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.1;
+                    let msg_q = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.msg_q;
                     mix(&k, s, &bank, msg_q, &mut msgs, n, 4, t)
                 });
             }
@@ -751,12 +751,23 @@ impl Memory {
                 inputs = [0, 1, 2].map(|j| Input::Ins(j.min(queries - 1)));
             }
             if lp {
-                for c in 0..3 {
-                    let cur = match inputs[if swa { 0 } else { c }] {
-                        Input::Ins(row) => Cur::Ins(row),
-                        _ => Cur::Stack(v.x),
-                    };
-                    m.control(g, given, gpu, ip, c, cur, t);
+                let curs = [0, 1, 2].map(|c| match inputs[if swa { 0 } else { c }] {
+                    Input::Ins(row) => Cur::Ins(row),
+                    _ => Cur::Stack(v.x),
+                });
+                // Of a token, the three at once, where their inputs are one, or one row after another.
+                let step = match curs {
+                    [a, b, c] if a == b && b == c => Some(0),
+                    [Cur::Ins(a), Cur::Ins(b), Cur::Ins(c)] if b == a + 1 && c == b + 1 => Some(1),
+                    _ => None,
+                };
+                match step.filter(|_| t == 1) {
+                    Some(step) => m.control(g, given, gpu, ip, 0..3, curs[0], step, t),
+                    None => {
+                        for (c, &cur) in curs.iter().enumerate() {
+                            m.control(g, given, gpu, ip, c..c + 1, cur, 0, t);
+                        }
+                    }
                 }
                 inputs = [0, 1, 2].map(Input::Ctl);
             }
@@ -1101,7 +1112,7 @@ impl Memory {
             mix(&k, s, &stack, &w.layers[ip].ffn_q, &mut out, n, 1, t)
         });
         let src = if lp {
-            m.control(g, given, gpu, ip, 3, Cur::Ffn, t);
+            m.control(g, given, gpu, ip, 3..4, Cur::Ffn, 0, t);
             m.ctl.part(3 * tn..4 * tn)
         } else {
             m.ffn.part(..tn)
@@ -1505,8 +1516,9 @@ impl Memory {
         }
     }
 
-    /// Controller `c` of layer `ip`'s visit, of each of `t` tokens: of the input `cur` and its message, into row `c` of
-    /// `ctl`.
+    /// Controllers `cs` of layer `ip`'s visit, of each of `t` tokens: each of its input and its message, into its row of
+    /// `ctl`. The input of the first is at `at`, and of each after it `step` rows on, 0 or 1; more than one are of a
+    /// token, `t` 1, in one launch of the gates' products and one of the controllers.
     #[allow(clippy::too_many_arguments)]
     fn control(
         &mut self,
@@ -1514,50 +1526,70 @@ impl Memory {
         given: &Given,
         gpu: QueuePlace<Gpu>,
         ip: usize,
-        c: usize,
+        cs: Range<usize>,
         at: Cur,
+        step: usize,
         t: usize,
     ) {
         let m = self;
         let (n, eps) = (given.hp.n_embd, given.hp.eps);
         let (n32, t32, tn) = (n as u32, t as u32, t * n);
-        let msg = MSG[c];
+        let (first, count) = (cs.start, cs.len());
+        // A controller's words of its down product, and of its forget and gain rows.
+        let (downs, fgs) = (GATES * n, n * GATES);
+        let ins = if step == 0 { 1 } else { count };
         // The gates of each token's input and message, each normed: of a token in one product, and of a batch, side by
         // side in `both`, then their product.
         let (k, w) = (given.kernels.clone(), given.weights.clone());
-        let src = cur(&m.stack, &m.ins, &m.ffn, tn, at);
+        let src = cur(&m.stack, &m.ins, &m.ffn, tn, at, ins);
         if t == 1 {
-            let access = (src, m.msgs.part(msg * n..(msg + 1) * n), m.gates.part_mut(..GATES));
+            let access = (src, m.msgs.part(first * n..(first + count) * n), m.gates.part_mut(..count * GATES));
             gpu.call(g, access, move |(x, msg, mut y)| -> Done {
-                let down = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.0[c].down;
-                gemv_of::<2>(&k, down, &x, &msg, &w.ones, &mut y, eps)
+                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
+                let down =
+                    c.down.w.part(first * downs..(first + count) * downs).ok_or("controllers past the layer's")?;
+                let quads = (n / 8) as u32;
+                let block = grid([1, GATES / 2, count], [32 * (2 * n).div_ceil(256).min(16), 1, 1]);
+                let [rows, zx, xs, xs2, products] = [GATES, step * n / 8, ins * n / 8, count * n / 8, count];
+                let [rows, zx, xs, xs2, products] = [rows, zx, xs, xs2, products].map(|x| x as u32);
+                Ok(k.dense.gemv::<2, 2>(
+                    block, &down, &x, &msg, &w.ones, &mut y, rows, quads, eps, zx, quads, xs, xs2, products,
+                )?)
             });
         } else {
             gpu.call(g, (src, m.both.part_mut(..2 * tn)), move |(x, mut y)| -> Done {
                 Ok(k.vector.rms_norm(norms(t), &x, &w.ones, &mut y, n32, t32, 2 * n32, eps)?)
             });
             let (k, w) = (given.kernels.clone(), given.weights.clone());
-            let access = (m.msgs.part(msg * tn..(msg + 1) * tn), m.both.part_mut(n..2 * tn));
+            let access = (m.msgs.part(first * tn..(first + 1) * tn), m.both.part_mut(n..2 * tn));
             gpu.call(g, access, move |(x, mut y)| -> Done {
                 Ok(k.vector.rms_norm(norms(t), &x, &w.ones, &mut y, n32, t32, 2 * n32, eps)?)
             });
             let (k, w) = (given.kernels.clone(), given.weights.clone());
             gpu.call(g, (m.both.part(..2 * tn), m.gates.part_mut(..t * GATES)), move |(x, mut y)| -> Done {
-                let down = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.0[c].down;
-                product(&k, down, &x, &mut y, t)
+                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
+                let down = c.down.w.part(first * downs..(first + 1) * downs).ok_or("a controller past the layer's")?;
+                let g = grid([GATES.div_ceil(64), t.div_ceil(32), 1], [4, 8, 1]);
+                Ok(k.prefill.gemm(g, &down, &x, &mut y, (GATES / 4) as u32, n as u32, t32)?)
             });
         }
         let (k, w) = (given.kernels.clone(), given.weights.clone());
-        let src = cur(&m.stack, &m.ins, &m.ffn, tn, at);
+        let (rows, src) = (t.max(count), cur(&m.stack, &m.ins, &m.ffn, tn, at, ins));
         let access = (
             src,
-            m.msgs.part(msg * tn..(msg + 1) * tn),
-            m.gates.part(..t * GATES),
-            m.ctl.part_mut(c * tn..(c + 1) * tn),
+            m.msgs.part(first * tn..(first + count) * tn),
+            m.gates.part(..rows * GATES),
+            m.ctl.part_mut(first * tn..(first + count) * tn),
         );
+        // A token's controllers along y, each its own rows of `fg`; or a batch's tokens, of one controller's.
+        let (cs, rows_fg) = match t {
+            1 => ((step * n) as u32, (fgs / 4) as u32),
+            _ => (n32, 0),
+        };
         gpu.call(g, access, move |(cur, msg, gates, mut out)| -> Done {
-            let fg = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.0[c].fg;
-            Ok(k.vector.control(each(n, t), &cur, &msg, &gates, fg, &mut out, n32, t32)?)
+            let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
+            let fg = c.fg.part(first * fgs..(first + count) * fgs).ok_or("controllers past the layer's")?;
+            Ok(k.vector.control(each(n, rows), &cur, &msg, &gates, &fg, &mut out, n32, rows as u32, cs, rows_fg)?)
         });
     }
 }

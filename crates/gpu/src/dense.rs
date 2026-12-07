@@ -15,6 +15,10 @@ pub mod kernels {
     /// row's, `tid.x % R`, and add up those of the lanes of the same row; the warps' sums meet in shared memory, and the
     /// first `R` threads add them up, scale them by the inputs' norms and write them. A block whose rows are not all
     /// below `rows` sums none.
+    ///
+    /// A grid of more than one block along z makes as many products, `products`, side by side: product `ctaid.z` has rows
+    /// `ctaid.z rows` on of `w` and of `y`, and its inputs `zx` runs of 8 on in `x`, and `zx2` in `x2`, of the `xs`
+    /// runs `x` has and the `xs2` of `x2`: a run past them is 0.
     #[instances((2, 0), (8, 0), (32, 0), (2, 1), (8, 1), (32, 1), (2, 2), (8, 2), (32, 2))]
     pub extern "ptx-kernel" fn gemv<const R: usize, const P: usize>(
         w: *const u32,
@@ -25,15 +29,21 @@ pub mod kernels {
         rows: u32,
         quads: u32,
         eps: f32,
+        zx: u32,
+        zx2: u32,
+        xs: u32,
+        xs2: u32,
+        products: u32,
     ) {
         let sums: shared<[f32; 512]>;
         let sums2: shared<[f32; 512]>;
         let squares: shared<[f32; 1024]>;
-        let (t, size, row): (u32, u32, u32);
+        let (t, size, row, z): (u32, u32, u32, u32);
         mov.u32(t, tid.x);
         mov.u32(size, ntid.x);
         mov.u32(row, ctaid.y);
         mul.lo.u32(row, row, R as u32);
+        mov.u32(z, ctaid.z);
         // The sums of each row, of the first half and of the second, and the squares of each half.
         let acc: [f32; 64];
         let ss: [f32; 2];
@@ -50,6 +60,10 @@ pub mod kernels {
         if past {
             bra(summed);
         }
+        setp.ge.u32(past, z, products);
+        if past {
+            bra(summed);
+        }
         for h in 0..1 + P / 2 {
             mov.u32(q, t);
             label(top);
@@ -57,15 +71,25 @@ pub mod kernels {
             if past {
                 bra(half_summed);
             }
-            let xs: [f32; 8];
-            let at_x: u64;
+            let xv: [f32; 8];
+            let (at_x, xq): (u64, u32);
+            let has: pred;
             if h == 0 {
-                mad.wide.u32(at_x, q, 32, x);
+                mad.lo.u32(xq, z, zx, q);
+                setp.lt.u32(has, xq, xs);
+                mad.wide.u32(at_x, xq, 32, x);
             } else {
-                mad.wide.u32(at_x, q, 32, x2);
+                mad.lo.u32(xq, z, zx2, q);
+                setp.lt.u32(has, xq, xs2);
+                mad.wide.u32(at_x, xq, 32, x2);
             }
-            ld.global.nc.v4.f32((xs[0], xs[1], xs[2], xs[3]), [at_x]);
-            ld.global.nc.v4.f32((xs[4], xs[5], xs[6], xs[7]), [at_x + 16]);
+            for i in 0..8 {
+                mov.f32(xv[i], 0.0);
+            }
+            if has {
+                ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at_x]);
+                ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at_x + 16]);
+            }
             if P > 0 {
                 let gs: [f32; 8];
                 let at_g: u64;
@@ -73,13 +97,14 @@ pub mod kernels {
                 ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at_g]);
                 ld.global.nc.v4.f32((gs[4], gs[5], gs[6], gs[7]), [at_g + 16]);
                 for i in 0..8 {
-                    fma.rn.f32(ss[h], xs[i], xs[i], ss[h]);
-                    mul.rn.f32(xs[i], xs[i], gs[i]);
+                    fma.rn.f32(ss[h], xv[i], xv[i], ss[h]);
+                    mul.rn.f32(xv[i], xv[i], gs[i]);
                 }
             }
             for r in 0..R {
                 let (p, at_w): (u32, u64);
                 add.u32(p, row, r as u32);
+                mad.lo.u32(p, z, rows, p);
                 if P == 2 {
                     mad.lo.u32(p, p, 2, h as u32);
                 }
@@ -94,8 +119,8 @@ pub mod kernels {
                     mov.b32(lo, b);
                     and.b32(b, v[j], 0xffff0000);
                     mov.b32(hi, b);
-                    fma.rn.f32(acc[h * R + r], lo, xs[2 * j], acc[h * R + r]);
-                    fma.rn.f32(acc[h * R + r], hi, xs[2 * j + 1], acc[h * R + r]);
+                    fma.rn.f32(acc[h * R + r], lo, xv[2 * j], acc[h * R + r]);
+                    fma.rn.f32(acc[h * R + r], hi, xv[2 * j + 1], acc[h * R + r]);
                 }
             }
             add.u32(q, q, size);
@@ -213,13 +238,18 @@ pub mod kernels {
                 add.rn.f32(total, total, v);
             }
         }
-        // Only a row below `rows`.
+        // Only a row below `rows`, of a product below `products`.
         let (own, at_y): (u32, u64);
         add.u32(own, row, t);
         setp.ge.u32(past, own, rows);
         if past {
             ret();
         }
+        setp.ge.u32(past, z, products);
+        if past {
+            ret();
+        }
+        mad.lo.u32(own, z, rows, own);
         mad.wide.u32(at_y, own, 4, y);
         st.global.f32([at_y], total);
     }

@@ -283,8 +283,10 @@ pub mod kernels {
 
     /// A controller of the loop: `out = cur - tanh(f) cur + tanh(g) msg` of each of the `n` channels of each of the
     /// `tokens`, where `f` and `g` are the channel's rows of `fg`, BF16 `[2][n][64]`, forget's then gain's, times the
-    /// token's 64 floats of `gate`, summed in order. `cur`, `msg` and `out` are `[tokens][n]`, `gate` `[tokens][64]`.
-    /// A thread a channel of a token, the token along y.
+    /// token's 64 floats of `gate`, summed in order. `msg` and `out` are `[tokens][n]`, `gate` `[tokens][64]`; a token's
+    /// `cur` is `cs` floats on from the one before, and its `fg` `fgs` runs of 4 words, which make one controller of
+    /// many tokens or many controllers of one. A thread a channel of a token, the token along y.
+    #[allow(clippy::too_many_arguments)]
     pub extern "ptx-kernel" fn control(
         cur: *const f32,
         msg: *const f32,
@@ -293,6 +295,8 @@ pub mod kernels {
         out: *mut f32,
         n: u32,
         tokens: u32,
+        cs: u32,
+        fgs: u32,
     ) {
         let (block, size, t, i, e, k, tok, row): (u32, u32, u32, u32, u32, u32, u32, u32);
         mov.u32(block, ctaid.x);
@@ -320,6 +324,7 @@ pub mod kernels {
                 let (w, g): ([u32; 4], [f32; 8]);
                 mad.lo.u32(e, n, m as u32, i);
                 mad.lo.u32(e, e, 8, q as u32);
+                mad.lo.u32(e, tok, fgs, e);
                 mad.wide.u32(at, e, 16, fg);
                 ld.global.nc.v4.u32((w[0], w[1], w[2], w[3]), [at]);
                 mad.lo.u32(k, tok, 8, q as u32);
@@ -339,9 +344,10 @@ pub mod kernels {
             tanh(sum[m]);
         }
         let (c, v, y): (f32, f32, f32);
-        mad.lo.u32(row, tok, n, i);
+        mad.lo.u32(row, tok, cs, i);
         mad.wide.u32(at, row, 4, cur);
         ld.global.nc.f32(c, [at]);
+        mad.lo.u32(row, tok, n, i);
         mad.wide.u32(at, row, 4, msg);
         ld.global.nc.f32(v, [at]);
         neg.f32(sum[0], sum[0]);

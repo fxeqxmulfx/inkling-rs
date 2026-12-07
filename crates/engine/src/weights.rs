@@ -21,10 +21,13 @@ pub struct Dense {
     pub parts: Vec<Range<usize>>,
 }
 
-/// A controller of the loop: its down product, `[64][2n]`, and its forget and gain rows, `[2][n][64]`.
-pub struct Controller {
+/// The controllers of a layer of the loop, of the q, k and v inputs and the experts', side by side, so that a launch
+/// makes those of the attention's three inputs at once: their down products, `[4][64][2n]`, their forget and gain rows,
+/// `[4][2][n][64]` as words, and the queries of their messages, `[4][n]`, each controller's row its own.
+pub struct Controllers {
     pub down: Dense,
     pub fg: Buffer<u32>,
+    pub msg_q: Buffer<f32>,
 }
 
 /// A layer's weights on the GPU.
@@ -57,9 +60,8 @@ pub struct Layer {
     pub rel_proj: Buffer<u16>,
     pub extent: usize,
     pub profiles: Buffer<u32>,
-    /// Of a layer of the loop's core: its controllers, of the q, k and v inputs and the experts', and the queries of
-    /// its messages, `[4][n]`.
-    pub controllers: Option<([Controller; 4], Buffer<f32>)>,
+    /// Of a layer of the loop's core: its controllers.
+    pub controllers: Option<Controllers>,
 }
 
 /// `wo`, the attention's output projection, BF16 `[n][3072]`: each row's columns in the order of [`att_col`], that of
@@ -174,14 +176,18 @@ impl Loader<'_> {
         Ok(bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect())
     }
 
-    /// Controller `c` of layer `i`.
-    fn controller(&self, i: usize, c: &str) -> Result<Controller> {
+    /// The controllers of layer `i`, with `msg_q` the queries of their messages.
+    fn controllers(&self, i: usize, msg_q: &[f32]) -> Result<Controllers> {
         let n = self.hp.n_embd;
-        let name = |s: &str| format!("model.llm.layers.{i}.controllers.{c}.{s}");
-        let down = self.dense(&[(name("down_weight"), GATES)], 2 * n)?;
-        let mut fg = self.words(&name("forget_weight"), &[n, GATES])?;
-        fg.extend(self.words(&name("gain_weight"), &[n, GATES])?);
-        Ok(Controller { down, fg: self.upload(&fg)? })
+        let name = |c: &str, s: &str| format!("model.llm.layers.{i}.controllers.{c}.{s}");
+        let all = ["attn", "k", "v", "mlp"];
+        let down = self.dense(&all.map(|c| (name(c, "down_weight"), GATES)), 2 * n)?;
+        let mut fg = vec![];
+        for c in all {
+            fg.extend(self.words(&name(c, "forget_weight"), &[n, GATES])?);
+            fg.extend(self.words(&name(c, "gain_weight"), &[n, GATES])?);
+        }
+        Ok(Controllers { down, fg: self.upload(&fg)?, msg_q: self.upload(msg_q)? })
     }
 
     /// The GPU's weights of layer `i`.
@@ -228,11 +234,11 @@ impl Loader<'_> {
                     let q = self.floats(&format!("model.llm.middle_cycle_cross_pass_{s}"), &[2 * core, n])?;
                     Ok(q[2 * j * n..(2 * j + 2) * n].to_vec())
                 };
-                let mut msg_q = rows("queries")?;
-                msg_q.extend(rows("kv_queries")?);
-                let c = ["attn", "k", "v", "mlp"].map(|c| self.controller(i, c));
-                let [a, b, c, d] = c;
-                Some(([a?, b?, c?, d?], self.upload(&msg_q)?))
+                // The queries of the q input's and the experts', then of the k and v inputs': each controller's in its
+                // own row.
+                let (qs, kv) = (rows("queries")?, rows("kv_queries")?);
+                let msg_q = [&qs[..n], &kv[..n], &kv[n..], &qs[n..]].concat();
+                Some(self.controllers(i, &msg_q)?)
             }
         };
         Ok(Layer {
