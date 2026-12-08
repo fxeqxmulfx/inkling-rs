@@ -1652,28 +1652,29 @@ impl Memory {
         };
         // A batch's input normed, for its router and the experts; a token's router and route norm it.
         let (k, w, scale, e) = (given.kernels.clone(), given.weights.clone(), hp.w_scale, hp.n_expert);
+        let cached = given.cached.clone();
         // The experts and their weights, on the GPU and for the nodes, with the input.
         let (used, outs) = (m.ids.part_mut(..t * USED), m.wts.part_mut(..t * USED));
         let host = (m.xn_host.part_mut(..tn), m.ids_host.part_mut(..t * USED), m.wts_host.part_mut(..t * USED));
         let (inputs, normed) = ((src, m.normed.part_mut(..tn), m.xn.part_mut(..tn)), m.logits_r.part_mut(..t * e));
         let access = ((inputs, normed, used, outs), (m.xw.part_mut(..tn), host));
         gpu.call(g, access, move |(((x, mut normed, mut xn), mut logits, mut ids, mut wts), (mut xw, host))| -> Done {
-            let (l, (mut xh, mut ih, mut wh)) = (&w.layers[ip], host);
-            let (norm, bias) = (&l.ffn_norm, &l.router_bias);
+            let (l, (mut xh, mut ih, mut wh), c) = (&w.layers[ip], host, cached[ip].borrow());
+            let (norm, bias, table) = (&l.ffn_norm, &l.router_bias, &c.table);
             let (g, quads) = (grid([1, t, 1], [128, 1, 1]), (n / 4) as u32);
             match t {
                 1 => {
                     gemv_normed(&k, &l.router, &x, norm, &mut logits, eps)?;
                     k.experts.route(
-                        g, &logits, bias, &x, norm, &mut ids, &mut wts, &mut xn, &mut xh, &mut xw, &mut ih, &mut wh,
-                        t32, quads, scale, eps, 0,
+                        g, &logits, bias, table, &x, norm, &mut ids, &mut wts, &mut xn, &mut xh, &mut xw, &mut ih,
+                        &mut wh, t32, quads, scale, eps, 0,
                     )?
                 }
                 _ => {
                     k.vector.rms_norm(norms(t), &x, norm, &mut normed, n32, t32, n32, eps)?;
                     product(&k, &l.router, &normed, &mut logits, t)?;
                     k.experts.route(
-                        g, &logits, bias, &normed, norm, &mut ids, &mut wts, &mut xn, &mut xh, &mut xw, &mut ih,
+                        g, &logits, bias, table, &normed, norm, &mut ids, &mut wts, &mut xn, &mut xh, &mut xw, &mut ih,
                         &mut wh, t32, quads, scale, eps, 1,
                     )?
                 }

@@ -48,15 +48,17 @@ pub mod kernels {
     /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
     /// and their sigmoids over the 8's sum, times `scale`, into `wts`. Each into `ids_h` and `wts_h` too, and the
     /// token's input to the experts, `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, or `x` itself
-    /// where `normed` is not 0, into `x_n` and `x_h`: memory that the host reads, for the experts that the CPUs have.
-    /// And into `x_w` again, its runs of 4 in the order that [`nvfp4`]'s gate and up read: the first 4 of each run of
-    /// 32 in turn, then the second 4 of each, and on to the eighth.
+    /// where `normed` is not 0, into `x_n`; into `x_h` too, memory that the host reads, where one of the 8 has no slot
+    /// of `table` `[128]`, `u32::MAX`, for the experts that the CPUs have. And into `x_w` again, its runs of 4 in the
+    /// order that [`nvfp4`]'s gate and up read: the first 4 of each run of 32 in turn, then the second 4 of each, and on
+    /// to the eighth.
     ///
     /// A thread counts the keys before its own, and then finds the expert of its rank, 4 words of shared memory a load,
     /// in code with no loop, so that its loads do not wait for each other; the first 8 lanes trade the 8's sigmoids.
     pub extern "ptx-kernel" fn route(
         logits: *const f32,
         bias: *const f32,
+        held: *const u32,
         x: *const f32,
         g: *const f32,
         ids: *mut u32,
@@ -141,67 +143,6 @@ pub mod kernels {
         if !raw {
             mov.f32(f, 1.0);
         }
-        shr.b32(runs, quads, 3);
-        mov.u32(q, t);
-        label(copying);
-        setp.ge.u32(past, q, quads);
-        if past {
-            bra(copied);
-        }
-        mad.lo.u32(e, token, quads, q);
-        mad.wide.u32(at, e, 16, x);
-        ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
-        mad.wide.u32(at, q, 16, g);
-        for u in 0..4 {
-            mov.f32(gs[u], 1.0);
-        }
-        if raw {
-            ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at]);
-        }
-        for u in 0..4 {
-            mul.rn.f32(run[u], run[u], f);
-            mul.rn.f32(run[u], run[u], gs[u]);
-        }
-        mad.wide.u32(at, e, 16, x_n);
-        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
-        mad.wide.u32(at, e, 16, x_h);
-        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
-        // The 4 that go at `q` of `x_w`: the `k`-th of run `q % runs` of 32.
-        div.u32(k, q, runs);
-        rem.u32(from, q, runs);
-        setp.ge.u32(past, k, 8);
-        if past {
-            bra(placed);
-        }
-        setp.ge.u32(past, from, quads);
-        if past {
-            bra(placed);
-        }
-        mad.lo.u32(from, from, 8, k);
-        setp.ge.u32(past, from, quads);
-        if past {
-            bra(placed);
-        }
-        mad.wide.u32(at, from, 16, g);
-        for u in 0..4 {
-            mov.f32(gs[u], 1.0);
-        }
-        if raw {
-            ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at]);
-        }
-        mad.lo.u32(from, token, quads, from);
-        mad.wide.u32(at, from, 16, x);
-        ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
-        for u in 0..4 {
-            mul.rn.f32(run[u], run[u], f);
-            mul.rn.f32(run[u], run[u], gs[u]);
-        }
-        mad.wide.u32(at, e, 16, x_w);
-        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
-        label(placed);
-        add.u32(q, q, size);
-        bra(copying);
-        label(copied);
         setp.lt.u32(inside, t, 128);
         mov.f32(l, 0.0);
         mov.f32(b, f32::NEG_INFINITY);
@@ -247,11 +188,23 @@ pub mod kernels {
         add.u32(rank, ranks[0], ranks[1]);
         add.u32(rank, rank, ranks[2]);
         add.u32(rank, rank, ranks[3]);
+        // And whether the thread's expert is one of the 8 and has no slot of `held`.
+        let (slot, flag, mask, fb): (u32, u32, u32, u32);
+        let away: pred;
+        let flags: shared<[u32; 128], 16>;
+        mov.u32(fb, flags);
         setp.ge.u32(past, t, 128);
         if past {
             bra(ranked);
         }
         st.shared.u32([mine + 1024], rank);
+        mad.wide.u32(at, t, 4, held);
+        ld.global.nc.u32(slot, [at]);
+        setp.eq.u32(away, slot, 0xFFFF_FFFF);
+        setp.lt.and.u32(away, rank, 8, away);
+        selp.u32(flag, 1, 0, away);
+        mad.lo.u32(e, t, 4, fb);
+        st.shared.u32([e], flag);
         label(ranked);
         bar.sync(0);
         // The expert of the thread's rank, and its sigmoid.
@@ -276,9 +229,10 @@ pub mod kernels {
         add.rn.f32(sum, sum, 1e-20);
         div.rn.f32(s, s, sum);
         mul.rn.f32(s, s, scale);
+        // Lanes 0 to 7 write the experts; the host has the input where one of them has no slot.
         setp.ge.u32(past, t, 8);
         if past {
-            ret();
+            bra(told);
         }
         mad.lo.u32(e, token, 8, t);
         mad.wide.u32(at, e, 4, ids);
@@ -289,6 +243,79 @@ pub mod kernels {
         st.global.u32([at], id);
         mad.wide.u32(at, e, 4, wts_h);
         st.global.f32([at], s);
+        label(told);
+        mov.u32(mask, 0);
+        for j in 0..32 {
+            let fl: [u32; 4];
+            ld.shared.v4.u32((fl[0], fl[1], fl[2], fl[3]), [fb + 16 * j as u32]);
+            for u in 0..4 {
+                or.b32(mask, mask, fl[u]);
+            }
+        }
+        setp.ne.u32(away, mask, 0);
+        shr.b32(runs, quads, 3);
+        mov.u32(q, t);
+        label(copying);
+        setp.ge.u32(past, q, quads);
+        if past {
+            bra(copied);
+        }
+        mad.lo.u32(e, token, quads, q);
+        mad.wide.u32(at, e, 16, x);
+        ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
+        mad.wide.u32(at, q, 16, g);
+        for u in 0..4 {
+            mov.f32(gs[u], 1.0);
+        }
+        if raw {
+            ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at]);
+        }
+        for u in 0..4 {
+            mul.rn.f32(run[u], run[u], f);
+            mul.rn.f32(run[u], run[u], gs[u]);
+        }
+        mad.wide.u32(at, e, 16, x_n);
+        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
+        mad.wide.u32(at, e, 16, x_h);
+        if away {
+            st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
+        }
+        // The 4 that go at `q` of `x_w`: the `k`-th of run `q % runs` of 32.
+        div.u32(k, q, runs);
+        rem.u32(from, q, runs);
+        setp.ge.u32(past, k, 8);
+        if past {
+            bra(placed);
+        }
+        setp.ge.u32(past, from, quads);
+        if past {
+            bra(placed);
+        }
+        mad.lo.u32(from, from, 8, k);
+        setp.ge.u32(past, from, quads);
+        if past {
+            bra(placed);
+        }
+        mad.wide.u32(at, from, 16, g);
+        for u in 0..4 {
+            mov.f32(gs[u], 1.0);
+        }
+        if raw {
+            ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at]);
+        }
+        mad.lo.u32(from, token, quads, from);
+        mad.wide.u32(at, from, 16, x);
+        ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
+        for u in 0..4 {
+            mul.rn.f32(run[u], run[u], f);
+            mul.rn.f32(run[u], run[u], gs[u]);
+        }
+        mad.wide.u32(at, e, 16, x_w);
+        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
+        label(placed);
+        add.u32(q, q, size);
+        bra(copying);
+        label(copied);
     }
 
     /// `part + a c0 + b c1`, into `part`, of the E2M1 codes `c0` and `c1` at bits 12..9 of the halves of `sh`, each
@@ -1048,8 +1075,8 @@ pub mod kernels {
     /// The experts' outputs of a batch, before their short convolution: of token `ctaid.y` and channel `i`, the sum of
     /// `wts[t][k]` times row `pos[t][k]` of `y` `[rows][n]`, for each `k` whose pair the GPU worked out, its row below
     /// `rows`, and of the `PARTS` rows `cpu[p][t]`, `[PARTS][tokens][n]`, which the NUMA nodes worked out, each times
-    /// its weight; into row `t + 3` of `a`, after the 3 of the ring that `unring` writes. `wts` and `pos` are `[tokens]
-    /// [8]`, `a` `[tokens + 3][n]`. A thread a channel, the token along y.
+    /// its weight, read where a pair's row is not below `rows`; into row `t + 3` of `a`, after the 3 of the ring that
+    /// `unring` writes. `wts` and `pos` are `[tokens][8]`, `a` `[tokens + 3][n]`. A thread a channel, the token along y.
     #[instances(1, 2, 4, 8)]
     pub extern "ptx-kernel" fn moe_sum<const PARTS: usize>(
         y: *const f32,
@@ -1078,7 +1105,9 @@ pub mod kernels {
             ret();
         }
         let (sum, v, wt, c): (f32, f32, f32, f32);
+        let nodes: pred;
         mov.f32(sum, 0.0);
+        setp.ne.u32(nodes, 0, 0);
         mul.lo.u32(total, rows, n);
         for j in 0..8 {
             mad.lo.u32(k, t, 8, j as u32);
@@ -1088,6 +1117,7 @@ pub mod kernels {
             ld.global.nc.u32(row, [at]);
             mov.f32(v, 0.0);
             setp.ge.u32(past, row, rows);
+            or.pred(nodes, nodes, past);
             if past {
                 bra(summed);
             }
@@ -1100,6 +1130,9 @@ pub mod kernels {
             label(summed);
             fma.rn.f32(sum, wt, v, sum);
         }
+        if !nodes {
+            bra(added);
+        }
         for p in 0..PARTS {
             mad.lo.u32(k, tokens, p as u32, t);
             mad.lo.u32(e, k, n, i);
@@ -1107,6 +1140,7 @@ pub mod kernels {
             ld.global.nc.f32(c, [at]);
             add.rn.f32(sum, sum, c);
         }
+        label(added);
         add.u32(e, t, 3);
         mad.lo.u32(e, e, n, i);
         mad.wide.u32(at, e, 4, a);
