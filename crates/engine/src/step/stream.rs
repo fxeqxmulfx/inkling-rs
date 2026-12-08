@@ -16,7 +16,7 @@ use ik_model::config::Hp;
 use kernite_cuda::{Buffer, Cuda, Frozen, Grid, Part, Plain};
 use kernite_graph_engine::Near;
 
-use super::{Done, Kernels, Scales, grid, products};
+use super::{Done, Kernels, Scales, Terms, grid, products};
 use crate::experts::{self, Cached, NONE};
 use crate::shape::EXPERTS;
 use crate::{Result, text};
@@ -184,9 +184,10 @@ impl Stream {
         (order, counts, first): (&[usize], &[u32], usize),
         (items, toks): (&Part<&Buffer<u32>>, &Part<&Buffer<u32>>),
         x: &Part<&Buffer<f32>>,
-        (act, y): (&mut Part<&mut Buffer<f32>>, &mut Part<&mut Buffer<f32>>),
+        (act, y, terms): (&mut Part<&mut Buffer<f32>>, &mut Part<&mut Buffer<f32>>, Terms<'_, '_>),
         tokens: usize,
     ) -> Done {
+        let (qc, qs, qg) = terms;
         let (n, nff) = (hp.n_embd, hp.n_ff_exp);
         let frozen = self.frozen.get(ip).ok_or("a layer past the frozen experts")?;
         let nodes = frozen.len();
@@ -223,9 +224,12 @@ impl Stream {
                 Mxfp8 => Scales::Mxfp8(&self.bytes[m]),
             };
             let mut a = act.part_mut(32 * to * nff..32 * end * nff).ok_or("activations past")?;
-            products::<1>(k, hp, (&self.codes[0], scales(0)), &c.factors[0], ROUND, mine, x, &mut a, count, tokens)?;
+            let (gu, down) = ((&self.codes[0], scales(0)), (&self.codes[1], scales(1)));
+            let q = (&mut *qc, &mut *qs, &mut *qg);
+            products::<1>(k, hp, gu, &c.factors[0], ROUND, mine, x, &mut a, count, tokens, q)?;
             let mut out = y.part_mut(32 * to * n..32 * end * n).ok_or("outputs past")?;
-            products::<0>(k, hp, (&self.codes[1], scales(1)), &c.factors[1], ROUND, mine, &a, &mut out, count, tokens)?;
+            let q = (&mut *qc, &mut *qs, &mut *qg);
+            products::<0>(k, hp, down, &c.factors[1], ROUND, mine, &a, &mut out, count, tokens, q)?;
             first = end;
         }
         Ok(())

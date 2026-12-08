@@ -474,6 +474,10 @@ pub struct Memory {
     wts: Mem<Buffer<f32>>,
     act: Mem<Buffer<f32>>,
     y: Mem<Buffer<f32>>,
+    /// The rows a batch's experts multiply, where the GPU multiplies them in FP4: their two terms of NVFP4, codes,
+    /// scales and the factor of each row, as [`products`] writes them, of the tokens' inputs or of the pairs'
+    /// activations.
+    terms: Quantized,
     /// A batch's items of the cache's experts and of those that the GPU streams, the token of each pair's row and the
     /// row of each pair of a token, which the host writes, as [`group`] gives them, on the GPU and as the host has
     /// them; and how many items, of the cache and then of each round of the stream.
@@ -611,6 +615,10 @@ impl Memory {
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
         let pairs = 32 * most_items(b);
+        let (values, of) = match cfg!(feature = "blackwell") {
+            true => ((b * n).max(pairs.max(USED) * nff), b.max(pairs.max(USED))),
+            false => (64, 1),
+        };
         Ok(Memory {
             batch: b,
             stack: f(g, rows * b * n)?,
@@ -642,6 +650,7 @@ impl Memory {
             wts: f(g, b * USED)?,
             act: f(g, pairs.max(USED) * nff)?,
             y: f(g, pairs.max(USED) * n)?,
+            terms: (buffer(g, cuda, values / 4)?, buffer(g, cuda, values / 32)?, f(g, of)?),
             items: buffer(g, cuda, 2 * most_items(b))?,
             toks: buffer(g, cuda, pairs)?,
             rows: buffer(g, cuda, b * USED)?,
@@ -949,10 +958,18 @@ impl Bank {
     }
 }
 
+/// The memory of the two terms of NVFP4 of the rows that [`products`] multiplies: codes, scales and factors.
+type Quantized = (Mem<Buffer<u32>>, Mem<Buffer<u32>>, Mem<Buffer<f32>>);
+
+/// The rows that [`products`] multiplies as two terms of NVFP4, codes, scales and factors, which it writes.
+type Terms<'a, 'b> =
+    (&'a mut Part<&'b mut Buffer<u32>>, &'a mut Part<&'b mut Buffer<u32>>, &'a mut Part<&'b mut Buffer<f32>>);
+
 /// The products of `count` items of 32 pairs of a bank of `slots` slots, its `codes` and `scales`, whose experts have
 /// `factors`, of `items` and `toks` as [`group`] gives them: with `UP`, gate and up of the pairs' tokens of `x`
 /// `[tokens][n]`, into the SITU of each pair's in `out` `[pairs][nff]`; else down of the pairs' rows of `x`, into `out`
-/// `[pairs][n]`.
+/// `[pairs][n]`. Of NVFP4, where the GPU multiplies FP4, `quantize` writes the rows of `x` to `terms` first, which
+/// `group_fp4` multiplies; else the products take `x` as it is, in f16.
 #[allow(clippy::too_many_arguments)]
 fn products<const UP: usize>(
     k: &Kernels,
@@ -965,6 +982,7 @@ fn products<const UP: usize>(
     out: &mut impl Writes<f32>,
     count: usize,
     tokens: usize,
+    terms: (&mut impl Writes<u32>, &mut impl Writes<u32>, &mut impl Writes<f32>),
 ) -> Done {
     if count == 0 {
         return Ok(());
@@ -976,7 +994,17 @@ fn products<const UP: usize>(
     };
     let [quads, groups, slots, last] = [quads, groups, slots, last].map(|x| x as u32);
     match scales {
+        #[cfg(feature = "blackwell")]
         Scales::Nvfp4(s) => {
+            let ((xc, xs, xg), steps) = (terms, groups / 2);
+            let rows = [32 * count as u32, tokens as u32][UP];
+            ex.quantize(grid([1, (rows as usize).div_ceil(4), 1], [32, 4, 1]), x, xc, xs, xg, steps, rows)?;
+            let (xc, xs, xg) = (&*xc, &*xs, &*xg);
+            ex.group_fp4::<UP>(g, codes, s, factors, items, toks, xc, xs, xg, out, quads, steps, slots, last, beta, lb)?
+        }
+        #[cfg(not(feature = "blackwell"))]
+        Scales::Nvfp4(s) => {
+            let _ = terms;
             ex.group_nvfp4::<UP>(g, codes, s, factors, items, toks, x, out, quads, groups, slots, last, beta, lb)?
         }
         Scales::Mxfp8(s) => {
@@ -1728,23 +1756,29 @@ impl Memory {
         });
         if slots > 0 {
             let (k, e, hp) = (given.kernels.clone(), given.cached.clone(), given.hp.clone());
+            let terms = (m.terms.0.part_mut(..), m.terms.1.part_mut(..), m.terms.2.part_mut(..));
             let access = ((m.count.part(..), m.items.part(..), m.toks.part(..)), m.xn.part(..tn), m.act.part_mut(..));
-            gpu.call(g, access, move |((count, items, toks), x, mut act)| -> Done {
+            gpu.call(g, (access, terms), move |(((count, items, toks), x, mut act), (mut qc, mut qs, mut qg))| {
                 let (c, y) = (e[ip].borrow(), count.first().map_or(0, |&y| y as usize));
-                products::<1>(&k, &hp, c.gate_up.parts(), &c.factors[0], c.slots, (&items, &toks), &x, &mut act, y, t)
+                let (q, it) = ((&mut qc, &mut qs, &mut qg), (&items, &toks));
+                products::<1>(&k, &hp, c.gate_up.parts(), &c.factors[0], c.slots, it, &x, &mut act, y, t, q)
             });
             let (k, e, hp) = (given.kernels.clone(), given.cached.clone(), given.hp.clone());
+            let terms = (m.terms.0.part_mut(..), m.terms.1.part_mut(..), m.terms.2.part_mut(..));
             let access = ((m.count.part(..), m.items.part(..), m.toks.part(..)), m.act.part(..), m.y.part_mut(..));
-            gpu.call(g, access, move |((count, items, toks), act, mut out)| -> Done {
+            gpu.call(g, (access, terms), move |(((count, items, toks), act, mut out), (mut qc, mut qs, mut qg))| {
                 let (c, y) = (e[ip].borrow(), count.first().map_or(0, |&y| y as usize));
-                products::<0>(&k, &hp, c.down.parts(), &c.factors[1], c.slots, (&items, &toks), &act, &mut out, y, t)
+                let (q, it) = ((&mut qc, &mut qs, &mut qg), (&items, &toks));
+                products::<0>(&k, &hp, c.down.parts(), &c.factors[1], c.slots, it, &act, &mut out, y, t, q)
             });
         }
         if let Some(st) = given.stream.clone() {
             let (k, e, hp, c) = (given.kernels.clone(), given.cached.clone(), given.hp.clone(), given.cuda.clone());
             let mut order = vec![];
             let access = ((m.count.part(..), m.stream_of.part(..), m.items.part(..), m.toks.part(..)), m.xn.part(..tn));
-            gpu.call(g, (access, (m.act.part_mut(..), m.y.part_mut(..))), move |(given, (mut act, mut y))| -> Done {
+            let terms = (m.terms.0.part_mut(..), m.terms.1.part_mut(..), m.terms.2.part_mut(..));
+            let outs = (m.act.part_mut(..), m.y.part_mut(..), terms);
+            gpu.call(g, (access, outs), move |(given, (mut act, mut y, (mut qc, mut qs, mut qg)))| -> Done {
                 let ((count, stream_of, items, toks), x) = given;
                 order.clear();
                 order.extend((0..crate::shape::EXPERTS).filter(|&e| stream_of[e] != NONE));
@@ -1754,7 +1788,8 @@ impl Memory {
                 }
                 let first = count.first().map_or(0, |&y| y as usize);
                 let (cached, rounds) = (e[ip].borrow(), (order.as_slice(), count.get(1..).unwrap_or_default(), first));
-                st.borrow_mut().run((&c, &k, &hp), &cached, ip, rounds, (&items, &toks), &x, (&mut act, &mut y), t)
+                let outs = (&mut act, &mut y, (&mut qc, &mut qs, &mut qg));
+                st.borrow_mut().run((&c, &k, &hp), &cached, ip, rounds, (&items, &toks), &x, outs, t)
             });
         }
         // Each node's part of the others, which says what a group of an expert's tokens costs it.

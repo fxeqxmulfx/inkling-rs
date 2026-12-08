@@ -377,6 +377,11 @@ mod tests {
     use crate::shape::{self, USED};
     use crate::{Engine, Options, experts};
 
+    /// How far from the reference's a prompt's logits are, of 1 or of the largest: the GPU takes the experts' inputs of
+    /// a batch as two terms of NVFP4 where it multiplies FP4, each value to about 8 bits, a rounding that a small
+    /// difference before it may move a step; else in f16.
+    const PROMPT: f32 = if cfg!(feature = "blackwell") { 0.1 } else { 1e-2 };
+
     /// The largest difference of `got` and `want`, and the largest of `want`.
     fn apart(got: &[f32], want: &[f32]) -> (f32, f32) {
         assert_eq!(got.len(), want.len());
@@ -462,7 +467,7 @@ mod tests {
     }
 
     /// The engine's logits are the reference's: of single tokens with a random router, close to the sums' order; of a
-    /// server's operations, batches among them, with a router of no near ties, close to BF16's rounding. With the
+    /// server's operations, batches among them, with a router of no near ties, as close as [`PROMPT`] says. With the
     /// experts on the GPU, on the nodes, and on both, and the attention's output projections and the vocabulary head's
     /// rows likewise. It runs where a GPU is.
     #[test]
@@ -472,7 +477,8 @@ mod tests {
             return;
         }
         type Script = fn(&mut dyn Decoder) -> Vec<Vec<f32>>;
-        let cases: [(_, Script, f32); 2] = [(Synthetic::new(11), tokens, 2e-3), (Synthetic::pinned(11), script, 1e-2)];
+        let cases: [(_, Script, f32); 2] =
+            [(Synthetic::new(11), tokens, 2e-3), (Synthetic::pinned(11), script, PROMPT)];
         for (s, script, close) in cases {
             let dir = Scratch::new("engine");
             s.write(&dir.0).unwrap();
@@ -499,10 +505,10 @@ mod tests {
 
     /// The caches of full attention grow as a sequence does, past their first granule, with its rows where they were,
     /// and give the memory back to the cache of experts as a shorter one starts, which reads the experts it takes again
-    /// from the checkpoint: the logits are the reference's all the while. The cache of experts holds all the experts
-    /// at first, and leaves free less than the growth takes, so that the growth takes some of its slots: the experts
-    /// are wide, so that the sequence that the memory holds without them is long enough to grow past twice its first
-    /// rows. It runs where a GPU is.
+    /// from the checkpoint: the logits are the reference's all the while, as close as [`PROMPT`] says. The cache of
+    /// experts holds all the experts at first, and leaves free less than the growth takes, so that the growth takes
+    /// some of its slots: the experts are wide, so that the sequence that the memory holds without them is long enough
+    /// to grow past twice its first rows. It runs where a GPU is.
     #[test]
     fn the_caches_grow_with_the_sequence_and_give_back_what_a_shorter_one_does_not_need() {
         let Ok(cuda) = kernite_cuda::Cuda::new() else {
@@ -543,7 +549,7 @@ mod tests {
         assert!(at_load == all.1 && grown < at_load && shorter > grown, "{says}");
         for (k, (got, want)) in got.iter().zip(&want).enumerate() {
             let (worst, most) = apart(got, want);
-            assert!(worst <= 1e-2 * most.max(1.0), "logits {k}: {worst} apart; {says}");
+            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart; {says}");
         }
     }
 
@@ -551,10 +557,10 @@ mod tests {
     /// the logits are those of the engine whose caches hold all the positions, which the reference's are in tests
     /// above, of tokens decoded past the window and of a prompt gone back to, whose window the rings have moved past,
     /// which the nodes give back. Of prompts whose batches' queries take positions before their windows, of the blocks
-    /// of both nodes, and of tokens after them, they are as close as the reference's: the softmax of those positions
-    /// and that of the window, merged, round to F16 apart from the softmax of all, and both engines' logits are as far
-    /// from the reference's, 8e-3 of a prompt of 1800 positions. Without the nodes' they are 2e-2 apart of that one,
-    /// whose last token takes 8 of theirs. It runs where a GPU is.
+    /// of both nodes, and of tokens after them, they are as close as [`PROMPT`] says of the reference's: the softmax of
+    /// those positions and that of the window, merged, round to F16 apart from the softmax of all, and both engines'
+    /// logits are as far from the reference's, 8e-3 of a prompt of 1800 positions with the experts' inputs in f16.
+    /// Without the nodes' they are 2e-2 apart of that one, whose last token takes 8 of theirs. It runs where a GPU is.
     #[test]
     fn the_nodes_hold_the_positions_past_the_rings_and_the_logits_stay_those_of_caches_of_all() {
         if kernite_cuda::Cuda::new().is_err() {
@@ -576,7 +582,7 @@ mod tests {
                 assert!(worst <= part * most.max(1.0), "logits {k}: {worst} apart");
             }
         };
-        let (close, near) = (within(1e-3), within(1e-2));
+        let (close, near) = (within(1e-3), within(PROMPT));
         let feed = |d: &mut Engine, prompt: &[u32]| d.feed(prompt, &mut |_, _| {}).unwrap().0;
         close(0, &feed(ring, &prompt), &feed(all, &prompt));
         for (k, &t) in tail.iter().enumerate() {

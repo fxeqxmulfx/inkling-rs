@@ -16,14 +16,14 @@ the README gave; its own are to be measured.
 ## Requirements
 
 - Linux on x86-64 with AVX2 and FMA: each CPU kernel checks them where it is called.
-- An NVIDIA GPU, Ampere (`sm_86`) or Blackwell (`sm_120`), and its driver. The engine is built for one of the two,
-  which differ in the experts' FP4: Blackwell's kernels decode it by the instruction for it, Ampere's by arithmetic,
-  and the driver runs Ampere's on Ada and Hopper too. The kernels are PTX built with the crate, ISA 7.0 at most: no
-  CUDA toolkit is needed. The GPU holds the dense weights, 0.1 GiB, beside the driver's 0.2, and, as far as they leave
-  room for the caches of K and V of 8192 tokens, the attention's projections, 1.2 GiB, and the vocabulary head's 0.9:
-  the nodes hold what it does not. 2 GB at least, of any context: past the sequence whose caches of full attention
-  the GPU's memory holds, the nodes hold them (below). Its other memory is the caches of K and V, which a longer
-  sequence takes more of, and the experts'.
+- An NVIDIA GPU, Ampere (`sm_86`) or Blackwell (`sm_120`), and its driver. The engine is built for one of the two, which
+  differ in the experts' FP4: Blackwell's kernels decode it by the instruction for it, Ampere's by arithmetic, and the
+  driver runs Ampere's on Ada and Hopper too. The kernels are PTX built with the crate, ISA 7.0 at most for Ampere and
+  8.8 for Blackwell's family (`sm_120f`): no CUDA toolkit is needed. The GPU holds the dense weights, 0.1 GiB, beside
+  the driver's 0.2, and, as far as they leave room for the caches of K and V of 8192 tokens, the attention's
+  projections, 1.2 GiB, and the vocabulary head's 0.9: the nodes hold what it does not. 2 GB at least, of any context:
+  past the sequence whose caches of full attention the GPU's memory holds, the nodes hold them (below). Its other
+  memory is the caches of K and V, which a longer sequence takes more of, and the experts'.
 - RAM for the experts: the NUMA nodes hold all of them, 14.6 GiB, each node a part of each expert in its own memory;
   and where the GPU's memory does not hold the caches of K and V of `--ctx`, 32 KiB of each position: 4 GiB of
   131072.
@@ -152,14 +152,17 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   once; the graph is written once for a number of tokens and run for each step of that many.
 - The weights stay as the checkpoint stores them: BF16 dense matrices, F32 where it has F32, NVFP4 experts (E2M1
   pairs, an E4M3 scale per 16 values and a factor per expert) and MXFP8 experts (E4M3 values, a UE8M0 scale per 32).
-  Activations are f32; the engine adds no quantization.
+  Activations are f32; the engine adds no quantization but one: on Blackwell, the inputs of a prompt's experts on the
+  GPU, as two terms of NVFP4, each value to about 8 bits.
 - Decode: the dense products are GEMVs whose threads each sum a part of a row and scatter it to the row's other
   threads, so each writes its own outputs. The router runs on the GPU; the experts it picks that the GPU's cache holds
   run there, by a table of each layer's slots, and the routing is copied to page-locked memory, from which the nodes
   run the others. The GPU sums the nodes' parts with its own.
 - Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
-  f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot. The nodes take
-  the others grouped by expert, 4, 2 or 1 tokens at once.
+  f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: on Blackwell,
+  NVFP4's in FP4 with the block scales, the inputs as two terms of NVFP4, the second of what the first leaves, each
+  term times the expert's codes; on Ampere, in f16. The nodes take the others grouped by expert, 4, 2 or 1 tokens at
+  once.
 - Streaming: where the GPU's cache cannot hold every expert, the GPU streams those of a batch that the nodes would
   take longer for: the experts with the most tokens, as many as make the longer of the two parts shortest, by the
   bytes of an expert over the speed of a copy measured at load, and a node's time for a group of tokens, which the
@@ -168,7 +171,7 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   layout back as the checkpoint's in slots of its own, and runs them as the cache's, while the nodes run the rest.
   The nodes' memory is page-locked once before it is written, as the system would otherwise move pages that it holds
   for movable memory off their node as it locks them. On this PC's RTX 5070 Ti, held to 1800 MiB free, a 2K prompt
-  reads at 163 t/s (75 without), and a 4K one at 211 with a batch of 256; with all its memory, an 8K one at 1130
+  reads at 163 t/s (75 without), and a 4K one at 211 with a batch of 256; with all its memory, an 8K one at 1325
   (925 without).
 - The CPU's experts: each NUMA node holds, in its own memory, a range of each expert's pairs of gate and up rows, whole
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
