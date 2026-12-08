@@ -15,6 +15,7 @@ use kernite_graph_engine::{Near, Node, nodes};
 
 use crate::experts::{self, Cached, Uses};
 use crate::shape::{self, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
+use crate::step::stream::Stream;
 use crate::step::{Given, Kernels, Memory, Saved, Want, full_rows, node_rows};
 use crate::text;
 use crate::weights::Loader;
@@ -33,8 +34,8 @@ pub struct Options {
     /// The most experts of a layer that the cache holds; as many as the GPU's memory holds, where none.
     pub slots: Option<usize>,
     /// The most tokens of a prompt that a step takes at once, a multiple of 16; where none, by the memory free at the
-    /// start: 512 from 11 GiB, 256 from 5 GiB, else 128. A step's memory is the experts' it is not: a smaller batch
-    /// leaves more of them on the GPU, which outweighs its larger one's speed on all but the largest GPUs.
+    /// start: 512 from 3 GiB, else 256. A larger batch gives each expert more of its tokens, which pays for the GPU's
+    /// streaming of those its cache does not hold; on the smallest GPUs, its memory is the attention's ring's.
     pub batch: Option<usize>,
     /// How many layers' attention output projections the GPU holds, of the layers a token visits the most first, the
     /// nodes holding the others'; where none, as many as leave room for the caches of K and V of [`KEPT_CTX`] tokens,
@@ -170,9 +171,8 @@ impl Engine {
         let cuda = Cuda::new().map_err(text)?;
         let free = cuda.memory().map_err(text)?.0;
         let batch = options.batch.unwrap_or(match free >> 30 {
-            11.. => 512,
-            5.. => 256,
-            _ => 128,
+            3.. => 512,
+            _ => 256,
         });
         let reserve = options.reserve.unwrap_or((free / 32).clamp(64 << 20, 512 << 20));
         let kernels = Rc::new(Kernels::load(&cuda)?);
@@ -303,12 +303,20 @@ impl Engine {
             return Err(format!("the GPU's memory left holds the caches of a sequence of {ctx} tokens, under a batch"));
         }
         let (most, mut at_nodes) = (options.slots.unwrap_or(EXPERTS).min(EXPERTS), vec![]);
+        // Where the cache cannot hold all of each layer's experts, the GPU streams those of a batch that pay from the
+        // nodes: room for a round of them first, and the cache has the rest.
+        let all: usize = cached.iter().map(|c| EXPERTS * c.slot_bytes(&hp)).sum();
+        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+        let mut stream = (most < EXPERTS || all > free).then(|| Stream::new(&cuda, &hp, nodes.len())).transpose()?;
         for (i, cache) in cached.iter_mut().enumerate() {
             let layer = experts::read(&ck, &hp, i)?;
             let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
             let slots = cache.fits(&hp, free / (hp.n_phys - i), granule);
             cache.grow(&hp, slots.min(most), &mut |e, m, codes, scales| layer.fill(e, m, codes, scales))?;
-            at_nodes.push(experts::at_nodes(&hp, &layer, &nodes)?);
+            at_nodes.push(experts::at_nodes(&hp, &layer, &nodes, stream.as_ref().map(|_| &cuda))?);
+        }
+        if let Some(stream) = &mut stream {
+            stream.freeze(&cuda, &hp, &at_nodes)?;
         }
         let cached = cached.into_iter().map(RefCell::new).collect();
         let stage = experts::Stage::new(&cuda, &hp)?;
@@ -324,6 +332,7 @@ impl Engine {
             wo,
             embed: Arc::new(embed),
             uses: Arc::new(Uses::new(hp.n_phys)),
+            stream: stream.map(|stream| Rc::new(RefCell::new(stream))),
         };
         memory.write(&mut graph, &given, gpu, &cpus, 1)?;
         let (written, tokens, saved) = (Some(1), vec![], [None, None]);

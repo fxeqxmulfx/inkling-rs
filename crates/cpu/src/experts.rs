@@ -151,6 +151,12 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
         self.pairs.clone()
     }
 
+    /// The layout's bytes of the node's part of all the experts, of gate and up, `m` 0, else of down, an expert's after
+    /// another's.
+    pub fn laid(&self, m: usize) -> &[u8] {
+        if m == 0 { &self.gate_up } else { &self.down }
+    }
+
     /// The node's part of a token's output from `experts`, each an expert's number and its weight: into `out`, the sum
     /// of each's weight times its down rows, of the node's pairs, times their activations of the token's input `x`, in
     /// the layouts' order. `act` is room for the activations, a node's pairs of each expert. It is two launches of

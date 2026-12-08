@@ -38,6 +38,7 @@ use crate::weights::{Dense, Layer, Rows, Weights};
 use crate::{Result, text};
 
 pub mod far;
+pub mod stream;
 
 use far::Far;
 
@@ -83,6 +84,8 @@ pub struct Given {
     pub embed: Arc<Vec<u16>>,
     /// How often the routing chose each expert, which the first node counts.
     pub uses: Arc<experts::Uses>,
+    /// What the GPU streams a batch's experts with, where its cache does not hold them all.
+    pub stream: Option<Rc<RefCell<stream::Stream>>>,
 }
 
 /// A visit of a layer, as the step's bookkeeping of the streams has it.
@@ -471,8 +474,9 @@ pub struct Memory {
     wts: Mem<Buffer<f32>>,
     act: Mem<Buffer<f32>>,
     y: Mem<Buffer<f32>>,
-    /// A batch's items of the cache's experts, the token of each pair's row and the row of each pair of a token, which
-    /// the host writes, as [`group`] gives them, on the GPU and as the host has them; and how many items.
+    /// A batch's items of the cache's experts and of those that the GPU streams, the token of each pair's row and the
+    /// row of each pair of a token, which the host writes, as [`group`] gives them, on the GPU and as the host has
+    /// them; and how many items, of the cache and then of each round of the stream.
     items: Mem<Buffer<u32>>,
     toks: Mem<Buffer<u32>>,
     rows: Mem<Buffer<u32>>,
@@ -480,6 +484,9 @@ pub struct Memory {
     toks_host: Mem<Common<u32>>,
     rows_host: Mem<Common<u32>>,
     count: Mem<[u32]>,
+    /// Of each expert, its place among those that the GPU streams for a batch, or [`NONE`]; and the counts of items
+    /// of each round of them, after the cache's in `count`.
+    stream_of: Mem<[u32]>,
     /// The output's mixes, and the logits.
     out: Mem<Buffer<f32>>,
     logits: Mem<Buffer<f32>>,
@@ -641,7 +648,8 @@ impl Memory {
             items_host: common(g, cuda, 2 * most_items(b))?,
             toks_host: common(g, cuda, pairs)?,
             rows_host: common(g, cuda, b * USED)?,
-            count: g.memory(vec![0u32]).map_err(text)?,
+            count: g.memory(vec![0u32; 1 + crate::shape::EXPERTS]).map_err(text)?,
+            stream_of: g.memory(vec![NONE; crate::shape::EXPERTS]).map_err(text)?,
             out: f(g, b * n)?,
             logits: f(g, hp.n_vocab_padded)?,
             kv: Rc::new(kv),
@@ -888,42 +896,94 @@ fn runs(pos: usize, tokens: usize, cap: usize) -> [(usize, usize, usize); 2] {
     [(0, first, row(first.max(1) - 1)), (first, second, row((first + second).max(1) - 1))]
 }
 
-/// The cache's experts of a batch, as `group_nvfp4` and `group_mxfp8` take them: of each pair of a token and an
-/// expert of `ids` `[tokens][8]` whose expert `held` gives a slot, in items of 32 of a slot, `items[2 y]` the slot and
-/// `items[2 y + 1]` the expert. Of `count` items, pair `i` of item `y` is row `8 (y + (i / 8) count) + i % 8`: its
-/// token at that row of `toks`, `u32::MAX` where the item has fewer pairs, and the row at the pair's place of `rows`,
-/// [`NONE`] where the cache does not hold its expert. `pairs` is room. Gives `count`.
+/// Experts of a batch in slots, as `group_nvfp4` and `group_mxfp8` take them: of each pair of a token and an expert of
+/// `ids` `[tokens][8]` whose expert `slot_of` gives a slot, in items of 32 of a slot, from item `first` on,
+/// `items[2 y]` the slot and `items[2 y + 1]` the expert. Of `count` items, pair `i` of item `first + y` is row
+/// `32 first + 8 (y + (i / 8) count) + i % 8`: its token at that row of `toks`, `u32::MAX` where the item has fewer
+/// pairs, and the row at the pair's place of `rows`, which the others keep. `pairs` is room. Gives `count`.
 fn group(
     ids: &[u32],
-    held: &[u32],
-    items: &mut [u32],
-    toks: &mut [u32],
-    rows: &mut [u32],
+    slot_of: &[u32],
+    (items, toks, rows): (&mut [u32], &mut [u32], &mut [u32]),
     pairs: &mut Vec<(u32, u32)>,
+    first: usize,
 ) -> std::result::Result<usize, String> {
     pairs.clear();
     for (p, &id) in ids.iter().enumerate() {
-        if let Some(&slot) = held.get(id as usize).filter(|&&slot| slot != NONE) {
+        if let Some(&slot) = slot_of.get(id as usize).filter(|&&slot| slot != NONE) {
             pairs.push((slot, p as u32));
         }
     }
     pairs.sort_unstable();
     let count: usize = pairs.chunk_by(|a, b| a.0 == b.0).map(|run| run.len().div_ceil(32)).sum();
-    if 2 * count > items.len() || 32 * count > toks.len() || rows.len() < ids.len() {
-        return Err(format!("{count} items of the cache's experts, for room of {}", items.len() / 2));
+    let end = first + count;
+    if 2 * end > items.len() || 32 * end > toks.len() || rows.len() < ids.len() {
+        return Err(format!("{end} items of experts in slots, for room of {}", items.len() / 2));
     }
-    rows.fill(NONE);
-    toks[..32 * count].fill(u32::MAX);
+    toks[32 * first..32 * end].fill(u32::MAX);
     let chunks = pairs.chunk_by(|a, b| a.0 == b.0).flat_map(|run| run.chunks(32));
     for (y, chunk) in chunks.enumerate() {
         let (slot, p) = chunk[0];
-        (items[2 * y], items[2 * y + 1]) = (slot, ids[p as usize]);
+        (items[2 * (first + y)], items[2 * (first + y) + 1]) = (slot, ids[p as usize]);
         for (i, &(_, p)) in chunk.iter().enumerate() {
-            let row = 8 * (y + i / 8 * count) + i % 8;
+            let row = 32 * first + 8 * (y + i / 8 * count) + i % 8;
             (toks[row], rows[p as usize]) = (p / USED as u32, row as u32);
         }
     }
     Ok(count)
+}
+
+/// The scales of a bank of experts in slots, of NVFP4 or of MXFP8.
+enum Scales<'a> {
+    Nvfp4(&'a Buffer<u16>),
+    Mxfp8(&'a Buffer<u8>),
+}
+
+impl Bank {
+    /// Its codes and scales.
+    fn parts(&self) -> (&Buffer<u32>, Scales<'_>) {
+        match self {
+            Bank::Nvfp4(codes, scales) => (codes, Scales::Nvfp4(scales)),
+            Bank::Mxfp8(codes, scales) => (codes, Scales::Mxfp8(scales)),
+        }
+    }
+}
+
+/// The products of `count` items of 32 pairs of a bank of `slots` slots, its `codes` and `scales`, whose experts have
+/// `factors`, of `items` and `toks` as [`group`] gives them: with `UP`, gate and up of the pairs' tokens of `x`
+/// `[tokens][n]`, into the SITU of each pair's in `out` `[pairs][nff]`; else down of the pairs' rows of `x`, into `out`
+/// `[pairs][n]`.
+#[allow(clippy::too_many_arguments)]
+fn products<const UP: usize>(
+    k: &Kernels,
+    hp: &Hp,
+    (codes, scales): (&Buffer<u32>, Scales<'_>),
+    factors: &Buffer<f32>,
+    slots: usize,
+    (items, toks): (&impl Reads<u32>, &impl Reads<u32>),
+    x: &impl Reads<f32>,
+    out: &mut impl Writes<f32>,
+    count: usize,
+    tokens: usize,
+) -> Done {
+    if count == 0 {
+        return Ok(());
+    }
+    let (n, nff, beta, lb, ex) = (hp.n_embd, hp.n_ff_exp, hp.situ_beta, hp.situ_lb, &k.experts);
+    let (g, [quads, groups, slots, last]) = match UP {
+        1 => (grid([nff / 32, count, 1], [4, 8, 1]), [nff / 4, n / 32, slots, tokens]),
+        _ => (grid([n / 64, count, 1], [4, 8, 1]), [n / 4, nff / 32, slots, 32 * count]),
+    };
+    let [quads, groups, slots, last] = [quads, groups, slots, last].map(|x| x as u32);
+    match scales {
+        Scales::Nvfp4(s) => {
+            ex.group_nvfp4::<UP>(g, codes, s, factors, items, toks, x, out, quads, groups, slots, last, beta, lb)?
+        }
+        Scales::Mxfp8(s) => {
+            ex.group_mxfp8::<UP>(g, codes, s, factors, items, toks, x, out, quads, groups, slots, last, beta, lb)?
+        }
+    }
+    Ok(())
 }
 
 impl Memory {
@@ -1575,7 +1635,7 @@ impl Memory {
     ) -> Result<()> {
         let m = self;
         let hp = &given.hp;
-        let (n, nff, eps, ip, il) = (hp.n_embd, hp.n_ff_exp, hp.eps, v.ip, v.il);
+        let (n, eps, ip, il) = (hp.n_embd, hp.eps, v.ip, v.il);
         let (n32, t32, tn) = (n as u32, t as u32, t * n);
         let l = &given.weights.layers[ip];
         let lp = l.controllers.as_ref().filter(|_| v.looped).is_some();
@@ -1624,20 +1684,36 @@ impl Memory {
             m.token_experts(g, given, gpu, cpus, v);
             return Ok(());
         }
-        // The cache's experts, in items that the host groups.
-        let (beta, lb) = (hp.situ_beta, hp.situ_lb);
+        // The cache's experts, in items that the host groups; and those that the GPU streams, chosen by what each part
+        // costs, in rounds of items after them.
         let (held, slots) = (given.cached[ip].borrow().held.clone(), given.cached[ip].borrow().slots);
+        let format = given.cached[ip].borrow().format;
+        let cost = given.stream.as_ref().map(|s| s.borrow().cost.clone());
         let (cpu0, uses) = (cpus[0].0, given.uses.clone());
-        let mut pairs = vec![];
+        let (mut pairs, mut order) = (vec![], vec![]);
         let access = (m.items_host.part_mut(..), m.toks_host.part_mut(..), m.rows_host.part_mut(..t * USED));
         cpu0.call(
             g,
-            (m.ids_host.part(..t * USED), access, m.count.part_mut(..)),
-            move |(ids, groups, count)| -> Done {
-                let (items, toks, rows) = groups;
+            (m.ids_host.part(..t * USED), access, (m.count.part_mut(..), m.stream_of.part_mut(..))),
+            move |(ids, (items, toks, rows), (count, stream_of))| -> Done {
                 let held = held.all();
                 uses.add(ip, ids, &held);
-                count[0] = group(ids, &held, items, toks, rows, &mut pairs)? as u32;
+                rows.fill(NONE);
+                count.fill(0);
+                count[0] = group(ids, &held, (items, toks, rows), &mut pairs, 0)? as u32;
+                stream_of.fill(NONE);
+                if let Some(cost) = &cost {
+                    stream::choose(ids, &held, cost.of(format), &mut order);
+                    let mut first = count[0] as usize;
+                    for (r, round) in order.chunks(stream::ROUND).enumerate() {
+                        let mut slot_of = [NONE; crate::shape::EXPERTS];
+                        for (z, &e) in round.iter().enumerate() {
+                            (slot_of[e], stream_of[e]) = (z as u32, (r * stream::ROUND + z) as u32);
+                        }
+                        let items = group(ids, &slot_of, (items, toks, rows), &mut pairs, first)?;
+                        (count[1 + r], first) = (items as u32, first + items);
+                    }
+                }
                 Ok(())
             },
         );
@@ -1650,114 +1726,61 @@ impl Memory {
             Ok(c.copy(&mut r, &rows)?)
         });
         if slots > 0 {
-            let (k, e) = (given.kernels.clone(), given.cached.clone());
+            let (k, e, hp) = (given.kernels.clone(), given.cached.clone(), given.hp.clone());
             let access = ((m.count.part(..), m.items.part(..), m.toks.part(..)), m.xn.part(..tn), m.act.part_mut(..));
             gpu.call(g, access, move |((count, items, toks), x, mut act)| -> Done {
                 let (c, y) = (e[ip].borrow(), count.first().map_or(0, |&y| y as usize));
-                if y == 0 {
-                    return Ok(());
-                }
-                let g = grid([nff / 32, y, 1], [4, 8, 1]);
-                let [quads, groups, slots] = [nff / 4, n / 32, c.slots].map(|x| x as u32);
-                let ex = &k.experts;
-                match &c.gate_up {
-                    Bank::Nvfp4(codes, scales) => ex.group_nvfp4::<1>(
-                        g,
-                        codes,
-                        scales,
-                        &c.factors[0],
-                        &items,
-                        &toks,
-                        &x,
-                        &mut act,
-                        quads,
-                        groups,
-                        slots,
-                        t32,
-                        beta,
-                        lb,
-                    )?,
-                    Bank::Mxfp8(codes, scales) => ex.group_mxfp8::<1>(
-                        g,
-                        codes,
-                        scales,
-                        &c.factors[0],
-                        &items,
-                        &toks,
-                        &x,
-                        &mut act,
-                        quads,
-                        groups,
-                        slots,
-                        t32,
-                        beta,
-                        lb,
-                    )?,
-                }
-                Ok(())
+                products::<1>(&k, &hp, c.gate_up.parts(), &c.factors[0], c.slots, (&items, &toks), &x, &mut act, y, t)
             });
-            let (k, e) = (given.kernels.clone(), given.cached.clone());
+            let (k, e, hp) = (given.kernels.clone(), given.cached.clone(), given.hp.clone());
             let access = ((m.count.part(..), m.items.part(..), m.toks.part(..)), m.act.part(..), m.y.part_mut(..));
             gpu.call(g, access, move |((count, items, toks), act, mut out)| -> Done {
                 let (c, y) = (e[ip].borrow(), count.first().map_or(0, |&y| y as usize));
-                if y == 0 {
-                    return Ok(());
-                }
-                let g = grid([n / 64, y, 1], [4, 8, 1]);
-                let [quads, groups, slots, pairs] = [n / 4, nff / 32, c.slots, 32 * y].map(|x| x as u32);
-                let ex = &k.experts;
-                match &c.down {
-                    Bank::Nvfp4(codes, scales) => ex.group_nvfp4::<0>(
-                        g,
-                        codes,
-                        scales,
-                        &c.factors[1],
-                        &items,
-                        &toks,
-                        &act,
-                        &mut out,
-                        quads,
-                        groups,
-                        slots,
-                        pairs,
-                        beta,
-                        lb,
-                    )?,
-                    Bank::Mxfp8(codes, scales) => ex.group_mxfp8::<0>(
-                        g,
-                        codes,
-                        scales,
-                        &c.factors[1],
-                        &items,
-                        &toks,
-                        &act,
-                        &mut out,
-                        quads,
-                        groups,
-                        slots,
-                        pairs,
-                        beta,
-                        lb,
-                    )?,
-                }
-                Ok(())
+                products::<0>(&k, &hp, c.down.parts(), &c.factors[1], c.slots, (&items, &toks), &act, &mut out, y, t)
             });
         }
-        // Each node's part of the others.
+        if let Some(st) = given.stream.clone() {
+            let (k, e, hp, c) = (given.kernels.clone(), given.cached.clone(), given.hp.clone(), given.cuda.clone());
+            let mut order = vec![];
+            let access = ((m.count.part(..), m.stream_of.part(..), m.items.part(..), m.toks.part(..)), m.xn.part(..tn));
+            gpu.call(g, (access, (m.act.part_mut(..), m.y.part_mut(..))), move |(given, (mut act, mut y))| -> Done {
+                let ((count, stream_of, items, toks), x) = given;
+                order.clear();
+                order.extend((0..crate::shape::EXPERTS).filter(|&e| stream_of[e] != NONE));
+                order.sort_by_key(|&e| stream_of[e]);
+                if order.is_empty() {
+                    return Ok(());
+                }
+                let first = count.first().map_or(0, |&y| y as usize);
+                let (cached, rounds) = (e[ip].borrow(), (order.as_slice(), count.get(1..).unwrap_or_default(), first));
+                st.borrow_mut().run((&c, &k, &hp), &cached, ip, rounds, (&items, &toks), &x, (&mut act, &mut y), t)
+            });
+        }
+        // Each node's part of the others, which says what a group of an expert's tokens costs it.
         for (p, &(place, threads)) in cpus.iter().enumerate() {
             let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
             let (room, mut picks) = (m.rooms[p].clone(), vec![]);
+            let cost = given.stream.as_ref().map(|s| s.borrow().cost.clone());
             let (xn, ids, wts) = (m.xn_host.part(..tn), m.ids_host.part(..t * USED), m.wts_host.part(..t * USED));
-            let access = (xn, ids, wts, m.parts.part_mut(p * tn..(p + 1) * tn));
-            place.call(g, access, move |(xn, ids, wts, out)| -> Done {
+            let access = ((xn, ids, wts, m.stream_of.part(..)), m.parts.part_mut(p * tn..(p + 1) * tn));
+            place.call(g, access, move |((xn, ids, wts, stream_of), out)| -> Done {
+                let mut tokens = [0u32; crate::shape::EXPERTS];
                 picks.clear();
                 for (i, (&id, &wt)) in ids.iter().zip(wts).enumerate() {
-                    if held.get(id as usize) == NONE {
-                        picks.push((i / USED, id as usize, wt));
+                    let e = id as usize;
+                    if held.get(e) == NONE && stream_of.get(e) == Some(&NONE) {
+                        picks.push((i / USED, e, wt));
+                        tokens[e] += 1;
                     }
                 }
                 let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
-                Ok(node.batch(place.grid(1, threads), xn, &picks, &mut room, out)?)
+                let start = std::time::Instant::now();
+                node.batch(place.grid(1, threads), xn, &picks, &mut room, out)?;
+                if let Some(cost) = &cost {
+                    let groups = tokens.iter().map(|&c| c.div_ceil(4) as usize).sum();
+                    cost.took(groups, start.elapsed().as_secs_f64());
+                }
+                Ok(())
             });
         }
         // Their sum, convolved, onto the stream.
@@ -1765,7 +1788,7 @@ impl Memory {
         let access = (m.count.part(..), m.y.part(..), m.wts.part(..t * USED), m.rows.part(..t * USED));
         gpu.call(g, (access, m.parts.part(..nodes * tn), m.a.part_mut(..(t + 3) * n)), move |(sums, parts, mut a)| {
             let (count, y, wts, rows) = sums;
-            let (g, pairs, ex) = (each(n, t), 32 * count.first().copied().unwrap_or(0), &k.experts);
+            let (g, pairs, ex) = (each(n, t), 32 * count.iter().sum::<u32>(), &k.experts);
             match nodes {
                 1 => ex.moe_sum::<1>(g, &y, &wts, &rows, &parts, &mut a, n32, t32, pairs)?,
                 2 => ex.moe_sum::<2>(g, &y, &wts, &rows, &parts, &mut a, n32, t32, pairs)?,
@@ -2223,44 +2246,53 @@ mod tests {
         }
     }
 
-    /// Each pair of a held expert has a row of its own, of its slot's item, whose token is the pair's; the pairs of the
-    /// others, and the rows past an item's pairs, none.
+    /// Each pair of a held expert has a row of its own, of its slot's item, whose token is the pair's; and so each pair
+    /// of an expert that the GPU streams, of the items after: the pairs of the others, and the rows past an item's
+    /// pairs, none.
     #[test]
-    fn the_cache_s_pairs_are_items_of_32_of_a_slot() {
+    fn the_pairs_of_experts_in_slots_are_items_of_32_of_a_slot() {
         let tokens = 20;
-        let mut held = vec![NONE; 128];
+        let (mut held, mut streamed) = (vec![NONE; 128], vec![NONE; 128]);
         (held[3], held[7], held[100]) = (0, 1, 2);
-        // Expert 3 of every token, 7 of every other, 100 of none; the rest not held.
+        (streamed[50], streamed[60]) = (1, 0);
+        // Expert 3 of every token, 7 of every other, 100 of none, the others 60; the rest not held.
         let mut ids = vec![];
         for t in 0..tokens as u32 {
             ids.extend([3, 7, 50, 51, 52, 53, 54, 55].map(|e| if e == 7 && t % 2 == 1 { 60 } else { e }));
             ids.rotate_right(t as usize % 3);
         }
-        let (mut items, mut toks, mut rows) = (vec![0; 20], vec![0; 320], vec![0; 8 * tokens]);
-        let count = group(&ids, &held, &mut items, &mut toks, &mut rows, &mut vec![]).unwrap();
-        // 20 pairs of slot 0 and 10 of slot 1: an item each.
+        let (mut items, mut toks, mut rows) = (vec![0; 20], vec![0; 320], vec![NONE; 8 * tokens]);
+        let count = group(&ids, &held, (&mut items, &mut toks, &mut rows), &mut vec![], 0).unwrap();
+        // 20 pairs of slot 0 and 10 of slot 1: an item each; and of the stream's, 10 of slot 0 and 20 of slot 1.
         assert_eq!(count, 2);
         assert_eq!(items[..4], [0, 3, 1, 7]);
-        let mut seen = vec![false; 32 * count];
+        let more = group(&ids, &streamed, (&mut items, &mut toks, &mut rows), &mut vec![], count).unwrap();
+        assert_eq!(more, 2);
+        assert_eq!(items[4..8], [0, 60, 1, 50]);
+        let mut seen = vec![false; 32 * (count + more)];
         for (p, &id) in ids.iter().enumerate() {
             let row = rows[p];
-            match held[id as usize] {
-                NONE => assert_eq!(row, NONE),
-                slot => {
-                    let row = row as usize;
-                    assert!(!seen[row]);
-                    seen[row] = true;
-                    let (y, i) = (row / 8 % count, row % 8 + 8 * (row / 8 / count));
-                    assert_eq!((items[2 * y], items[2 * y + 1]), (slot, id));
-                    assert!(i < 32);
-                    assert_eq!(toks[row], (p / USED) as u32);
+            let (slot, first, count) = match (held[id as usize], streamed[id as usize]) {
+                (NONE, NONE) => {
+                    assert_eq!(row, NONE);
+                    continue;
                 }
-            }
+                (NONE, slot) => (slot, count, more),
+                (slot, _) => (slot, 0, count),
+            };
+            let row = row as usize;
+            assert!(!seen[row]);
+            seen[row] = true;
+            let r = row - 32 * first;
+            let (y, i) = (first + r / 8 % count, r % 8 + 8 * (r / 8 / count));
+            assert_eq!((items[2 * y], items[2 * y + 1]), (slot, id));
+            assert!(i < 32);
+            assert_eq!(toks[row], (p / USED) as u32);
         }
         for (row, seen) in seen.iter().enumerate() {
             assert_eq!(!seen, toks[row] == u32::MAX, "row {row}");
         }
         // No room for the items: an error.
-        assert!(group(&ids, &held, &mut items[..2], &mut toks, &mut rows, &mut vec![]).is_err());
+        assert!(group(&ids, &held, (&mut items[..2], &mut toks, &mut rows), &mut vec![], 0).is_err());
     }
 }

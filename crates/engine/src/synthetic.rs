@@ -403,7 +403,7 @@ mod tests {
             let layer = experts::read(&ck, &hp, i).unwrap();
             assert_eq!(layer.format, format(&hp, i));
             let mut got = vec![0.0; hp.n_embd];
-            for node in experts::at_nodes(&hp, &layer, &nodes).unwrap() {
+            for node in experts::at_nodes(&hp, &layer, &nodes, None).unwrap() {
                 let (mut act, mut out) = (vec![0.0; USED * node.pairs().len()], vec![0.0; hp.n_embd]);
                 node.step(kernite_cpu::Grid::new(1, 4), &ordered, &chosen, &mut act, &mut out).unwrap();
                 got.iter_mut().zip(&out).for_each(|(g, o)| *g += o);

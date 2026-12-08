@@ -565,8 +565,16 @@ pub fn pairs(nff: usize, p: usize, nodes: usize) -> std::ops::Range<usize> {
     at(p)..at(p + 1)
 }
 
-/// The experts of `layer` at each of `nodes`, in memory of each.
-pub fn at_nodes(hp: &Hp, layer: &Checkpointed, nodes: &[Node]) -> Result<Vec<Arc<Experts<Near<u8>>>>> {
+/// The experts of `layer` at each of `nodes`, in memory of each. With `pin`, the GPU that copies from the memory
+/// page-locked, the memory is page-locked once before it is written: pages that the system gives then stay on the node
+/// when the memory is page-locked again, where it would otherwise move those it had put where it moves pages from,
+/// to any node.
+pub fn at_nodes(
+    hp: &Hp,
+    layer: &Checkpointed,
+    nodes: &[Node],
+    pin: Option<&kernite_cuda::Cuda>,
+) -> Result<Vec<Arc<Experts<Near<u8>>>>> {
     let source = Source {
         format: layer.format,
         n: hp.n_embd,
@@ -579,7 +587,14 @@ pub fn at_nodes(hp: &Hp, layer: &Checkpointed, nodes: &[Node]) -> Result<Vec<Arc
     };
     let each = nodes.iter().enumerate().map(|(p, node)| {
         let pairs = pairs(hp.n_ff_exp, p, nodes.len());
-        Experts::new(&source, pairs, |len| node.zeros::<u8>(len).map_err(text)).map(Arc::new)
+        let room = |len| {
+            let mut near = node.zeros::<u8>(len).map_err(text)?;
+            if let Some(cuda) = pin {
+                drop(cuda.register(&mut near[..]).map_err(text)?);
+            }
+            Ok::<_, String>(near)
+        };
+        Experts::new(&source, pairs, room).map(Arc::new)
     });
     each.collect()
 }

@@ -52,8 +52,8 @@ on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (be
 
 The server's engine flags: `--ctx N` the longest sequence (16384), or the longest whose caches the GPU's memory holds
 where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the machine's); `--batch N` the most tokens
-of a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 from 11 GiB, 256 from 5 GiB, else
-128); `--reserve MiB` the GPU's memory that the caches leave free (a 32nd of it, 64 to 512); `--slots N` the most
+of a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 from 3 GiB, else 256);
+`--reserve MiB` the GPU's memory that the caches leave free (a 32nd of it, 64 to 512); `--slots N` the most
 experts of a layer the cache holds.
 
 ## API
@@ -160,6 +160,16 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
   f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot. The nodes take
   the others grouped by expert, 4, 2 or 1 tokens at once.
+- Streaming: where the GPU's cache cannot hold every expert, the GPU streams those of a batch that the nodes would
+  take longer for: the experts with the most tokens, as many as make the longer of the two parts shortest, by the
+  bytes of an expert over the speed of a copy measured at load, and a node's time for a group of tokens, which the
+  nodes measure as they run. It copies them 4 at a time from the nodes' memory, which the engine page-locks once as
+  it loads, at the link's full speed (12.5 GB/s on PCIe 3 x16, of 6 to 9 from memory that is not), puts each node's
+  layout back as the checkpoint's in slots of its own, and runs them as the cache's, while the nodes run the rest.
+  The nodes' memory is page-locked once before it is written, as the system would otherwise move pages that it holds
+  for movable memory off their node as it locks them. On this PC's RTX 5070 Ti, held to 1800 MiB free, a 2K prompt
+  reads at 163 t/s (75 without), and a 4K one at 211 with a batch of 256; with all its memory, an 8K one at 1130
+  (925 without).
 - The CPU's experts: each NUMA node holds, in its own memory, a range of each expert's pairs of gate and up rows, whole
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
   exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its

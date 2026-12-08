@@ -1780,4 +1780,380 @@ pub mod kernels {
         bra(each_pair);
         label(stored);
     }
+
+    /// The row that a node's layout has row `y` of an expert's matrix in: with `UP`, of gate and up, row `2 i + u` of
+    /// the node's pair `i`, the gate's or the up's, as the layout of ik-cpu has the pairs, `128 (i >> 6) + 16 (i & 7) +
+    /// ((i >> 3) & 7) + 8 u`; else row `y`. Its bits are fields of `y`'s, so that no sum of them wraps.
+    fn laid_row<const UP: usize>(row: u32, y: u32) {
+        if UP == 1 {
+            let (i, t): (u32, u32);
+            shr.u32(i, y, 1);
+            mov.u32(row, 0);
+            bfi.b32(row, y, row, 3, 1);
+            bfi.b32(row, i, row, 4, 3);
+            shr.u32(t, i, 3);
+            bfi.b32(row, t, row, 0, 3);
+            shr.u32(t, i, 6);
+            bfi.b32(row, t, row, 7, 25);
+        } else {
+            mov.u32(row, y);
+        }
+    }
+
+    /// The E4M3 scale whose code ik-cpu's NVFP4 layout keeps, `c`, a byte, into `c`: `c - 16` from 24 on, the normal
+    /// scales, and `(8 + (c & 7)) >> (3 - (c >> 3))` below, the subnormal ones, of which code 0 is `2^-9` (`1`): the
+    /// layout gives a scale of 0 code 0 too, and makes its codes 0, which a scale of 1 keeps 0. Bits alone, but for
+    /// `c + 240`, the low byte of `c - 16`, which `c`'s byte keeps from wrapping.
+    fn e4m3_of_code(c: u32) {
+        let (m, k, s): (u32, u32, u32);
+        let normal: pred;
+        and.b32(m, c, 7);
+        or.b32(m, m, 8);
+        shr.u32(k, c, 3);
+        xor.b32(k, k, 3);
+        shr.b32(m, m, k);
+        add.u32(s, c, 240);
+        and.b32(s, s, 255);
+        setp.ge.u32(normal, c, 24);
+        selp.u32(c, s, m, normal);
+    }
+
+    /// An expert's rows of a node, in ik-cpu's NVFP4 layout, as the bank has them: of `laid`
+    /// `[experts][rows][count 36]`, `each` bytes an expert, of `experts`, a group of 64 values in 36 bytes, the group
+    /// `ctaid.x ntid.x + tid.x` of row `ctaid.y` of expert `ctaid.z`, to slot `ctaid.z` of `slot` groups, its row's of
+    /// `per` groups, from group `base` on: with `UP`, gate and up, the node's pairs' rows, `base` the first pair's first
+    /// group; else down, the node's columns of each row, `base` their first group. A group is 8 words of `codes`, value
+    /// `2 b` of a word's byte `b` in its low nibble, and 2 of `scales`, each two E4M3, the first in the low byte.
+    #[instances(0, 1)]
+    pub extern "ptx-kernel" fn unlay_nvfp4<const UP: usize>(
+        laid: *const u8,
+        codes: *mut u32,
+        scales: *mut u16,
+        per: u32,
+        count: u32,
+        rows: u32,
+        slot: u32,
+        base: u32,
+        each: u32,
+        experts: u32,
+    ) {
+        let (g, y, z, size, row, e): (u32, u32, u32, u32, u32, u32);
+        let past: pred;
+        let at: u64;
+        mov.u32(g, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(e, tid.x);
+        mad.lo.u32(g, g, size, e);
+        mov.u32(y, ctaid.y);
+        mov.u32(z, ctaid.z);
+        setp.ge.u32(past, z, experts);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, g, per);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, g, count);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, y, rows);
+        if past {
+            ret();
+        }
+        // The group's place in the slot, before `base`.
+        let f: u32;
+        mad.lo.u32(f, y, per, g);
+        setp.ge.u32(past, f, slot);
+        if past {
+            ret();
+        }
+        laid_row::<UP>(row, y);
+        setp.ge.u32(past, row, rows);
+        if past {
+            ret();
+        }
+        // The group's 36 bytes: byte `pos(j, v)` has value `8 j + v` in its low nibble and `8 j + v + 4` in its high.
+        mad.lo.u32(e, row, count, g);
+        mul.lo.u32(e, e, 36);
+        mad.lo.u32(e, z, each, e);
+        mad.wide.u32(at, e, 1, laid);
+        let b: [u8; 36];
+        for k in 0..36 {
+            ld.global.nc.u8(b[k], [at + k as i32]);
+        }
+        let w: [u32; 8];
+        for j in 0..8 {
+            let q: [u32; 4];
+            for v in 0..4 {
+                cvt.u32.u8(q[v], b[2 * j + 8 * (j / 4) + [0, 1, 8, 9][v]]);
+            }
+            let (x, lo, hi): (u32, u32, u32);
+            prmt.b32(x, q[0], q[1], 0x1140);
+            prmt.b32(lo, q[2], q[3], 0x1140);
+            prmt.b32(x, x, lo, 0x5410);
+            and.b32(lo, x, 0x0F0F_0F0F);
+            shr.u32(hi, x, 4);
+            and.b32(hi, hi, 0x0F0F_0F0F);
+            shr.u32(x, lo, 4);
+            or.b32(lo, lo, x);
+            shr.u32(x, hi, 4);
+            or.b32(hi, hi, x);
+            prmt.b32(w[j], lo, hi, 0x6420);
+        }
+        let c: [u32; 4];
+        for k in 0..4 {
+            cvt.u32.u8(c[k], b[32 + k]);
+            setp.gt.u32(past, c[k], 255);
+            if past {
+                ret();
+            }
+            e4m3_of_code(c[k]);
+        }
+        let sc: [u16; 2];
+        for k in 0..2 {
+            let p: u32;
+            prmt.b32(p, c[2 * k], c[2 * k + 1], 0x1140);
+            cvt.u16.u32(sc[k], p);
+        }
+        mad.lo.u32(e, z, slot, f);
+        add.u32(e, e, base);
+        mad.wide.u32(at, e, 32, codes);
+        st.global.v4.u32([at], (w[0], w[1], w[2], w[3]));
+        st.global.v4.u32([at + 16], (w[4], w[5], w[6], w[7]));
+        mad.wide.u32(at, e, 4, scales);
+        st.global.v2.u16([at], (sc[0], sc[1]));
+    }
+
+    /// An expert's rows of a node, in ik-cpu's MXFP8 layout, as the bank has them, as [`unlay_nvfp4`] does: a group of
+    /// 64 values is 66 bytes of `laid`, its codes `8 j + v` at `8 v + j` and its two scales after them, and 16 words of
+    /// `codes`, code `4 b + i` of word `b` its byte `i`, and 2 bytes of `scales`.
+    #[instances(0, 1)]
+    pub extern "ptx-kernel" fn unlay_mxfp8<const UP: usize>(
+        laid: *const u8,
+        codes: *mut u32,
+        scales: *mut u8,
+        per: u32,
+        count: u32,
+        rows: u32,
+        slot: u32,
+        base: u32,
+        each: u32,
+        experts: u32,
+    ) {
+        let (g, y, z, size, row, e): (u32, u32, u32, u32, u32, u32);
+        let past: pred;
+        let at: u64;
+        mov.u32(g, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(e, tid.x);
+        mad.lo.u32(g, g, size, e);
+        mov.u32(y, ctaid.y);
+        mov.u32(z, ctaid.z);
+        setp.ge.u32(past, z, experts);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, g, per);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, g, count);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, y, rows);
+        if past {
+            ret();
+        }
+        // The group's place in the slot, before `base`.
+        let f: u32;
+        mad.lo.u32(f, y, per, g);
+        setp.ge.u32(past, f, slot);
+        if past {
+            ret();
+        }
+        laid_row::<UP>(row, y);
+        setp.ge.u32(past, row, rows);
+        if past {
+            ret();
+        }
+        mad.lo.u32(e, row, count, g);
+        mul.lo.u32(e, e, 66);
+        mad.lo.u32(e, z, each, e);
+        mad.wide.u32(at, e, 1, laid);
+        let b: [u8; 66];
+        for k in 0..66 {
+            ld.global.nc.u8(b[k], [at + k as i32]);
+        }
+        let w: [u32; 16];
+        for word in 0..16 {
+            let q: [u32; 4];
+            for i in 0..4 {
+                cvt.u32.u8(q[i], b[8 * (4 * (word % 2) + i) + word / 2]);
+            }
+            let lo: u32;
+            prmt.b32(w[word], q[0], q[1], 0x1140);
+            prmt.b32(lo, q[2], q[3], 0x1140);
+            prmt.b32(w[word], w[word], lo, 0x5410);
+        }
+        mad.lo.u32(e, z, slot, f);
+        add.u32(e, e, base);
+        mad.wide.u32(at, e, 64, codes);
+        for u in 0..4 {
+            st.global.v4.u32([at + 16 * u as i32], (w[4 * u], w[4 * u + 1], w[4 * u + 2], w[4 * u + 3]));
+        }
+        mad.wide.u32(at, e, 2, scales);
+        st.global.v2.u8([at], (b[64], b[65]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ik_cpu::{Experts, Format, Source};
+    use kernite_cuda::{Cuda, Grid};
+
+    use super::kernels::Kernels;
+
+    /// Each node's experts, as ik-cpu lays them out, of two nodes of 128 pairs each and rows of 128 values, `unlay`
+    /// back to the slots of a bank: they are the checkpoint's codes and scales, of each expert in its slot, the node's
+    /// rows and columns where its pairs are. An NVFP4 scale keeps its magnitude, 1 where it was 0, as the layout keeps
+    /// the codes of a block of scale 0 as 0, which the bank then has. It runs where a GPU is.
+    #[test]
+    fn unlay_gives_back_the_checkpoint_s_experts_from_each_node_s_layout() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernels are not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let mut s = 5u64;
+        let mut byte = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 32) as u8
+        };
+        let (experts, n, pairs) = (3usize, 128usize, 256usize);
+        for format in [Format::Nvfp4, Format::Mxfp8] {
+            let ([qw, sw], [qd, sd]) = (format.row(n), format.row(pairs));
+            let mut fill = |len: usize| -> Vec<u8> { (0..len).map(|_| byte()).collect() };
+            let (gc, mut gs) = (fill(experts * 2 * pairs * qw), fill(experts * 2 * pairs * sw));
+            let (dc, mut ds) = (fill(experts * n * qd), fill(experts * n * sd));
+            // Some scales of 0, whose blocks the layout makes 0.
+            gs.iter_mut().step_by(7).for_each(|s| *s &= 0x80);
+            ds.iter_mut().step_by(5).for_each(|s| *s = 0);
+            let factors = vec![1.0; experts];
+            let source = Source {
+                format,
+                n,
+                pairs,
+                gate_up: [&gc, &gs],
+                down: [&dc, &ds],
+                factors: [&factors, &factors],
+                beta: 1.0,
+                lb: 1.0,
+            };
+            let per = [n / 64, pairs / 64];
+            let rows = [2 * pairs, n];
+            // The bank's codes and scales of each matrix, as words and as the kernel's scales.
+            let mut codes = [qw, qd].map(|q| cuda.alloc::<u32>(experts * 2 * pairs.max(n) * q / 4).unwrap());
+            let mut sc16 = [sw, sd].map(|s| cuda.alloc::<u16>(experts * 2 * pairs.max(n) * s / 2).unwrap());
+            let mut sc8 = [sw, sd].map(|s| cuda.alloc::<u8>(experts * 2 * pairs.max(n) * s).unwrap());
+            for node in 0..2 {
+                let at = node * 128..(node + 1) * 128;
+                let laid = Experts::new(&source, at.clone(), |len| Ok::<_, ()>(vec![0u8; len])).unwrap();
+                for m in 0..2 {
+                    let bytes = cuda.upload(laid.laid(m)).unwrap();
+                    let (w, up) = (at.len(), m == 0);
+                    let (count, node_rows) = if up { (per[0], 2 * w) } else { (w / 64, n) };
+                    let base = if up { 2 * at.start * per[0] } else { at.start / 64 };
+                    let slot = rows[m] * per[m];
+                    let each = laid.laid(m).len() / experts;
+                    let blocks = [count.div_ceil(32), node_rows, experts].map(|b| b as u32);
+                    let g = Grid { blocks, threads: [32, 1, 1], shared: 0 };
+                    let p = [per[m], count, node_rows, slot, base, each, experts].map(|x| x as u32);
+                    let e = &k;
+                    match (format, up) {
+                        (Format::Nvfp4, true) => e.unlay_nvfp4::<1>(
+                            g,
+                            &bytes,
+                            &mut codes[m],
+                            &mut sc16[m],
+                            p[0],
+                            p[1],
+                            p[2],
+                            p[3],
+                            p[4],
+                            p[5],
+                            p[6],
+                        ),
+                        (Format::Nvfp4, false) => e.unlay_nvfp4::<0>(
+                            g,
+                            &bytes,
+                            &mut codes[m],
+                            &mut sc16[m],
+                            p[0],
+                            p[1],
+                            p[2],
+                            p[3],
+                            p[4],
+                            p[5],
+                            p[6],
+                        ),
+                        (Format::Mxfp8, true) => e.unlay_mxfp8::<1>(
+                            g,
+                            &bytes,
+                            &mut codes[m],
+                            &mut sc8[m],
+                            p[0],
+                            p[1],
+                            p[2],
+                            p[3],
+                            p[4],
+                            p[5],
+                            p[6],
+                        ),
+                        (Format::Mxfp8, false) => e.unlay_mxfp8::<0>(
+                            g,
+                            &bytes,
+                            &mut codes[m],
+                            &mut sc8[m],
+                            p[0],
+                            p[1],
+                            p[2],
+                            p[3],
+                            p[4],
+                            p[5],
+                            p[6],
+                        ),
+                    }
+                    .unwrap();
+                }
+            }
+            for (m, (c, s)) in [(&gc, &gs), (&dc, &ds)].into_iter().enumerate() {
+                let (c, s) = (c.clone(), s.clone());
+                let mut want_codes = c.clone();
+                let want_scales: Vec<u8> = match format {
+                    // A block of 16 values a scale: the layout's code of a scale of 0 is that of 2^-9, and its codes 0.
+                    Format::Nvfp4 => {
+                        for (b, &s) in s.iter().enumerate() {
+                            if s & 0x7f == 0 {
+                                want_codes[8 * b..8 * b + 8].fill(0);
+                            }
+                        }
+                        s.iter().map(|&s| if s & 0x7f == 0 { 1 } else { s & 0x7f }).collect()
+                    }
+                    Format::Mxfp8 => s,
+                };
+                let words: Vec<u32> = want_codes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();
+                assert_eq!(codes[m].read().unwrap()[..words.len()], words, "{format:?} codes of matrix {m}");
+                let got: Vec<u8> = match format {
+                    Format::Nvfp4 => sc16[m].read().unwrap().iter().flat_map(|h| h.to_le_bytes()).collect(),
+                    Format::Mxfp8 => sc8[m].read().unwrap(),
+                };
+                assert_eq!(got[..want_scales.len()], want_scales, "{format:?} scales of matrix {m}");
+            }
+        }
+    }
 }

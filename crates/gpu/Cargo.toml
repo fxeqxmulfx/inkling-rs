@@ -16,5 +16,8 @@ blackwell = []
 kernite-macros.workspace = true
 kernite-cuda.workspace = true
 
+[dev-dependencies]
+ik-cpu = { path = "../cpu" }
+
 [lints]
 workspace = true
