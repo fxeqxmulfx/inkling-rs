@@ -95,8 +95,9 @@ pub struct Engine {
     given: Given,
     gpu: QueuePlace<Gpu>,
     cpus: Vec<(CpuPlace, usize)>,
-    /// The tokens of the step whose calls the graph has: a save or its restore has others for a run.
-    written: Option<usize>,
+    /// The tokens of the step whose calls the graph has, and whether each is alone: a save or its restore has others
+    /// for a run.
+    written: Option<(usize, bool)>,
     /// The tokens of the sequence, and the most it may have.
     tokens: Vec<u32>,
     ctx: usize,
@@ -390,8 +391,8 @@ impl Engine {
             uses: Arc::new(Uses::new(hp.n_phys)),
             stream: stream.map(|stream| Rc::new(RefCell::new(stream))),
         };
-        memory.write(&mut graph, &given, gpu, &cpus, 1)?;
-        let (written, tokens, saved) = (Some(1), vec![], [None, None]);
+        memory.write(&mut graph, &given, gpu, &cpus, 1, true)?;
+        let (written, tokens, saved) = (Some((1, true)), vec![], [None, None]);
         let (since, rounds) = (0, 0);
         Ok(Engine {
             hp,
@@ -500,6 +501,15 @@ impl Engine {
         self.memory.taps(&mut self.graph, self.gpu, self.hp.n_embd, t)
     }
 
+    /// Appends `tokens` each alone, [`ALONE`](shape::ALONE) at most, in one step: the logits after each, those that a
+    /// step of it alone gives, bit for bit.
+    pub fn alone(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        self.step(tokens, Want::Logits, true)?;
+        let (padded, vocab) = (self.hp.n_vocab_padded, self.hp.n_vocab);
+        let logits = self.memory.logits_host.host(&self.graph).map_err(text)?;
+        Ok(logits.chunks(padded).take(tokens.len()).map(|l| l[..vocab].to_vec()).collect())
+    }
+
     /// The most tokens of the steps of `len` tokens after the sequence's: of more than [`LONG`] batches, the most of a
     /// long prompt's, or half as many, again and again, until the memory holds them with what the cache of experts
     /// gives back, beside the caches of K and V of the steps' end; else a batch's.
@@ -547,9 +557,10 @@ impl Engine {
         Ok(())
     }
 
-    /// The step of `tokens`, at most a batch's, which join the sequence, and what is wanted of the last one. The graph
-    /// has the calls of a step of as many tokens, which it is written with where it has not.
-    fn step(&mut self, tokens: &[u32], want: Want) -> Result<()> {
+    /// The step of `tokens`, at most a batch's, which join the sequence, and what is wanted of the last one, or of each
+    /// of tokens `alone`, as [`Memory::write`] has them. The graph has the calls of a step of as many tokens, which it
+    /// is written with where it has not.
+    fn step(&mut self, tokens: &[u32], want: Want, alone: bool) -> Result<()> {
         let pos = self.tokens.len();
         if pos + tokens.len() > self.ctx {
             return Err(format!("a sequence of {} tokens; the engine was made for {}", pos + tokens.len(), self.ctx));
@@ -563,11 +574,12 @@ impl Engine {
         {
             self.fit(full_rows((pos + tokens.len()).max(rows + rows / 4), self.ctx).min(most))?;
         }
-        if self.written != Some(tokens.len()) {
+        let written = (tokens.len(), alone || tokens.len() == 1);
+        if self.written != Some(written) {
             self.graph.clear();
             self.written = None;
-            self.memory.write(&mut self.graph, &self.given, self.gpu, &self.cpus, tokens.len())?;
-            self.written = Some(tokens.len());
+            self.memory.write(&mut self.graph, &self.given, self.gpu, &self.cpus, written.0, written.1)?;
+            self.written = Some(written);
         }
         self.memory.token.host_mut(&self.graph).map_err(text)?[..tokens.len()].copy_from_slice(tokens);
         self.memory.pos.host_mut(&self.graph).map_err(text)?[0] = pos as u32;
@@ -617,7 +629,7 @@ impl Decoder for Engine {
 
     /// The GPU finds the greatest logit, and copies its index alone to the host.
     fn decode_greedy(&mut self, token: u32) -> Result<u32> {
-        self.step(&[token], Want::Best)?;
+        self.step(&[token], Want::Best, true)?;
         let best = self.memory.best_host.host(&self.graph).map_err(text)?;
         best.first().copied().ok_or_else(|| "no most likely token".into())
     }
@@ -655,7 +667,7 @@ impl Decoder for Engine {
         let mut stepped = Ok(());
         for (k, step) in tokens.chunks(batch).enumerate() {
             let last = (k + 1) * batch >= tokens.len();
-            stepped = self.step(step, if last { Want::Logits } else { Want::Nothing });
+            stepped = self.step(step, if last { Want::Logits } else { Want::Nothing }, false);
             if stepped.is_err() {
                 break;
             }

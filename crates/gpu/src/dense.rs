@@ -21,6 +21,10 @@ pub mod kernels {
     /// runs `x` has and the `xs2` of `x2`: a run past them is 0. So do a block's rows from `second` on, and again
     /// from `third`, which are multiples of `R`, with `g` `zg` runs on, of the `gs` it has: three inputs of one
     /// matrix's rows, each its own norm.
+    ///
+    /// A grid of more than one block along x takes as many tokens, each as a grid of one takes it: token `ctaid.x`'s
+    /// inputs are `tx` runs on in `x` and `tx2` in `x2`, of the `xs` and `xs2` runs that the two have, and its products
+    /// `ty` floats on in `y`, of which a product's rows past `ty` are not written.
     #[instances((2, 0), (8, 0), (32, 0), (2, 1), (8, 1), (32, 1), (2, 2), (8, 2), (32, 2))]
     pub extern "ptx-kernel" fn gemv<const R: usize, const P: usize>(
         w: *const u32,
@@ -40,11 +44,15 @@ pub mod kernels {
         third: u32,
         zg: u32,
         gs: u32,
+        tx: u32,
+        tx2: u32,
+        ty: u32,
     ) {
         let sums: shared<[f32; 512]>;
         let sums2: shared<[f32; 512]>;
         let squares: shared<[f32; 1024]>;
-        let (t, size, row, z): (u32, u32, u32, u32);
+        let (t, size, row, z, token): (u32, u32, u32, u32, u32);
+        mov.u32(token, ctaid.x);
         mov.u32(t, tid.x);
         mov.u32(size, ntid.x);
         mov.u32(row, ctaid.y);
@@ -84,7 +92,7 @@ pub mod kernels {
                 bra(half_summed);
             }
             let xv: [f32; 8];
-            let (at_x, xq): (u64, u32);
+            let (at_x, xq, xt): (u64, u32, u32);
             let has: pred;
             for i in 0..8 {
                 mov.f32(xv[i], 0.0);
@@ -92,23 +100,25 @@ pub mod kernels {
             if h == 0 {
                 // The run of each input, of which the block's alone loads.
                 mad.lo.u32(xq, z, zx, q);
+                mad.lo.u32(xt, token, tx, xq);
                 for j in 0..3 {
-                    setp.ge.u32(has, xq, xs);
+                    setp.ge.u32(has, xt, xs);
                     if has {
                         bra(past_x);
                     }
-                    mad.wide.u32(at_x, xq, 32, x);
+                    mad.wide.u32(at_x, xt, 32, x);
                     if ins[j] {
                         ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at_x]);
                         ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at_x + 16]);
                     }
-                    add.u32(xq, xq, zx);
+                    add.u32(xt, xt, zx);
                 }
                 label(past_x);
             } else {
                 mad.lo.u32(xq, z, zx2, q);
-                setp.lt.u32(has, xq, xs2);
-                mad.wide.u32(at_x, xq, 32, x2);
+                mad.lo.u32(xt, token, tx2, xq);
+                setp.lt.u32(has, xt, xs2);
+                mad.wide.u32(at_x, xt, 32, x2);
                 if has {
                     ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at_x]);
                     ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at_x + 16]);
@@ -288,6 +298,11 @@ pub mod kernels {
             ret();
         }
         mad.lo.u32(own, z, rows, own);
+        setp.ge.u32(past, own, ty);
+        if past {
+            ret();
+        }
+        mad.lo.u32(own, token, ty, own);
         mad.wide.u32(at_y, own, 4, y);
         st.global.f32([at_y], total);
     }

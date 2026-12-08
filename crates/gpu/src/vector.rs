@@ -1137,7 +1137,7 @@ pub mod kernels {
 
     /// Of the `n` floats of `x`, the index of the greatest by `f32::total_cmp`, the last of those equal, into `best`:
     /// the logits' most likely token, as `argmax` of the sampler gives it. `x` has `quads` runs of 4, which hold the
-    /// `n`. A block of whole warps, 1024 threads at most, of which thread `tid.x` keeps the greatest of its runs, the
+    /// `n`; of each block along x, its token's, `ctaid.x quads` runs on, into `best[ctaid.x]`. A block of whole warps, 1024 threads at most, of which thread `tid.x` keeps the greatest of its runs, the
     /// `tid.x`th and every `ntid.x`th after, 8 runs at once; then the lanes keep the greater of each two, and each
     /// thread the greatest of the warps', which it reads from shared memory, and the first thread writes its index.
     ///
@@ -1147,9 +1147,10 @@ pub mod kernels {
     pub extern "ptx-kernel" fn argmax(x: *const f32, quads: u32, n: u32, best: *mut u32) {
         let keys: shared<[u32; 1024]>;
         let indices: shared<[u32; 1024]>;
-        let (t, size, q, e, i, k, s, key, index): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let (t, size, q, e, i, k, s, key, index, token, xe): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let (past, take, tie): (pred, pred, pred);
         let at: u64;
+        mov.u32(token, ctaid.x);
         mov.u32(t, tid.x);
         mov.u32(size, ntid.x);
         mov.u32(key, 0x8000_0000);
@@ -1165,7 +1166,8 @@ pub mod kernels {
         for r in 0..8 {
             mad.lo.u32(e, size, r as u32, q);
             setp.lt.u32(has[r], e, quads);
-            mad.wide.u32(at, e, 16, x);
+            mad.lo.u32(xe, token, quads, e);
+            mad.wide.u32(at, xe, 16, x);
             for j in 0..4 {
                 mov.f32(vs[4 * r + j], 0.0);
             }
@@ -1230,7 +1232,7 @@ pub mod kernels {
         if past {
             ret();
         }
-        mad.wide.u32(at, t, 4, best);
+        mad.wide.u32(at, token, 4, best);
         st.global.u32([at], index);
     }
 }

@@ -385,9 +385,11 @@ pub mod kernels {
     /// `UP` its gate and up rows, interleaved, into the SITU of each pair, else its rows: into row `k` of `y` `[8][.]`.
     /// With `UP` the input is in the order of [`route`]'s `x_w`, so that the 8 lanes that read 4 floats each of 8 runs
     /// at once read 128 bytes in a row.
-    /// `factors` `[128]` are the layer's experts' factors. A block is `[8][4][warps]` and the grid `[1][1][8 blocks]`:
+    /// `factors` `[128]` are the layer's experts' factors. A block is `[8][4][warps]` and the grid `[tokens][1][8 blocks]`:
     /// block `ctaid.z` is block `ctaid.z - k blocks` of expert `k`'s, and a warp has 8 rows. Row `k` of `y` is the
-    /// `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1.
+    /// `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1. Token `ctaid.x` has its
+    /// 8 experts 8 on in `ids`, its input `tx` runs of 4 floats on in `x` with `UP` and of 32 else, and its `y` `8 outs`
+    /// floats on, each as one token's.
     ///
     /// A thread loads the codes and scales of 3 runs before it uses any, and only the bytes of its own rows, past L1,
     /// which keeps the input. With `UP`, thread `(x, y)` has rows `2y` and `2y + 1`, the gate and up rows of the warp's
@@ -411,6 +413,7 @@ pub mod kernels {
         outs: u32,
         beta: f32,
         lb: f32,
+        tx: u32,
     ) {
         let (sub, grp, warp, size, base, k, b, id, slot, ok, q, e, xe, row_at): (
             u32,
@@ -433,6 +436,8 @@ pub mod kernels {
         let at: u64;
         mov.u32(sub, tid.x);
         mov.u32(grp, tid.y);
+        let token: u32;
+        mov.u32(token, ctaid.x);
         mov.u32(warp, ctaid.z);
         mov.u32(size, ntid.z);
         mov.u32(e, tid.z);
@@ -486,7 +491,8 @@ pub mod kernels {
         if past {
             bra(summed);
         }
-        mad.wide.u32(at, k, 4, ids);
+        mad.lo.u32(e, token, 8, k);
+        mad.wide.u32(at, e, 4, ids);
         ld.global.nc.u32(id, [at]);
         setp.ge.u32(past, id, 128);
         if past {
@@ -536,6 +542,7 @@ pub mod kernels {
                 }
             }
             mad.lo.u32(xe, k, xstride, q);
+            mad.lo.u32(xe, token, tx, xe);
             for u in 0..3 {
                 let part: [f32; 4];
                 for p in 0..4 {
@@ -597,6 +604,7 @@ pub mod kernels {
                 }
             }
             mad.lo.u32(xe, k, xstride, q);
+            mad.lo.u32(xe, token, tx, xe);
             for u in 0..3 {
                 let part: [f32; 2];
                 let (s0, s1): (f32, f32);
@@ -669,6 +677,7 @@ pub mod kernels {
             if past {
                 ret();
             }
+            mad.lo.u32(out, token, e, out);
             mad.wide.u32(at, out, 4, y);
             st.global.f32([at], g);
         } else {
@@ -698,6 +707,7 @@ pub mod kernels {
             if past {
                 ret();
             }
+            mad.lo.u32(out, token, e, out);
             mad.wide.u32(at, out, 4, y);
             st.global.f32([at], acc[0]);
         }
@@ -725,9 +735,10 @@ pub mod kernels {
     /// where `table` gives it a slot below `slots`, times its input, the `runs` runs of 32 floats at run `k * xstride`
     /// of `x`, each the run of 32 codes of a scale's; with `UP` its gate and up rows, interleaved, into the SITU of
     /// each pair, else its rows: into row `k` of `y` `[8][.]`. `factors` `[128]` are the layer's experts' factors. A
-    /// block is `[16][2][warps]` and the grid `[1][1][8 blocks]`: block `ctaid.z` is block `ctaid.z - k blocks` of
+    /// block is `[16][2][warps]` and the grid `[tokens][1][8 blocks]`: block `ctaid.z` is block `ctaid.z - k blocks` of
     /// expert `k`'s, and a warp has 8 rows, which the 16 threads along x share. Row `k` of `y` is the `outs` of the
-    /// expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1.
+    /// expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1. Token `ctaid.x` has its 8 experts 8
+    /// on in `ids`, its input `tx` runs of 32 floats on in `x`, and its `y` `8 outs` floats on, each as one token's.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn mxfp8<const UP: usize>(
         codes: *const u32,
@@ -744,6 +755,7 @@ pub mod kernels {
         outs: u32,
         beta: f32,
         lb: f32,
+        tx: u32,
     ) {
         let (sub, grp, warp, size, base, k, b, id, slot, ok, q, e, row, xe): (
             u32,
@@ -766,6 +778,8 @@ pub mod kernels {
         let at: u64;
         mov.u32(sub, tid.x);
         mov.u32(grp, tid.y);
+        let token: u32;
+        mov.u32(token, ctaid.x);
         mov.u32(warp, ctaid.z);
         mov.u32(size, ntid.z);
         mov.u32(e, tid.z);
@@ -816,7 +830,8 @@ pub mod kernels {
         if past {
             bra(summed);
         }
-        mad.wide.u32(at, k, 4, ids);
+        mad.lo.u32(e, token, 8, k);
+        mad.wide.u32(at, e, 4, ids);
         ld.global.nc.u32(id, [at]);
         setp.ge.u32(past, id, 128);
         if past {
@@ -838,6 +853,7 @@ pub mod kernels {
         }
         let xv: [f32; 32];
         mad.lo.u32(xe, k, xstride, q);
+        mad.lo.u32(xe, token, tx, xe);
         for j in 0..8 {
             mad.lo.u32(e, xe, 8, j as u32);
             mad.wide.u32(at, e, 16, x);
@@ -935,6 +951,7 @@ pub mod kernels {
             if past {
                 ret();
             }
+            mad.lo.u32(out, token, e, out);
             mad.wide.u32(at, out, 4, y);
             st.global.f32([at], g);
         } else {
@@ -980,6 +997,7 @@ pub mod kernels {
             if past {
                 ret();
             }
+            mad.lo.u32(out, token, e, out);
             mad.wide.u32(at, out, 4, y);
             st.global.f32([at], v);
         }
@@ -1058,11 +1076,20 @@ pub mod kernels {
         ld.global.nc.v4.f32((wq[0], wq[1], wq[2], wq[3]), [at]);
         mad.wide.u32(at, i, 16, ring);
         ld.global.v4.f32((h[0], h[1], h[2], z), [at]);
-        // (w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale
+        // (w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale, as `conv_batch` sums it, with its taps of 0: a token's is the same
+        // bit for bit, of a step of it alone or of tokens each alone.
+        let taps: [f32; 4];
+        for j in 0..4 {
+            mov.f32(taps[j], 0.0);
+        }
         mul.rn.f32(v, wq[0], h[0]);
         fma.rn.f32(v, wq[1], h[1], v);
         fma.rn.f32(v, wq[2], h[2], v);
         fma.rn.f32(v, wq[3], a, v);
+        fma.rn.f32(v, a, taps[0], v);
+        fma.rn.f32(v, h[2], taps[1], v);
+        fma.rn.f32(v, h[1], taps[2], v);
+        fma.rn.f32(v, h[0], taps[3], v);
         add.rn.f32(v, v, a);
         mul.rn.f32(v, v, scale);
         st.global.v4.f32([at], (h[1], h[2], a, z));
@@ -1070,6 +1097,82 @@ pub mod kernels {
         ld.global.f32(old, [at]);
         add.rn.f32(old, old, v);
         st.global.f32([at], old);
+    }
+
+    /// The experts' outputs of `tokens` tokens each alone, before their short convolution, as [`moe_res`] sums a
+    /// token's: of token `ctaid.y` and channel `i`, row `k` of its `y` `[tokens][8][n]` times its `wts[k]` for each `k`
+    /// whose expert `ids[k]` `table` gives a slot below `slots`, and the `PARTS` rows `cpu[p][t]`, `[PARTS][tokens][n]`,
+    /// where one of the 8 has none; into row `t + 3` of `a`, after the 3 of the ring that `unring` writes. `ids` and
+    /// `wts` are `[tokens][8]`. A thread a channel, the token along y.
+    #[instances(1, 2, 4, 8)]
+    pub extern "ptx-kernel" fn moe_rows<const PARTS: usize>(
+        y: *const f32,
+        wts: *const f32,
+        ids: *const u32,
+        table: *const u32,
+        cpu: *const f32,
+        a: *mut f32,
+        n: u32,
+        slots: u32,
+        tokens: u32,
+    ) {
+        let (block, size, t, i, e, id, slot, k, token): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        mov.u32(block, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, block, size, t);
+        let past: pred;
+        setp.ge.u32(past, i, n);
+        if past {
+            ret();
+        }
+        mov.u32(token, ctaid.y);
+        setp.ge.u32(past, token, tokens);
+        if past {
+            ret();
+        }
+        let (a_, v, wt, c): (f32, f32, f32, f32);
+        let (named, held, absent, missed): (pred, pred, pred, pred);
+        let at: u64;
+        mov.f32(a_, 0.0);
+        setp.ne.u32(missed, 0, 0);
+        for j in 0..8 {
+            mad.lo.u32(k, token, 8, j as u32);
+            mad.wide.u32(at, k, 4, ids);
+            ld.global.nc.u32(id, [at]);
+            setp.lt.u32(named, id, 128);
+            mov.u32(slot, 0xffff_ffff);
+            mad.wide.u32(at, id, 4, table);
+            if named {
+                ld.global.nc.u32(slot, [at]);
+            }
+            setp.lt.u32(held, slot, slots);
+            setp.ge.and.u32(absent, slot, slots, named);
+            or.pred(missed, missed, absent);
+            mov.f32(v, 0.0);
+            mad.lo.u32(e, k, n, i);
+            mad.wide.u32(at, e, 4, y);
+            if held {
+                ld.global.nc.f32(v, [at]);
+            }
+            mad.wide.u32(at, k, 4, wts);
+            ld.global.nc.f32(wt, [at]);
+            fma.rn.f32(a_, wt, v, a_);
+        }
+        for p in 0..PARTS {
+            mad.lo.u32(k, tokens, p as u32, token);
+            mad.lo.u32(e, k, n, i);
+            mad.wide.u32(at, e, 4, cpu);
+            mov.f32(c, 0.0);
+            if missed {
+                ld.global.nc.f32(c, [at]);
+            }
+            add.rn.f32(a_, a_, c);
+        }
+        add.u32(e, token, 3);
+        mad.lo.u32(e, e, n, i);
+        mad.wide.u32(at, e, 4, a);
+        st.global.f32([at], a_);
     }
 
     /// The experts' outputs of a batch, before their short convolution: of token `ctaid.y` and channel `i`, the sum of

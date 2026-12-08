@@ -33,6 +33,9 @@ pub const KEPT_CTX: usize = 8192;
 /// The most tokens of a branch that a checkpoint comes back from: the caches of a sliding window have as many rows
 /// past the window, so that the branch leaves the window's rows of the checkpoint as they are.
 pub const T_MAX: usize = ik_model::decoder::BRANCH;
+/// The most tokens of a step of tokens each alone, whose sums are each those of a step of it alone, bit for bit: a
+/// draft's tokens, which the model checks at once.
+pub const ALONE: usize = 8;
 
 /// Where the attention's output has dimension `d` of head `h`, as `flash` and `reduce` write it: the heads of a query
 /// head's place in its kv head, `h % 3`, by 1024 floats, then the 16 dimensions of each run of 16 of each kv head, so

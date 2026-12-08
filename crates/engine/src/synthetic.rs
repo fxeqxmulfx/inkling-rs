@@ -504,6 +504,36 @@ mod tests {
         }
     }
 
+    /// Tokens each alone, in one step, give the logits that each gives decoded alone, bit for bit: after a prompt, of
+    /// 8 tokens and of 3, with the experts on the GPU, and on the nodes too, of one engine, whose nodes' threads sum
+    /// as they sum each time. It runs where a GPU is.
+    #[test]
+    fn tokens_each_alone_give_the_logits_of_each_decoded() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::new(11);
+        let dir = Scratch::new("alone");
+        s.write(&dir.0).unwrap();
+        let (prompt, tokens) = ([3, 17, 42, 3, 9, 49, 0, 21], [8, 8, 1, 2, 30, 5, 6, 7]);
+        for (nodes, slots) in [(1, None), (2, Some(40))] {
+            let options = Options { ctx: 64, nodes: Some(nodes), slots, ..Options::default() };
+            let mut d = Engine::load(&dir.0, &options).unwrap();
+            d.feed(&prompt, &mut |_, _| {}).unwrap();
+            d.checkpoint().unwrap();
+            let want: Vec<Vec<f32>> = tokens.iter().chain(&[4, 4, 4]).map(|&t| d.decode(t).unwrap()).collect();
+            let decoded = d.tokens().to_vec();
+            d.back_to_checkpoint().unwrap();
+            let got = [d.alone(&tokens).unwrap(), d.alone(&[4, 4, 4]).unwrap()].concat();
+            for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+                let same = got.iter().zip(want).all(|(g, w)| g.to_bits() == w.to_bits());
+                assert!(same, "{nodes} nodes, {slots:?} slots, token {k}: {:?} apart", apart(got, want));
+            }
+            assert_eq!(d.tokens(), decoded);
+        }
+    }
+
     /// The caches of full attention grow as a sequence does, past their first granule, with its rows where they were,
     /// and give the memory back to the cache of experts as a shorter one starts, which reads the experts it takes again
     /// from the checkpoint: the logits are the reference's all the while, as close as [`PROMPT`] says. The cache of
