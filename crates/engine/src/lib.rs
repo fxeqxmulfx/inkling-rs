@@ -1,6 +1,7 @@
 //! The Inkling-2-Mini engine: a step of a token, or of a prompt's batch, as a graph of calls of safe kernels,
 //! kernite-graph's, on a GPU and on the CPU's NUMA nodes.
 
+mod draft;
 mod engine;
 mod experts;
 mod shape;

@@ -1,6 +1,7 @@
 //! The engine: the model's weights on the GPU and the NUMA nodes, the graph of a step, and its runs.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -9,12 +10,14 @@ use ik_cpu::Matrix;
 use ik_model::checkpoint::Checkpoint;
 use ik_model::config::Hp;
 use ik_model::decoder::{Decoder, Result, Reuse};
+use ik_model::{DraftHp, DraftWeights};
 use kernite_cuda::Cuda;
 use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
 use kernite_graph_engine::{Near, Node, nodes};
 
+use crate::draft::Drafter;
 use crate::experts::{self, Cached, Uses};
-use crate::shape::{self, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
+use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
 use crate::step::stream::{ROUND, Stream};
 use crate::step::{Given, Kernels, Memory, Saved, Want, full_rows, node_rows};
 use crate::text;
@@ -58,6 +61,10 @@ pub struct Options {
     /// token's last positions, the nodes holding all of them; where none, as many as the GPU's memory holds, where
     /// that is less than `ctx`'s.
     pub ring: Option<usize>,
+    /// The guesses of each cycle of the checkpoint's drafter, under [`ALONE`](shape::ALONE), which a step of a greedy
+    /// decoding checks with the token before them, of the tokens that the GPU's weights make alone; none where 0. Its
+    /// context is the sequence's last 16384 positions at most.
+    pub draft: usize,
 }
 
 impl Default for Options {
@@ -73,6 +80,7 @@ impl Default for Options {
             qkv: None,
             head: None,
             ring: None,
+            draft: 0,
         }
     }
 }
@@ -95,9 +103,9 @@ pub struct Engine {
     given: Given,
     gpu: QueuePlace<Gpu>,
     cpus: Vec<(CpuPlace, usize)>,
-    /// The tokens of the step whose calls the graph has, and whether each is alone: a save or its restore has others
-    /// for a run.
-    written: Option<(usize, bool)>,
+    /// The tokens of the step whose calls the graph has, whether each is alone, and whether it is a drafter's cycle:
+    /// a save or its restore has others for a run.
+    written: Option<(usize, bool, bool)>,
     /// The tokens of the sequence, and the most it may have.
     tokens: Vec<u32>,
     ctx: usize,
@@ -110,7 +118,19 @@ pub struct Engine {
     stage: experts::Stage,
     /// The CPU of the thread that runs the graph, where it has one of its own.
     spare: Option<usize>,
+    /// Of the drafter's last cycle: how many tokens of its step the sequence kept, the last of which no call has taken
+    /// yet, `unfed`, and the most likely after each of them, which the calls take; and its guesses after the token
+    /// after them, which it puts at a position.
+    cycled: usize,
+    unfed: usize,
+    ahead: VecDeque<u32>,
+    picks: Option<(u32, usize, Vec<u32>)>,
+    /// The drafter's cycles, and the tokens they kept.
+    cycles: (usize, usize),
 }
+
+/// The positions of the drafter's context at most, of a sequence's last: its layer of full attention's.
+const DRAFT_CTX: usize = 16384;
 
 /// Gives back the least used experts of each layer's cache of `cached`, of `hp`, as many bytes of each, until the
 /// GPU of `cuda` has `need` bytes free.
@@ -250,6 +270,23 @@ impl Engine {
         };
         let gpu = graph.queue(Gpu::new(&cuda));
         let mut memory = Memory::new(&mut graph, &hp, &cuda, &weights, options.ctx, nodes.len(), (batch, most))?;
+        // The drafter, where the options ask for one, before the GPU's memory is shared out.
+        let draft = match options.draft {
+            0 => None,
+            guesses if guesses >= ALONE => {
+                return Err(format!("a drafter of {guesses} guesses; it makes {} at most", ALONE - 1));
+            }
+            guesses => {
+                let dhp = DraftHp::from_config(&ck.config)?.ok_or("a drafter of a checkpoint that has none")?;
+                let dck =
+                    Checkpoint::open_draft(dir)?.ok_or("a drafter of a checkpoint whose own file is not there")?;
+                let dw = DraftWeights::read(&dck, &dhp, hp.n_vocab_padded)?;
+                let drafter = Drafter::new(&cuda, &dhp, &dw, options.ctx.min(DRAFT_CTX))?;
+                memory.draft(&mut graph, &cuda)?;
+                memory.tap(&mut graph, &cuda, &hp, &weights, &dhp.targets)?;
+                Some((Rc::new(drafter), guesses))
+            }
+        };
         // The caches of experts, which hold none yet; then the longest sequence whose caches of full attention the
         // memory left holds, of which the cache of experts takes what the sequence does not yet, and gives it back as
         // the sequence grows: each layer as much as each after it, of what those before leave.
@@ -390,9 +427,14 @@ impl Engine {
             embed: Arc::new(embed),
             uses: Arc::new(Uses::new(hp.n_phys)),
             stream: stream.map(|stream| Rc::new(RefCell::new(stream))),
+            draft,
         };
-        memory.write(&mut graph, &given, gpu, &cpus, 1, true)?;
-        let (written, tokens, saved) = (Some((1, true)), vec![], [None, None]);
+        if given.draft.is_some() && (given.qkv.iter().chain(&given.wo).any(|p| !p.is_empty()) || !given.head.is_empty())
+        {
+            return Err("a drafter of an engine whose GPU does not hold the projections and the head".into());
+        }
+        memory.write(&mut graph, &given, gpu, &cpus, 1, true, false)?;
+        let (written, tokens, saved) = (Some((1, true, false)), vec![], [None, None]);
         let (since, rounds) = (0, 0);
         Ok(Engine {
             hp,
@@ -413,6 +455,11 @@ impl Engine {
             rounds,
             stage,
             spare,
+            cycled: 0,
+            unfed: 0,
+            ahead: VecDeque::new(),
+            picks: None,
+            cycles: (0, 0),
         })
     }
 
@@ -442,6 +489,21 @@ impl Engine {
     /// The experts that the GPU's cache holds, of all the layers.
     pub fn slots(&self) -> usize {
         self.given.cached.iter().map(|c| c.borrow().slots).sum()
+    }
+
+    /// The drafter's guesses after the token after the tokens of its last cycle, where the calls have taken them all,
+    /// to change, and that token's position: the guesses that the next call's cycle takes, where that is its token.
+    #[cfg(test)]
+    pub(crate) fn guesses(&mut self) -> Option<(usize, &mut Vec<u32>)> {
+        match self.unfed {
+            0 => self.picks.as_mut().map(|(_, at, picks)| (*at, picks)),
+            _ => None,
+        }
+    }
+
+    /// The drafter's cycles since the engine was made, and the tokens they kept.
+    pub fn cycles(&self) -> (usize, usize) {
+        self.cycles
     }
 
     /// Of the experts the routing chose since the engine was made, how many, and how many the GPU's cache held.
@@ -497,6 +559,7 @@ impl Engine {
 
     /// The taps of the last step's `t` tokens, `[targets][t][n]`, as [`tap`](Engine::tap) has the steps write them.
     pub fn taps(&mut self, t: usize) -> Result<Vec<f32>> {
+        self.settle()?;
         self.written = None;
         self.memory.taps(&mut self.graph, self.gpu, self.hp.n_embd, t)
     }
@@ -504,7 +567,8 @@ impl Engine {
     /// Appends `tokens` each alone, [`ALONE`](shape::ALONE) at most, in one step: the logits after each, those that a
     /// step of it alone gives, bit for bit.
     pub fn alone(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-        self.step(tokens, Want::Logits, true)?;
+        self.settle()?;
+        self.step(tokens, Want::Logits, true, false)?;
         let (padded, vocab) = (self.hp.n_vocab_padded, self.hp.n_vocab);
         let logits = self.memory.logits_host.host(&self.graph).map_err(text)?;
         Ok(logits.chunks(padded).take(tokens.len()).map(|l| l[..vocab].to_vec()).collect())
@@ -558,9 +622,9 @@ impl Engine {
     }
 
     /// The step of `tokens`, at most a batch's, which join the sequence, and what is wanted of the last one, or of each
-    /// of tokens `alone`, as [`Memory::write`] has them. The graph has the calls of a step of as many tokens, which it
-    /// is written with where it has not.
-    fn step(&mut self, tokens: &[u32], want: Want, alone: bool) -> Result<()> {
+    /// of tokens `alone`, as [`Memory::write`] has them, or of a drafter's `cycle`. The graph has the calls of a step
+    /// of as many tokens, which it is written with where it has not.
+    fn step(&mut self, tokens: &[u32], want: Want, alone: bool, cycle: bool) -> Result<()> {
         let pos = self.tokens.len();
         if pos + tokens.len() > self.ctx {
             return Err(format!("a sequence of {} tokens; the engine was made for {}", pos + tokens.len(), self.ctx));
@@ -574,13 +638,15 @@ impl Engine {
         {
             self.fit(full_rows((pos + tokens.len()).max(rows + rows / 4), self.ctx).min(most))?;
         }
-        let written = (tokens.len(), alone || tokens.len() == 1);
+        let written = (tokens.len(), alone || tokens.len() == 1, cycle);
         if self.written != Some(written) {
             self.graph.clear();
             self.written = None;
-            self.memory.write(&mut self.graph, &self.given, self.gpu, &self.cpus, written.0, written.1)?;
+            let (g, given, cpus) = (&mut self.graph, &self.given, &self.cpus);
+            self.memory.write(g, given, self.gpu, cpus, written.0, written.1, written.2)?;
             self.written = Some(written);
         }
+        self.picks = None;
         self.memory.token.host_mut(&self.graph).map_err(text)?[..tokens.len()].copy_from_slice(tokens);
         self.memory.pos.host_mut(&self.graph).map_err(text)?[0] = pos as u32;
         self.memory.want.host_mut(&self.graph).map_err(text)?[0] = want as u32;
@@ -603,6 +669,52 @@ impl Engine {
         Ok(())
     }
 
+    /// A drafter's cycle of `token`, the token after the sequence, and of the guesses after it, of `guesses`, that the
+    /// last cycle made where it made them after this token: the most likely token after it, which joins the sequence
+    /// with each guess that is the most likely after the one before, up to the first that is not, and whose most likely
+    /// after the calls of [`decode_greedy`](Decoder::decode_greedy) that take them take, a token each.
+    fn cycle(&mut self, token: u32, guesses: usize) -> Result<u32> {
+        let pos = self.tokens.len();
+        let mut tokens = vec![token];
+        if let Some((after, at, picks)) = &self.picks
+            && (*after, *at) == (token, pos)
+        {
+            tokens.extend(picks.iter().take(self.ctx.saturating_sub(pos + 1)));
+        }
+        self.step(&tokens, Want::Best, true, true)?;
+        let (kept, next) = match self.memory.kept.host(&self.graph).map_err(text)? {
+            &[kept, _, next] => (kept as usize, next),
+            _ => return Err("no tokens kept".into()),
+        };
+        let best = self.memory.best_host.host(&self.graph).map_err(text)?;
+        let best = best.get(..kept).filter(|_| kept > 0).ok_or("no tokens kept")?.to_vec();
+        let picks = self.memory.picks.host(&self.graph).map_err(text)?;
+        let picks = picks.get(..guesses).ok_or("no guesses")?.to_vec();
+        self.tokens.truncate(pos + kept);
+        (self.cycled, self.unfed, self.picks) = (kept, kept - 1, Some((next, pos + kept, picks)));
+        self.cycles = (self.cycles.0 + 1, self.cycles.1 + kept);
+        self.ahead = best.iter().skip(1).copied().collect();
+        Ok(best[0])
+    }
+
+    /// Goes back from the tokens that the drafter's last cycle kept and that no call has taken: the sequence ends at
+    /// those taken, and the rings are as they were after them, in a run of their own.
+    fn settle(&mut self) -> Result<()> {
+        if self.unfed == 0 {
+            return Ok(());
+        }
+        let kept = self.cycled - self.unfed;
+        self.graph.clear();
+        self.written = None;
+        self.memory.rewind(&mut self.graph, &self.given, self.gpu, kept)?;
+        self.graph.run().map_err(text)?;
+        self.graph.clear();
+        self.tokens.truncate(self.tokens.len() - self.unfed);
+        (self.unfed, self.picks) = (0, None);
+        self.ahead.clear();
+        Ok(())
+    }
+
     /// Goes back to what `saved` is, at `pos`: of what is saved past it, nothing.
     fn back(&mut self, saved: Saved, pos: usize) -> Result<()> {
         self.save(saved, pos, true)?;
@@ -615,8 +727,9 @@ impl Engine {
 }
 
 impl Decoder for Engine {
+    /// Of a drafter's, those of the tokens its last cycle kept that the calls have taken.
     fn tokens(&self) -> &[u32] {
-        &self.tokens
+        &self.tokens[..self.tokens.len() - self.unfed]
     }
 
     fn n_ctx(&self) -> usize {
@@ -627,14 +740,25 @@ impl Decoder for Engine {
         self.extend(&[token], &mut |_| {})
     }
 
-    /// The GPU finds the greatest logit, and copies its index alone to the host.
+    /// The GPU finds the greatest logit, and copies its index alone to the host. Of a drafter, of the tokens its
+    /// last cycle kept, the next after `token`, where it is the next of them; else a cycle of `token`'s.
     fn decode_greedy(&mut self, token: u32) -> Result<u32> {
-        self.step(&[token], Want::Best, true)?;
+        if let Some((_, guesses)) = &self.given.draft {
+            let guesses = *guesses;
+            if self.unfed > 0 && self.tokens.get(self.tokens.len() - self.unfed) == Some(&token) {
+                self.unfed -= 1;
+                return self.ahead.pop_front().ok_or_else(|| "no token after the cycle's".into());
+            }
+            self.settle()?;
+            return self.cycle(token, guesses);
+        }
+        self.step(&[token], Want::Best, true, false)?;
         let best = self.memory.best_host.host(&self.graph).map_err(text)?;
         best.first().copied().ok_or_else(|| "no most likely token".into())
     }
 
     fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize)> {
+        self.settle()?;
         match Reuse::of(&self.tokens, self.saved[0], prompt) {
             Reuse::All => {}
             Reuse::Saved(p) => {
@@ -662,12 +786,13 @@ impl Decoder for Engine {
     /// The tokens, in steps of a batch's most at once, the last one's logits: of more than [`LONG`] batches, in steps
     /// of more, as [`long`](Engine::long) says, with memory that the cache of experts gives back until they end.
     fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
+        self.settle()?;
         let batch = self.long(tokens.len())?;
         self.rebatch(batch)?;
         let mut stepped = Ok(());
         for (k, step) in tokens.chunks(batch).enumerate() {
             let last = (k + 1) * batch >= tokens.len();
-            stepped = self.step(step, if last { Want::Logits } else { Want::Nothing }, false);
+            stepped = self.step(step, if last { Want::Logits } else { Want::Nothing }, false, false);
             if stepped.is_err() {
                 break;
             }
@@ -691,6 +816,7 @@ impl Decoder for Engine {
     }
 
     fn rollback(&mut self, _upcoming: usize) -> Result<usize> {
+        self.settle()?;
         let p = self.saved[0].ok_or("no prompt to roll back to")?;
         self.back(Saved::Prompt, p)?;
         self.saved[1] = None;
@@ -698,6 +824,7 @@ impl Decoder for Engine {
     }
 
     fn checkpoint(&mut self) -> Result<()> {
+        self.settle()?;
         let end = self.tokens.len();
         self.save(Saved::Checkpoint, end, false)?;
         self.saved[1] = Some(end);
@@ -705,6 +832,7 @@ impl Decoder for Engine {
     }
 
     fn back_to_checkpoint(&mut self) -> Result<()> {
+        self.settle()?;
         let c = self.saved[1].take().ok_or("no checkpoint")?;
         let branch = self.tokens.len() - c;
         if branch > T_MAX {
@@ -718,6 +846,8 @@ impl Decoder for Engine {
     fn reset(&mut self) -> Result<()> {
         self.tokens.clear();
         self.saved = [None, None];
+        (self.unfed, self.picks) = (0, None);
+        self.ahead.clear();
         Ok(())
     }
 }

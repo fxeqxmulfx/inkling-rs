@@ -361,6 +361,20 @@ impl<'w> Draft<'w> {
     /// committed before it, whose first state is `x`: `block - 1` of them, each the first of the greatest of its first
     /// `vocab` logits by the vocabulary head `head`.
     pub fn guess(&self, p: usize, x: &[f32], token: u32, head: &Mat, vocab: usize) -> Result<Vec<u32>, String> {
+        Ok(self.guesses(p, x, token, head, vocab, None)?.0)
+    }
+
+    /// The guesses as [`guess`](Draft::guess) gives them, and the logits of each: of `picks`, the logits of each
+    /// guess after those picks, the token before each guess the pick before it.
+    pub fn guesses(
+        &self,
+        p: usize,
+        x: &[f32],
+        token: u32,
+        head: &Mat,
+        vocab: usize,
+        picks: Option<&[u32]>,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let (hp, w) = (&self.hp, self.w);
         let (n, dim, rank) = (hp.n_embd, hp.head_dim, hp.rank);
         if p > self.len() || token as usize >= w.w1.rows || vocab > head.rows || vocab == 0 {
@@ -399,8 +413,9 @@ impl<'w> Draft<'w> {
         // The head, a guess after another.
         let zeros = vec![0.0; n];
         let mix = p.checked_sub(1).and_then(|last| self.mixes.get(last)).unwrap_or(&zeros);
-        let (mut state, mut before, mut guesses) = (vec![0.0; rank], token, vec![]);
-        for h in &states[1..] {
+        let (mut state, mut before, mut guesses, mut all) = (vec![0.0; rank], token, vec![], vec![]);
+        let count = picks.map_or(hp.block - 1, |p| p.len().min(hp.block - 1));
+        for (g, h) in states[1..=count].iter().enumerate() {
             let row = w.w1.row(before as usize);
             let input: Vec<f32> = state.iter().chain(row).chain(h).chain(mix).copied().collect();
             let raw: Vec<f32> = w.rnn.times(&input).iter().zip(&w.rnn_b).map(|(r, b)| r + b).collect();
@@ -414,9 +429,10 @@ impl<'w> Draft<'w> {
             let logits = products(head, &[&hidden]).remove(0);
             let best = logits[..vocab].iter().enumerate().fold(0, |b, (i, &l)| if l > logits[b] { i } else { b });
             guesses.push(best as u32);
-            before = best as u32;
+            before = picks.and_then(|p| p.get(g).copied()).unwrap_or(best as u32);
+            all.push(logits[..vocab].to_vec());
         }
-        Ok(guesses)
+        Ok((guesses, all))
     }
 }
 

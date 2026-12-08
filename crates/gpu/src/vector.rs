@@ -426,18 +426,20 @@ pub mod kernels {
     /// head's 128 floats of `qx` times `qs`, clipped to the norm `clip`, times `post`, into `q`. Block 9 the K of kv
     /// head `ctaid.y < 8`, a thread a channel of its 128: the short convolution of `kproj` `[1024]` with its ring
     /// `kring` and weights `kw`, `[1024][4]`, and the head's 4 taps `ktaps` `[8][4]`, times `cscale`, clipped to the
-    /// norm `clip`, into row `row` of `kcache` `[.][1024]` as f16, the token's input joining the ring; block 10 its V
-    /// so, over its rms with `eps`.
+    /// norm `clip`, into row `row` of `kcache` `[.][1024]` as f16, the token's input joining the ring, which `khist`
+    /// is given as well; block 10 its V so, over its rms with `eps`.
     pub extern "ptx-kernel" fn prep(
         kproj: *const f32,
         ktaps: *const f32,
         kw: *const f32,
         kring: *mut f32,
+        khist: *mut f32,
         kcache: *mut u16,
         vproj: *const f32,
         vtaps: *const f32,
         vw: *const f32,
         vring: *mut f32,
+        vhist: *mut f32,
         vcache: *mut u16,
         qx: *const f32,
         qs: *const f32,
@@ -637,6 +639,10 @@ pub mod kernels {
             if inside {
                 st.global.v4.f32([at], (h[1], h[2], x, z));
             }
+            mad.wide.u32(at, i, 16, khist);
+            if inside {
+                st.global.v4.f32([at], (h[1], h[2], x, z));
+            }
             ret();
         }
         label(values);
@@ -708,6 +714,10 @@ pub mod kernels {
             if inside {
                 st.global.v4.f32([at], (h[1], h[2], x, z));
             }
+            mad.wide.u32(at, i, 16, vhist);
+            if inside {
+                st.global.v4.f32([at], (h[1], h[2], x, z));
+            }
         }
     }
 
@@ -768,6 +778,42 @@ pub mod kernels {
             ld.global.nc.f32(h[j], [at]);
         }
         mad.wide.u32(at, i, 16, ring);
+        st.global.v4.f32([at], (h[0], h[1], h[2], 0.0));
+    }
+
+    /// The rings of a batch's short convolution after each of its `tokens` first tokens, as `ring` gives the last's: of
+    /// token `j = ctaid.y < tokens`, rows `j + 1` to `j + 3` of `a`, of `stride` floats each, into row `j` of `hist`,
+    /// `[tokens][quads][4]`. A thread a channel `i < n`, `quads` at least.
+    pub extern "ptx-kernel" fn rings(a: *const f32, hist: *mut f32, n: u32, stride: u32, tokens: u32, quads: u32) {
+        let (block, size, t, i, j, e): (u32, u32, u32, u32, u32, u32);
+        let past: pred;
+        let at: u64;
+        mov.u32(block, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, block, size, t);
+        mov.u32(j, ctaid.y);
+        setp.ge.u32(past, i, n);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, i, quads);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, j, tokens);
+        if past {
+            ret();
+        }
+        let h: [f32; 3];
+        for k in 0..3 {
+            add.u32(e, j, (k + 1) as u32);
+            mad.lo.u32(e, e, stride, i);
+            mad.wide.u32(at, e, 4, a);
+            ld.global.nc.f32(h[k], [at]);
+        }
+        mad.lo.u32(e, j, quads, i);
+        mad.wide.u32(at, e, 16, hist);
         st.global.v4.f32([at], (h[0], h[1], h[2], 0.0));
     }
 

@@ -1,17 +1,19 @@
 //! The Inkling-2-Mini server: `inkling-server <checkpoint dir> [--host 127.0.0.1] [--port 8080] [--ctx 16384]
-//! [--nodes N] [--slots N] [--reserve MiB] [--batch N] [--ui DIR] [--compact-reserve min(16384, ctx/8)] [--compact-keep 20000]
-//! [--compact-max 8] [--no-compact] [--reasoning-summary off|inline|only] [--summary-every 1024] [--temp 1.0]
-//! [--top-k 40] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--presence-penalty 0.0]
+//! [--nodes N] [--slots N] [--reserve MiB] [--batch N] [--draft N] [--ui DIR] [--compact-reserve min(16384, ctx/8)]
+//! [--compact-keep 20000] [--compact-max 8] [--no-compact] [--reasoning-summary off|inline|only] [--summary-every 1024]
+//! [--temp 1.0] [--top-k 40] [--top-p 0.95] [--min-p 0.05] [--repeat-penalty 1.0] [--presence-penalty 0.0]
 //! [--frequency-penalty 0.0] [--repeat-last-n 64] [--tools]`
 //!
 //! The engine runs the model on the GPU and on the CPU's NUMA nodes: `--nodes` of them, the machine's where it is not
 //! given; the GPU caches as many of each layer's experts as its memory holds, past `--reserve` MiB, `--slots` at most,
 //! and the nodes run the others. Where they are not given, the batch and the reserve follow the GPU's memory, and the
-//! context is `--ctx` or the longest whose caches the GPU's memory holds, the shorter. The sampling flags set the defaults; a request's own temperature, top_k, ... take
-//! precedence. OpenAI-compatible: /v1/chat/completions, /v1/completions, /v1/models, /health; /props as llama-server
-//! answers it, and with --ui the files of a browser UI at / (the llama.cpp chat UI: tools/fetch-ui.sh). --tools gives
-//! that UI's model the server's tools (/tools): it reads, searches and writes files and runs programs as the user the
-//! server runs as, for callers on this machine only.
+//! context is `--ctx` or the longest whose caches the GPU's memory holds, the shorter. `--draft N` has the checkpoint's
+//! drafter guess N tokens at a time, which a greedy decoding checks in one step, the tokens the same. The sampling
+//! flags set the defaults; a request's own temperature, top_k, ... take precedence. OpenAI-compatible:
+//! /v1/chat/completions, /v1/completions, /v1/models, /health; /props as llama-server answers it, and with --ui the
+//! files of a browser UI at / (the llama.cpp chat UI: tools/fetch-ui.sh). --tools gives that UI's model the server's
+//! tools (/tools): it reads, searches and writes files and runs programs as the user the server runs as, for callers on
+//! this machine only.
 #![recursion_limit = "256"]
 
 use std::path::{Path, PathBuf};
@@ -29,7 +31,7 @@ fn arg(a: &[String], k: &str) -> Option<String> {
 fn main() -> Result<(), String> {
     let a: Vec<String> = std::env::args().collect();
     let usage = "usage: inkling-server <checkpoint dir> [--host H] [--port P] [--ctx N] [--nodes N] [--slots N] \
-         [--batch N] [--long N]";
+         [--batch N] [--long N] [--draft N]";
     let model = a.get(1).ok_or(usage)?.clone();
     let host = arg(&a, "--host").unwrap_or("127.0.0.1".into());
     let port = arg(&a, "--port").unwrap_or("8080".into());
@@ -54,6 +56,7 @@ fn main() -> Result<(), String> {
         qkv: None,
         head: None,
         ring: None,
+        draft: num("--draft", Options::default().draft)?,
     };
     let ui = arg(&a, "--ui").map(PathBuf::from);
     let mut notes = compact::Notes { every: num("--summary-every", 1024)?, ..Default::default() };

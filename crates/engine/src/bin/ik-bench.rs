@@ -1,7 +1,8 @@
 //! Prefill and decode speed: `ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N]
-//! [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N]`. The prompt is a chat's question, or the
-//! first `--depth` tokens of `--text`; the engine prefills it, then decodes `n_gen` tokens (128), the most likely each time, and says the speed and the share
-//! of the routing's experts that the GPU's cache held every 32 tokens. Its last line, `decode: .. = X t/s`, is what
+//! [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N] [--draft N]`. The prompt is a chat's
+//! question, or the first `--depth` tokens of `--text`; the engine prefills it, then decodes `n_gen` tokens (128), the
+//! most likely each time, with the drafter's `--draft` guesses where given, and says the speed and the share of the
+//! routing's experts that the GPU's cache held every 32 tokens. Its last line, `decode: .. = X t/s`, is what
 //! `tools/ab.sh` reads.
 
 use std::path::Path;
@@ -23,7 +24,7 @@ fn rate((chosen0, held0): (u64, u64), (chosen, held): (u64, u64)) -> f64 {
 fn main() -> Result<(), String> {
     let a: Vec<String> = std::env::args().collect();
     let usage = "usage: ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--long N] \
-                 [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N]";
+                 [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N] [--draft N]";
     let dir = Path::new(a.get(1).ok_or(usage)?);
     let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1));
     let num = |k: &str| flag(k).map(|v| v.parse::<usize>().map_err(|_| format!("{k} {v}: not a number"))).transpose();
@@ -39,7 +40,8 @@ fn main() -> Result<(), String> {
     let ctx = num("--ctx")?.unwrap_or((prompt.len() + n_gen + 1024).max(d.ctx));
     let (nodes, slots, batch, head) = (num("--nodes")?, num("--slots")?, num("--batch")?, num("--head")?);
     let (outputs, qkv, ring, long) = (num("--outputs")?, num("--qkv")?, num("--ring")?, num("--long")?);
-    let options = Options { ctx, nodes, slots, batch, long, reserve: d.reserve, outputs, qkv, head, ring };
+    let draft = num("--draft")?.unwrap_or(d.draft);
+    let options = Options { ctx, nodes, slots, batch, long, reserve: d.reserve, outputs, qkv, head, ring, draft };
     let t0 = Instant::now();
     let mut e = Engine::load(dir, &options)?;
     let (loaded, slots, ctx) = (t0.elapsed().as_secs_f64(), e.slots(), e.n_ctx());
@@ -71,6 +73,10 @@ fn main() -> Result<(), String> {
     let dt = t2.elapsed().as_secs_f64();
     println!("{}", tok.decode(&out, false));
     let held = rate(hits, e.hits());
+    let (cycles, kept) = e.cycles();
+    if cycles > 0 {
+        eprintln!("the drafter's cycles: {cycles}, of {:.2} tokens each", kept as f64 / cycles as f64);
+    }
     eprintln!("decode: {} tokens in {dt:.2}s = {:.2} t/s; the cache held {held:.1}%", out.len(), out.len() as f64 / dt);
     Ok(())
 }

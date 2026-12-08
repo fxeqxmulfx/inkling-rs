@@ -32,6 +32,7 @@ use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Par
 use kernite_graph::{Common, CpuPlace, Gpu, Graph, Mem, QueuePlace, Read};
 use kernite_graph_engine::Near;
 
+use crate::draft::Drafter;
 use crate::experts::{self, Bank, NONE};
 use crate::shape::{ALONE, CHUNK, EXPERT_ROWS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, T_MAX, USED};
 use crate::weights::{Dense, Layer, Rows, Weights};
@@ -49,6 +50,7 @@ pub struct Kernels {
     pub dense: ik_gpu::dense::kernels::Kernels,
     pub experts: ik_gpu::experts::kernels::Kernels,
     pub prefill: ik_gpu::prefill::kernels::Kernels,
+    pub draft: ik_gpu::draft::kernels::Kernels,
 }
 
 impl Kernels {
@@ -59,6 +61,7 @@ impl Kernels {
             dense: ik_gpu::dense::kernels::Kernels::load(cuda).map_err(text)?,
             experts: ik_gpu::experts::kernels::Kernels::load(cuda).map_err(text)?,
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda).map_err(text)?,
+            draft: ik_gpu::draft::kernels::Kernels::load(cuda).map_err(text)?,
         })
     }
 }
@@ -86,6 +89,8 @@ pub struct Given {
     pub uses: Arc<experts::Uses>,
     /// What the GPU streams a batch's experts with, where its cache does not hold them all.
     pub stream: Option<Rc<RefCell<stream::Stream>>>,
+    /// The drafter whose guesses a cycle's step takes, and how many, where there is one.
+    pub draft: Option<(Rc<Drafter>, usize)>,
 }
 
 /// A visit of a layer, as the step's bookkeeping of the streams has it.
@@ -632,6 +637,19 @@ pub struct Memory {
     rings_k: Mem<Buffer<f32>>,
     rings_v: Mem<Buffer<f32>>,
     rings_n: Mem<Buffer<f32>>,
+    /// Of a step of tokens each alone, the rings after each of its tokens, `[ALONE][.]` as `rings_k`, `rings_v` and
+    /// `rings_n` each, which the sequence goes back to where it keeps the first tokens of a step alone, as it does a
+    /// drafter's guesses that the model would have made; where there is no drafter, of K's and V's, a ring's alone,
+    /// and of the others', none. Where they are kept, a step of tokens each alone has its rings of the others from
+    /// them at its end.
+    hist_k: Mem<Buffer<f32>>,
+    hist_v: Mem<Buffer<f32>>,
+    hist_n: Mem<Buffer<f32>>,
+    /// Of a drafter's cycle, which the first node writes: of its step's tokens, how many the sequence keeps, how many
+    /// there are, and the token after those kept; that token's embedding. And the drafter's guesses after it.
+    pub kept: Mem<[u32]>,
+    anchor: Mem<Common<f32>>,
+    pub picks: Mem<Common<u32>>,
     /// The tokens, the first one's position, and what the host wants of the last one, as [`Want`] numbers it, which the
     /// host writes before a run.
     pub token: Mem<[u32]>,
@@ -732,6 +750,26 @@ impl Size for Make<'_> {
     fn values(&mut self, x: &mut Mem<Buffer<f32>>, values: &[f32]) -> Result<()> {
         self.g.replace(x, Box::new(self.cuda.upload(values).map_err(text)?)).map_err(text)
     }
+}
+
+/// Of K's, V's and the others' rings, each.
+type Three<T> = (T, T, T);
+
+/// The rings of `rings`, of K, V and the others, as they were after the `kept` first tokens of a step of tokens each
+/// alone, of their history `hists`, `[ALONE][.]` each, of `lens`' floats of K's and V's, and of the others'.
+fn back_to(
+    c: &Cuda,
+    (hk, hv, hn): &Three<Part<&Buffer<f32>>>,
+    (rk, rv, rn): &mut Three<Part<&mut Buffer<f32>>>,
+    kept: usize,
+    (lk, ln): (usize, usize),
+) -> Done {
+    let at = |len: usize| (kept - 1) * len..kept * len;
+    let past = || format!("the rings after {kept} tokens, past their history");
+    c.copy(rk, &hk.part(at(lk)).ok_or_else(past)?)?;
+    c.copy(rv, &hv.part(at(lk)).ok_or_else(past)?)?;
+    c.copy(rn, &hn.part(at(ln)).ok_or_else(past)?)?;
+    Ok(())
 }
 
 impl Memory {
@@ -846,6 +884,12 @@ impl Memory {
             rings_k: f(g, slots * KV * 4)?,
             rings_v: f(g, slots * KV * 4)?,
             rings_n: f(g, slots * 2 * n * 4)?,
+            hist_k: f(g, KV * 4)?,
+            hist_v: f(g, KV * 4)?,
+            hist_n: f(g, 1)?,
+            kept: g.memory(vec![0u32; 3]).map_err(text)?,
+            anchor: common(g, cuda, n)?,
+            picks: common(g, cuda, ALONE)?,
             token: g.memory(vec![0u32; b]).map_err(text)?,
             pos: g.memory(vec![0u32]).map_err(text)?,
             want: g.memory(vec![1u32]).map_err(text)?,
@@ -1008,6 +1052,35 @@ impl Memory {
         g.clear();
         self.tapped = targets.to_vec();
         self.batched(&mut Make { g, cuda }, hp, w, self.batch)
+    }
+
+    /// Makes room for a drafter's cycles in `g`, by `cuda`: of each ring, its history after each token of a step of
+    /// tokens each alone. It drops the graph's calls.
+    pub fn draft(&mut self, g: &mut Graph<'static>, cuda: &Cuda) -> Result<()> {
+        g.clear();
+        let (lk, ln) = (self.rings_k.len(), self.rings_n.len());
+        let make = &mut Make { g, cuda };
+        make.gpu(&mut self.hist_k, ALONE * lk)?;
+        make.gpu(&mut self.hist_v, ALONE * lk)?;
+        make.gpu(&mut self.hist_n, ALONE * ln)
+    }
+
+    /// Whether the steps of tokens each alone keep the rings after each token, as a drafter's cycles take them.
+    fn drafts(&self) -> bool {
+        self.hist_n.len() >= ALONE * self.rings_n.len()
+    }
+
+    /// Writes to `g` the GPU's copy at `gpu` of the rings as they were after the `kept` first tokens of the last step
+    /// of tokens each alone, 1 at least, of [`draft`](Memory::draft)'s history: in a run of its own.
+    pub fn rewind(&mut self, g: &mut Graph<'static>, given: &Given, gpu: QueuePlace<Gpu>, kept: usize) -> Result<()> {
+        if kept == 0 || kept > ALONE || !self.drafts() {
+            return Err(format!("the rings after {kept} tokens of a step, of none kept"));
+        }
+        let (c, lens) = (given.cuda.clone(), (self.rings_k.len(), self.rings_n.len()));
+        let hists = (self.hist_k.part(..), self.hist_v.part(..), self.hist_n.part(..));
+        let rings = (self.rings_k.part_mut(..), self.rings_v.part_mut(..), self.rings_n.part_mut(..));
+        gpu.call(g, (hists, rings), move |(hists, mut rings)| -> Done { back_to(&c, &hists, &mut rings, kept, lens) });
+        Ok(())
     }
 
     /// The taps of the last step's `t` tokens, as [`tap`](Memory::tap) has the steps write them, `[targets][t][n]`, by
@@ -1328,7 +1401,9 @@ fn products<const UP: usize>(
 impl Memory {
     /// Writes the calls of a step of `tokens` to `g`, 1 to [`Memory::batch`]: the GPU's at `gpu`, and each node's at its
     /// place, of the threads given. Of tokens `alone`, [`ALONE`] at most, each token's sums are those of a step of it
-    /// alone, bit for bit, and each has its logits, as a step of one token has; a step of one token is alone.
+    /// alone, bit for bit, and each has its logits, as a step of one token has; a step of one token is alone. Where
+    /// there is a drafter, it commits the tokens after, or of a `cycle`, as [`cycle`](Memory::cycle) has it.
+    #[allow(clippy::too_many_arguments)]
     pub fn write(
         &mut self,
         g: &mut Graph<'static>,
@@ -1337,6 +1412,7 @@ impl Memory {
         cpus: &[(CpuPlace, usize)],
         tokens: usize,
         alone: bool,
+        cycle: bool,
     ) -> Result<()> {
         let m = self;
         if tokens == 0 || tokens > m.batch {
@@ -1588,6 +1664,75 @@ impl Memory {
             }
             Ok(c.copy(&mut to, &from)?)
         });
+        // Where the steps keep the rings after each token, the rings after the last; a cycle's, after those it keeps.
+        if alone && t > 1 && m.drafts() && !cycle {
+            m.rewind(g, given, gpu, t)?;
+        }
+        match (&given.draft, cycle) {
+            (Some((d, guesses)), true) => m.cycle(g, given, (gpu, cpus), d, *guesses, t),
+            (Some((d, _)), false) => {
+                let (k, d, len) = (given.kernels.clone(), d.clone(), m.tapped.len() * tn);
+                gpu.call(g, (m.pos.part(..), m.taps.part(..len)), move |(pos, taps)| -> Done {
+                    Ok(d.commit(&k, &taps, pos.first().map_or(0, |&p| p as usize), (t, t))?)
+                });
+                Ok(())
+            }
+            (None, true) => Err("a cycle of no drafter".into()),
+            (None, false) => Ok(()),
+        }
+    }
+
+    /// The calls of a drafter's cycle after its step of `t` tokens each alone, the first the token after the sequence
+    /// and the others `d`'s guesses after it, which wants the most likely token after each: at the first node, how
+    /// many of them the sequence keeps, the first and each guess that is the most likely after the one before, and the
+    /// embedding of the most likely after them; at the GPU, the rings after them, of the step's history, the
+    /// drafter's commit of them, and its `guesses` guesses after that token.
+    fn cycle(
+        &mut self,
+        g: &mut Graph<'static>,
+        given: &Given,
+        (gpu, cpus): (QueuePlace<Gpu>, &[(CpuPlace, usize)]),
+        d: &Rc<Drafter>,
+        guesses: usize,
+        t: usize,
+    ) -> Result<()> {
+        let m = self;
+        let n = given.hp.n_embd;
+        if !m.drafts() || t > ALONE || guesses >= ALONE || m.tapped.is_empty() {
+            return Err(format!("a cycle of {t} tokens and {guesses} guesses, of an engine that does not draft"));
+        }
+        let (embed, cpu0) = (given.embed.clone(), cpus.first().ok_or("an engine of no node")?.0);
+        let access = (m.token.part(..t), m.best_host.part(..t), m.kept.part_mut(..), m.anchor.part_mut(..n));
+        cpu0.call(g, access, move |(tokens, best, kept, x)| -> Done {
+            let taken = tokens.iter().skip(1).zip(best).take_while(|(guess, best)| guess == best).count();
+            let next = *best.get(taken).ok_or("no most likely token")?;
+            kept.copy_from_slice(&[taken as u32 + 1, t as u32, next]);
+            let row = next as usize;
+            let row = embed.get(row * n..(row + 1) * n).ok_or_else(|| format!("token {row} is past the embedding"))?;
+            x.iter_mut().zip(row).for_each(|(x, &b)| *x = f32::from_bits(u32::from(b) << 16));
+            Ok(())
+        });
+        if t > 1 {
+            let (c, lens) = (given.cuda.clone(), (m.rings_k.len(), m.rings_n.len()));
+            let hists = (m.hist_k.part(..), m.hist_v.part(..), m.hist_n.part(..));
+            let rings = (m.rings_k.part_mut(..), m.rings_v.part_mut(..), m.rings_n.part_mut(..));
+            gpu.call(g, (m.kept.part(..), hists, rings), move |(kept, hists, mut rings)| -> Done {
+                back_to(&c, &hists, &mut rings, kept.first().map_or(0, |&k| k as usize), lens)
+            });
+        }
+        let first = |x: &[u32]| x.first().map_or(0, |&x| x as usize);
+        let (k, dc, len) = (given.kernels.clone(), d.clone(), m.tapped.len() * t * n);
+        gpu.call(g, (m.kept.part(..), m.pos.part(..), m.taps.part(..len)), move |(kept, pos, taps)| -> Done {
+            Ok(dc.commit(&k, &taps, first(pos), (first(kept), t))?)
+        });
+        let (k, w, c, dc) = (given.kernels.clone(), given.weights.clone(), given.cuda.clone(), d.clone());
+        let (eps, rows) = (given.hp.eps, given.weights.unembed.rows.min(given.hp.n_vocab) / 32 * 32);
+        let access = ((m.kept.part(..), m.pos.part(..)), m.anchor.part(..), m.picks.part_mut(..guesses));
+        gpu.call(g, access, move |((kept, pos), x, mut picks)| -> Done {
+            let next = *kept.get(2).ok_or("no token after those kept")?;
+            let (head, at) = ((&w.unembed.w, rows), first(pos) + first(kept));
+            Ok(dc.guess(&k, &c, (&w.tok_norm, eps), &x, head, next, &mut picks, at, guesses)?)
+        });
         Ok(())
     }
 
@@ -1630,7 +1775,8 @@ impl Memory {
         let of = |i: usize, r: &Range<usize>| i * all + r.start..i * all + r.end;
         if alone {
             // A token's in one launch, which takes the relative biases straight from the relative states: of tokens
-            // each alone, a launch each, one after another, as the rings of K and V go on.
+            // each alone, a launch each, one after another, as the rings of K and V go on, and their history.
+            let (drafts, lk) = (m.drafts(), m.rings_k.len());
             for i in 0..t {
                 let row = move |pos: &[u32]| (cap - 1 - (pos.first().map_or(0, |&p| p as usize) + i) % cap) as u32;
                 let (k, w, kv) = (given.kernels.clone(), given.weights.clone(), m.kv.clone());
@@ -1644,13 +1790,20 @@ impl Memory {
                     (m.qproj.part(at(&l.v, 0)), m.qproj.part(at(&l.v, 1))),
                 );
                 let rings = (m.rings_k.part_mut(ring.clone()), m.rings_v.part_mut(ring.clone()));
+                let hist = if drafts { i * lk + ring.start..i * lk + ring.end } else { 0..ring.len() };
+                let hists = (m.hist_k.part_mut(hist.clone()), m.hist_v.part_mut(hist));
                 let (q, bias) = (m.q.part_mut(i * nh..(i + 1) * nh), m.bias.part_mut(i * eh..(i + 1) * eh));
                 let queries = (post(i..i + 1), m.qproj.part(of(i, &qp)), m.qproj.part(of(i, &rp)), q, bias);
-                let access = (heads, rings, queries);
+                let access = ((heads, rings), hists, queries);
                 gpu.call(
                     g,
                     access,
-                    move |((pos, (kh, kt), (vh, vt)), (mut kr, mut vr), (post, qx, rx, mut q, mut bias))| -> Done {
+                    move |(
+                        ((pos, (kh, kt), (vh, vt)), (mut kr, mut vr)),
+                        (mut kd, mut vd),
+                        (post, qx, rx, mut q, mut bias),
+                    )|
+                          -> Done {
                         if extent > 1024 {
                             return Err(format!(
                                 "relative biases of {extent} distances; the engine takes 1024 at most"
@@ -1668,8 +1821,8 @@ impl Memory {
                         let (qs, rs, rproj) = (&l.q_clip, &l.rel_clip, &l.rel_proj);
                         let (e32, clips) = (extent as u32, (qk_clip, rel_clip));
                         k.vector.prep(
-                            g, &kh, &kt, kw, &mut kr, kc, &vh, &vt, vw, &mut vr, vc, &qx, qs, &rx, rs, &post, &mut q,
-                            rproj, &mut bias, row, e32, cscale, clips.0, clips.1, eps,
+                            g, &kh, &kt, kw, &mut kr, &mut kd, kc, &vh, &vt, vw, &mut vr, &mut vd, vc, &qx, qs, &rx,
+                            rs, &post, &mut q, rproj, &mut bias, row, e32, cscale, clips.0, clips.1, eps,
                         )?;
                         Ok(())
                     },
@@ -1895,7 +2048,7 @@ impl Memory {
         let (to, add) = if v.starts { (v.x + 1, 0) } else { (v.x, 1) };
         let ring = 2 * il * n * 4;
         if t > 1 {
-            m.convolve(g, given, gpu, ip, |l| &l.post_conv, ring, (to, add), t);
+            m.convolve(g, given, gpu, ip, |l| &l.post_conv, ring, (to, add), (t, alone));
             return Ok(());
         }
         let (k, w) = (given.kernels.clone(), given.weights.clone());
@@ -1976,7 +2129,7 @@ impl Memory {
         conv: fn(&Layer) -> &Buffer<f32>,
         ring: usize,
         (to, add): (usize, u32),
-        t: usize,
+        (t, alone): (usize, bool),
     ) {
         let m = self;
         let n = given.hp.n_embd;
@@ -1992,6 +2145,16 @@ impl Memory {
             Ok(k.vector.conv_batch(each(n, t), &a, conv(&w.layers[ip]), &mut x, n32, n32, t32, pscale, add)?)
         });
         let k = given.kernels.clone();
+        // Of tokens each alone, where the steps keep the rings after each, those, of which the step's end has the
+        // ring.
+        if alone && m.drafts() {
+            let ln = m.rings_n.len();
+            let access = (m.a.part(..(t + 3) * n), m.hist_n.part_mut(ring..ring + (t - 1) * ln + n * 4));
+            gpu.call(g, access, move |(a, mut h)| -> Done {
+                Ok(k.vector.rings(each(n, t), &a, &mut h, n32, n32, t32, (ln / 4) as u32)?)
+            });
+            return;
+        }
         gpu.call(g, (m.a.part(..(t + 3) * n), m.rings_n.part_mut(ring..ring + n * 4)), move |(a, mut r)| -> Done {
             Ok(k.vector.ring(each(n, 1), &a, &mut r, n32, n32, t32)?)
         });
@@ -2193,7 +2356,7 @@ impl Memory {
             }
             Done::Ok(())
         });
-        m.convolve(g, given, gpu, ip, |l| &l.ffn_conv, (2 * il + 1) * n * 4, (x, 1), t);
+        m.convolve(g, given, gpu, ip, |l| &l.ffn_conv, (2 * il + 1) * n * 4, (x, 1), (t, false));
         Ok(())
     }
 
@@ -2374,7 +2537,7 @@ impl Memory {
                 }
                 Ok(())
             });
-            m.convolve(g, given, gpu, ip, |l| &l.ffn_conv, ring, (x, 1), t);
+            m.convolve(g, given, gpu, ip, |l| &l.ffn_conv, ring, (x, 1), (t, true));
             return;
         }
         let access = (

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use ik_cpu::{Format, mxfp8, nvfp4};
 use ik_model::config::Hp;
 use ik_model::reference::{Expert, Mat, Numbers, Weights};
+use ik_model::{DraftHp, DraftWeights};
 
 /// The denominator of an NVFP4 matrix's factor, as ModelOpt has it: the largest E2M1 times the largest E4M3.
 const DENOMINATOR: f32 = 6.0 * 448.0;
@@ -279,25 +280,110 @@ impl Synthetic {
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("config.json"), config(&self.hp).to_string())?;
-        let (mut header, mut at) = (serde_json::Map::new(), 0);
-        for (name, t) in &self.tensors {
-            let range = [at, at + t.bytes.len()];
-            header
-                .insert(name.clone(), serde_json::json!({ "dtype": t.dtype, "shape": t.shape, "data_offsets": range }));
-            at += t.bytes.len();
-        }
-        let mut header = serde_json::Value::Object(header).to_string();
-        while !header.len().is_multiple_of(8) {
-            header.push(' ');
-        }
-        let mut file = Vec::with_capacity(8 + header.len() + at);
-        file.extend((header.len() as u64).to_le_bytes());
-        file.extend(header.as_bytes());
-        for t in self.tensors.values() {
-            file.extend(&t.bytes);
-        }
-        std::fs::write(dir.join("model.safetensors"), file)
+        std::fs::write(dir.join("model.safetensors"), safetensors(&self.tensors))
     }
+
+    /// Writes a drafter of `dhp` from `seed` beside the checkpoint that [`write`](Synthetic::write) wrote to `dir`: its
+    /// mtp.safetensors, and the mtp_config of config.json.
+    pub fn write_draft(&self, dir: &Path, dhp: &DraftHp, seed: u64) -> std::io::Result<()> {
+        let mut dw = DraftWeights::random(dhp, self.hp.n_vocab_padded, seed);
+        let (mut t, hd) = (Tensors::new(), [dhp.head_dim]);
+        let n = [dhp.n_embd];
+        for (l, w) in dw.layers.iter_mut().enumerate() {
+            let p = |s: &str| format!("layers.{l}.{s}");
+            bf16s(&mut t, p("dflare_norm.weight"), &n, &mut w.mix_norm);
+            bf16s(&mut t, p("input_layernorm.weight"), &n, &mut w.attn_norm);
+            bf16s(&mut t, p("post_attention_layernorm.weight"), &n, &mut w.ffn_norm);
+            bf16s(&mut t, p("self_attn.q_norm.weight"), &hd, &mut w.q_norm);
+            bf16s(&mut t, p("self_attn.k_norm.weight"), &hd, &mut w.k_norm);
+            bf16s(&mut t, p("self_attn.k_norm_ctx.weight"), &hd, &mut w.k_ctx_norm);
+            let mats = [
+                ("q_proj", &mut w.wq),
+                ("k_proj", &mut w.wk),
+                ("v_proj", &mut w.wv),
+                ("k_proj_ctx", &mut w.wk_ctx),
+                ("v_proj_ctx", &mut w.wv_ctx),
+                ("o_proj", &mut w.wo),
+            ];
+            for (name, m) in mats {
+                dense(&mut t, p(&format!("self_attn.{name}.weight")), m);
+            }
+            for (name, m) in [("gate_proj", &mut w.gate), ("up_proj", &mut w.up), ("down_proj", &mut w.down)] {
+                dense(&mut t, p(&format!("mlp.{name}.weight")), m);
+            }
+        }
+        let mut fuse: Vec<f32> = dw.fuse.iter().flatten().copied().collect();
+        bf16s(&mut t, "fuse_weight".into(), &[dw.fuse.len(), dhp.targets.len()], &mut fuse);
+        bf16s(&mut t, "norm.weight".into(), &n, &mut dw.norm);
+        bf16s(&mut t, "mask_embed".into(), &n, &mut dw.mask);
+        bf16s(&mut t, "markov_head.dflare_norm.weight".into(), &n, &mut dw.markov_norm);
+        dense(&mut t, "markov_head.hidden_out.weight".into(), &mut dw.hidden_out);
+        bf16s(&mut t, "markov_head.hidden_out.bias".into(), &n, &mut dw.hidden_out_b);
+        dense(&mut t, "markov_head.markov_w1.weight".into(), &mut dw.w1);
+        dense(&mut t, "markov_head.rnn_proj.weight".into(), &mut dw.rnn);
+        bf16s(&mut t, "markov_head.rnn_proj.bias".into(), &[3 * dhp.rank], &mut dw.rnn_b);
+        let mut config = config(&self.hp);
+        let local: Vec<usize> = (0..dhp.local.len()).filter(|&l| dhp.local[l]).collect();
+        config["mtp_config"] = serde_json::json!({
+            "markov_head_type": "rnn_hidden",
+            "num_hidden_layers": dhp.local.len(),
+            "local_layer_ids": local,
+            "hidden_size": dhp.n_embd,
+            "num_attention_heads": dhp.n_head,
+            "num_key_value_heads": dhp.n_head_kv,
+            "head_dim": dhp.head_dim,
+            "intermediate_size": dhp.n_ff,
+            "rms_norm_eps": dhp.eps,
+            "rope_theta": dhp.theta,
+            "sliding_window_size": dhp.window,
+            "block_size": dhp.block,
+            "markov_rank": dhp.rank,
+            "target_layer_ids": dhp.targets,
+        });
+        std::fs::write(dir.join("config.json"), config.to_string())?;
+        std::fs::write(dir.join("mtp.safetensors"), safetensors(&t))
+    }
+}
+
+/// A drafter of a model of `hp` of the GPU's kernels' heads at small sizes: 2 kv heads of 3 queries each, of 128
+/// values; a window of 6 positions, and blocks of 8.
+pub fn draft_hp(hp: &Hp) -> DraftHp {
+    let visits = hp.schedule().len();
+    DraftHp {
+        n_embd: hp.n_embd,
+        n_head: 6,
+        n_head_kv: 2,
+        head_dim: 128,
+        n_ff: 256,
+        eps: 1e-6,
+        theta: 10000.0,
+        local: vec![true, false, true],
+        window: 6,
+        block: 8,
+        rank: 16,
+        targets: vec![1, visits / 2 + 1, visits],
+    }
+}
+
+/// The bytes of a safetensors file of `tensors`.
+fn safetensors(tensors: &Tensors) -> Vec<u8> {
+    let (mut header, mut at) = (serde_json::Map::new(), 0);
+    for (name, t) in tensors {
+        let range = [at, at + t.bytes.len()];
+        header.insert(name.clone(), serde_json::json!({ "dtype": t.dtype, "shape": t.shape, "data_offsets": range }));
+        at += t.bytes.len();
+    }
+    let mut header = serde_json::Value::Object(header).to_string();
+    while !header.len().is_multiple_of(8) {
+        header.push(' ');
+    }
+    let mut file = Vec::with_capacity(8 + header.len() + at);
+    file.extend((header.len() as u64).to_le_bytes());
+    file.extend(header.as_bytes());
+    for t in tensors.values() {
+        file.extend(&t.bytes);
+    }
+    file
 }
 
 /// The config.json of a model of `hp`.
@@ -388,6 +474,64 @@ mod tests {
         let differ = |(a, b): (&f32, &f32)| if (a - b).is_nan() { f32::INFINITY } else { (a - b).abs() };
         let worst = got.iter().zip(want).map(differ).fold(0.0, f32::max);
         (worst, want.iter().map(|w| w.abs()).fold(0.0, f32::max))
+    }
+
+    /// A drafter's cycles decode the tokens that greedy decoding does, whether the model takes all of a cycle's
+    /// guesses, some or none, and whatever calls come between them: the sequence and the rings go back to where the
+    /// tokens that the calls have taken leave them, and its checkpoint is where they were. It runs where a GPU is.
+    #[test]
+    fn a_drafters_cycles_decode_the_tokens_of_greedy_decoding() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::new(11);
+        let dir = Scratch::new("draft");
+        s.write(&dir.0).unwrap();
+        let dhp = draft_hp(&s.hp);
+        s.write_draft(&dir.0, &dhp, 5).unwrap();
+        let (prompt, count, guesses) = ([3, 17, 42, 3, 9, 49, 0, 21, 5, 5, 8], 64, 3);
+        let plain = Options { ctx: 128, nodes: Some(1), ..Options::default() };
+        let mut d = Engine::load(&dir.0, &plain).unwrap();
+        let mut want = vec![argmax(&d.feed(&prompt, &mut |_, _| {}).unwrap().0)];
+        for _ in 0..count {
+            want.push(d.decode_greedy(*want.last().unwrap()).unwrap());
+        }
+        drop(d);
+        let sequence = [&prompt[..], &want].concat();
+        let mut d = Engine::load(&dir.0, &Options { draft: guesses, ..plain }).unwrap();
+        d.feed(&prompt, &mut |_, _| {}).unwrap();
+        let (mut got, mut cycle) = (vec![want[0]], 0);
+        while got.len() <= count {
+            // Of each cycle, the drafter's guesses, all the model's, or all but one.
+            if let Some((at, picks)) = d.guesses() {
+                for (j, pick) in picks.iter_mut().enumerate() {
+                    let right = *sequence.get(at + 1 + j).unwrap_or(&0);
+                    *pick = match cycle % 3 {
+                        0 => *pick,
+                        2 if j == cycle / 3 % guesses => (right + 1) % 50,
+                        _ => right,
+                    };
+                }
+                cycle += 1;
+            }
+            if got.len() == 30 {
+                d.checkpoint().unwrap();
+            }
+            got.push(d.decode_greedy(*got.last().unwrap()).unwrap());
+        }
+        assert_eq!(got, want);
+        assert_eq!(d.tokens(), &sequence[..prompt.len() + count]);
+        let (cycles, kept) = d.cycles();
+        assert!(kept > cycles + count / 4, "{cycles} cycles kept {kept} tokens");
+        // Back at the checkpoint, the same tokens again, each in a cycle of the drafter's guesses.
+        d.back_to_checkpoint().unwrap();
+        let at = d.tokens().len() - prompt.len();
+        let mut again = vec![want[at]];
+        while again.len() < count - at {
+            again.push(d.decode_greedy(*again.last().unwrap()).unwrap());
+        }
+        assert_eq!(again, want[at..count]);
     }
 
     #[test]
@@ -565,6 +709,7 @@ mod tests {
             qkv: None,
             head: None,
             ring: None,
+            draft: 0,
         };
         let free = || cuda.memory().unwrap().0;
         let left = Engine::load(&dir.0, &options(Some(0), 0)).map(|_engine| free()).unwrap();
