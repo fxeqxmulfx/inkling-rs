@@ -22,8 +22,8 @@ fn rate((chosen0, held0): (u64, u64), (chosen, held): (u64, u64)) -> f64 {
 
 fn main() -> Result<(), String> {
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--slots N] \
-                 [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N]";
+    let usage = "usage: ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--long N] \
+                 [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N]";
     let dir = Path::new(a.get(1).ok_or(usage)?);
     let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1));
     let num = |k: &str| flag(k).map(|v| v.parse::<usize>().map_err(|_| format!("{k} {v}: not a number"))).transpose();
@@ -38,8 +38,8 @@ fn main() -> Result<(), String> {
     let d = Options::default();
     let ctx = num("--ctx")?.unwrap_or((prompt.len() + n_gen + 1024).max(d.ctx));
     let (nodes, slots, batch, head) = (num("--nodes")?, num("--slots")?, num("--batch")?, num("--head")?);
-    let (outputs, qkv, ring) = (num("--outputs")?, num("--qkv")?, num("--ring")?);
-    let options = Options { ctx, nodes, slots, batch, reserve: d.reserve, outputs, qkv, head, ring };
+    let (outputs, qkv, ring, long) = (num("--outputs")?, num("--qkv")?, num("--ring")?, num("--long")?);
+    let options = Options { ctx, nodes, slots, batch, long, reserve: d.reserve, outputs, qkv, head, ring };
     let t0 = Instant::now();
     let mut e = Engine::load(dir, &options)?;
     let (loaded, slots, ctx) = (t0.elapsed().as_secs_f64(), e.slots(), e.n_ctx());

@@ -530,6 +530,7 @@ mod tests {
             reserve: Some(reserve),
             slots,
             batch: Some(512),
+            long: None,
             outputs: None,
             qkv: None,
             head: None,
@@ -634,6 +635,35 @@ mod tests {
         // 3 batches of the prompt, and one of 2 tokens, each of 8 experts of each layer the tokens visit.
         let streamed = stream.borrow().streamed;
         assert!(streamed >= 4 * 8 * s.hp.n_phys, "{streamed} experts streamed");
+    }
+
+    /// A prompt of more than [`LONG`](crate::engine::LONG) batches is taken in steps of the most tokens of a long one,
+    /// with memory that the cache of experts gives back, and the sliding windows' rings made again for them, of more
+    /// rows, and back, with the window's positions where they go: the logits are the reference's, as close as
+    /// [`PROMPT`] says, of the prompt, of a token decoded after it, of a few tokens more in steps of a batch, and of a
+    /// long run of them after those, in steps of fewer. It runs where a GPU is.
+    #[test]
+    fn a_long_prompt_in_steps_of_more_tokens_gives_the_references_logits() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(5);
+        let dir = Scratch::new("long");
+        s.write(&dir.0).unwrap();
+        let tokens: Vec<u32> = (0..1000).map(|i| (i * 11 % 50) as u32).collect();
+        let fed = |d: &mut dyn Decoder, n: usize| d.feed(&tokens[..n], &mut |_, _| {}).unwrap().0;
+        let script = |d: &mut dyn Decoder| [fed(d, 600), d.decode(7).unwrap(), fed(d, 700), fed(d, 1000)];
+        let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 1024));
+        let options = Options { ctx: 1024, nodes: Some(2), batch: Some(64), long: Some(512), ..Options::default() };
+        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        let steps = [600, 100, 300].map(|len| engine.long(len).unwrap());
+        assert_eq!(steps, [512, 64, 304], "the most tokens of a step");
+        let got = script(&mut engine);
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            let (worst, most) = apart(got, want);
+            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
+        }
     }
 
     /// The experts that the routing chooses come into the cache, which holds others at first, in rounds as tokens are

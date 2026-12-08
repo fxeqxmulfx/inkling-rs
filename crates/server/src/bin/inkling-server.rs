@@ -28,8 +28,8 @@ fn arg(a: &[String], k: &str) -> Option<String> {
 
 fn main() -> Result<(), String> {
     let a: Vec<String> = std::env::args().collect();
-    let usage =
-        "usage: inkling-server <checkpoint dir> [--host H] [--port P] [--ctx N] [--nodes N] [--slots N] [--batch N]";
+    let usage = "usage: inkling-server <checkpoint dir> [--host H] [--port P] [--ctx N] [--nodes N] [--slots N] \
+         [--batch N] [--long N]";
     let model = a.get(1).ok_or(usage)?.clone();
     let host = arg(&a, "--host").unwrap_or("127.0.0.1".into());
     let port = arg(&a, "--port").unwrap_or("8080".into());
@@ -49,6 +49,7 @@ fn main() -> Result<(), String> {
         slots: given("--slots")?,
         reserve: given("--reserve")?.map(|mib| mib << 20),
         batch: given("--batch")?,
+        long: given("--long")?,
         outputs: None,
         qkv: None,
         head: None,

@@ -209,6 +209,14 @@ impl Cached {
         swaps(&self.order[..self.slots], &self.order[self.slots..], uses, most)
     }
 
+    /// Puts the experts that it does not hold in the order of their `uses`, the most used first, which
+    /// [`grow`](Cached::grow) takes them in.
+    pub fn prefer(&mut self, uses: &[u32; EXPERTS]) {
+        if let Some(others) = self.order.get_mut(self.slots..) {
+            others.sort_by_key(|&e| Reverse(uses[e]));
+        }
+    }
+
     /// Gives slots back, so that it holds the first `slots` of its order.
     pub fn shrink(&mut self, hp: &Hp, slots: usize) -> Result<()> {
         if slots >= self.slots {
@@ -301,38 +309,24 @@ fn put<T: Plain>(
     cuda.copy(&mut to, &stage.part(from).ok_or("a stage too small")?).map_err(text)
 }
 
-/// Puts in each layer's cache the experts that `swaps` gives it, `(out, e)` each: expert `e`, which it does not hold, in
-/// the slot of expert `out`, which it holds. Of each [`STAGED`] of them, threads read the checkpoint's codes and scales
-/// at once into `stage`, a thread for each matrix, and the GPU then copies them from there into the slots, as the next
-/// are read where the host has waited for it. The threads are a grid of kernite-cpu's on no CPU in particular, which
-/// leaves the calling thread on all the CPUs it may run on.
-pub fn swap(
+/// Writes each of `coming`, `(i, e, slot)`, expert `e` of layer `i`, to its slot of the layer's cache of `cached`. Of
+/// each [`STAGED`] of them, threads read the checkpoint's codes and scales at once into `stage`, a thread for each
+/// matrix, and the GPU then copies them from there into the slots, as the next are read where the host has waited for
+/// it. The threads are a grid of kernite-cpu's on no CPU in particular, which leaves the calling thread on all the CPUs
+/// it may run on.
+fn load<C: std::ops::DerefMut<Target = Cached>>(
     cuda: &Cuda,
     ck: &Checkpoint,
     hp: &Hp,
-    cached: &[RefCell<Cached>],
-    swaps: &[Vec<(usize, usize)>],
+    cached: &mut [C],
+    coming: &[(usize, usize, usize)],
     stage: &mut Stage,
 ) -> Result<()> {
-    // The slot that each takes, and its place in the order.
-    let mut slots = vec![];
-    for (i, (c, swaps)) in cached.iter().zip(swaps).enumerate() {
-        let c = c.borrow();
-        for &(out, e) in swaps {
-            let slot = c.held.get(out) as usize;
-            let at = c.order.iter().position(|&x| x == e);
-            let Some(at) = at.filter(|&at| at >= c.slots && slot < c.slots) else {
-                return Err(format!(
-                    "expert {e} put in the place of {out}: the cache holds the first, or not the second"
-                ));
-            };
-            slots.push((i, c.format, out, e, slot, at));
-        }
-    }
-    for chunk in slots.chunks(STAGED) {
+    for chunk in coming.chunks(STAGED) {
         // Where each matrix goes, in the stage and in the cache.
         let (mut coming, mut cursors) = (vec![], [0; 3]);
-        for &(i, format, _, e, slot, _) in chunk {
+        for &(i, e, slot) in chunk {
+            let format = cached.get(i).ok_or("a layer past the caches")?.format;
             for (m, [words, scales]) in each(hp, format).into_iter().enumerate() {
                 let kind = if format == Format::Nvfp4 { 1 } else { 2 };
                 let (w, s) = (cursors[0], cursors[kind]);
@@ -369,8 +363,7 @@ pub fn swap(
             failed.into_inner().unwrap_or_else(PoisonError::into_inner)?;
         }
         for x in &coming {
-            let mut c = cached.get(x.i).ok_or("a layer past the caches")?.borrow_mut();
-            let c = &mut *c;
+            let c = &mut **cached.get_mut(x.i).ok_or("a layer past the caches")?;
             let (slot, [words_each, scales_each]) = (x.slot, c.each(hp).get(x.m).copied().ok_or("a matrix past two")?);
             let (w, s) = (slot * words_each..(slot + 1) * words_each, slot * scales_each..(slot + 1) * scales_each);
             match if x.m == 0 { &mut c.gate_up } else { &mut c.down } {
@@ -385,7 +378,73 @@ pub fn swap(
             }
         }
     }
-    for (i, _, out, e, slot, at) in slots {
+    Ok(())
+}
+
+/// Has each layer's cache of `cached` take as many slots as `slots` gives it, given the cache, once those before it
+/// have taken theirs: the experts of its order that it did not hold, which [`load`] reads into `stage` as swaps do.
+pub fn grow(
+    cuda: &Cuda,
+    ck: &Checkpoint,
+    hp: &Hp,
+    cached: &mut [&mut Cached],
+    stage: &mut Stage,
+    slots: &mut dyn FnMut(usize, &Cached) -> Result<usize>,
+) -> Result<()> {
+    let (mut coming, mut was) = (vec![], vec![]);
+    for (i, c) in cached.iter_mut().enumerate() {
+        let slots = slots(i, c)?.min(EXPERTS);
+        was.push(c.slots);
+        if slots > c.slots {
+            let [gu, d] = c.each(hp);
+            c.gate_up.resize(slots, gu)?;
+            c.down.resize(slots, d)?;
+            coming.extend((c.slots..slots).filter_map(|slot| Some((i, *c.order.get(slot)?, slot))));
+        }
+    }
+    load(cuda, ck, hp, cached, &coming, stage)?;
+    for &(i, e, slot) in &coming {
+        let c = cached.get_mut(i).ok_or("a layer past the caches")?;
+        c.held.set(e, slot as u32);
+        c.slots = c.slots.max(slot + 1);
+    }
+    for (c, was) in cached.iter_mut().zip(was) {
+        if c.slots > was {
+            c.table.write(&c.held.all()).map_err(text)?;
+        }
+    }
+    cuda.sync().map_err(text)
+}
+
+/// Puts in each layer's cache the experts that `swaps` gives it, `(out, e)` each: expert `e`, which it does not hold,
+/// in the slot of expert `out`, which it holds, as [`load`] reads them into `stage`.
+pub fn swap(
+    cuda: &Cuda,
+    ck: &Checkpoint,
+    hp: &Hp,
+    cached: &[RefCell<Cached>],
+    swaps: &[Vec<(usize, usize)>],
+    stage: &mut Stage,
+) -> Result<()> {
+    // The slot that each takes, and its place in the order.
+    let mut slots = vec![];
+    for (i, (c, swaps)) in cached.iter().zip(swaps).enumerate() {
+        let c = c.borrow();
+        for &(out, e) in swaps {
+            let slot = c.held.get(out) as usize;
+            let at = c.order.iter().position(|&x| x == e);
+            let Some(at) = at.filter(|&at| at >= c.slots && slot < c.slots) else {
+                return Err(format!(
+                    "expert {e} put in the place of {out}: the cache holds the first, or not the second"
+                ));
+            };
+            slots.push((i, out, e, slot, at));
+        }
+    }
+    let mut held: Vec<_> = cached.iter().map(RefCell::borrow_mut).collect();
+    load(cuda, ck, hp, &mut held, &slots.iter().map(|&(i, _, e, slot, _)| (i, e, slot)).collect::<Vec<_>>(), stage)?;
+    drop(held);
+    for (i, out, e, slot, at) in slots {
         let mut c = cached.get(i).ok_or("a layer past the caches")?.borrow_mut();
         // The expert of a slot is the one at its place in the order.
         c.order.swap(slot, at);

@@ -329,6 +329,12 @@ pub fn full_rows(len: usize, ctx: usize) -> usize {
     (len + 16).next_multiple_of(1024).min((ctx + 16).next_multiple_of(1024))
 }
 
+/// The rows of a sliding window's ring of `hp`, of steps of `batch` tokens at most: its window and the tokens of a
+/// batch's step, or of a branch, the more.
+fn ring(hp: &Hp, batch: usize) -> usize {
+    hp.n_swa + T_MAX.max(batch)
+}
+
 /// The caches of K and V of each slot, `[rows][1024]` each, f16: a sliding window's hold its window, and a branch's
 /// tokens after it, or a batch's, the more; a full-attention slot's the sequence, as [`full_rows`] gives them, a
 /// multiple of 1024 rows, 2 MiB, which the GPU's memory is taken in. The windows' are parts of two buffers, of K and of
@@ -368,6 +374,37 @@ impl Kv {
             At::Window(row) => Ok((self.windows.each_ref(), row * KV..(row + rows) * KV)),
             At::Full(j) => Ok((self.fulls.get(j).ok_or("a slot past the caches")?.each_ref(), 0..rows * KV)),
         }
+    }
+
+    /// Makes each sliding window's ring one of `cap` rows, by `cuda`, where it is not, with the `window` positions
+    /// before `pos` in the rows they are at in the new, those that the tokens after read, and the others zero. A ring
+    /// of `cap` rows has position `p` at row `cap - 1 - p % cap`, so the positions go in runs that neither ring wraps
+    /// within.
+    fn rewindow(&mut self, cuda: &Cuda, cap: usize, pos: usize, window: usize) -> Result<()> {
+        let windows: Vec<usize> = (0..self.at.len()).filter(|&il| matches!(self.at[il], At::Window(_))).collect();
+        let Some(&old) = windows.first().map(|&il| &self.rows[il]).filter(|&&old| old != cap) else {
+            return Ok(());
+        };
+        for buffer in &mut self.windows {
+            let (mut new, buffer) = (cuda.alloc::<u16>(windows.len() * cap * KV).map_err(text)?, buffer.get_mut());
+            for (k, &il) in windows.iter().enumerate() {
+                let At::Window(from) = self.at[il] else { continue };
+                let mut a = pos.saturating_sub(window);
+                while a < pos {
+                    let b = pos.min(a + old - a % old).min(a + cap - a % cap);
+                    let (was, to) = (from + old - 1 - (b - 1) % old, k * cap + cap - 1 - (b - 1) % cap);
+                    let to = new.part_mut(to * KV..(to + b - a) * KV).ok_or("rows past the new ring")?;
+                    let from = buffer.part(was * KV..(was + b - a) * KV).ok_or("rows past the ring")?;
+                    cuda.copy(&mut { to }, &from).map_err(text)?;
+                    a = b;
+                }
+            }
+            *buffer = new;
+        }
+        for (k, &il) in windows.iter().enumerate() {
+            (self.rows[il], self.at[il]) = (cap, At::Window(k * cap));
+        }
+        Ok(())
     }
 
     /// Makes each cache of full attention one of `rows` rows, by `cuda`, with its first `used` positions in the rows
@@ -427,8 +464,10 @@ macro_rules! copy {
 /// The step's memory, of a step of a batch's most tokens: the GPU's buffers, and what the host has. Of a step of fewer,
 /// the first rows.
 pub struct Memory {
-    /// The most tokens of a step.
+    /// The most tokens of a step, which the sliding windows' rings have room for after their window.
     batch: usize,
+    /// The most tokens of a step of any batch that the memory is made for again.
+    most: usize,
     stack: Mem<Buffer<f32>>,
     prelude: Mem<Buffer<f32>>,
     bank: Mem<Buffer<f32>>,
@@ -561,9 +600,54 @@ fn common<T: Plain + 'static>(g: &mut Graph<'static>, cuda: &Cuda, len: usize) -
     g.memory(Box::new(Common::<T>::new(Some(cuda), len.max(1)).map_err(text)?)).map_err(text)
 }
 
+/// What sizes the GPU's memory of a batch: [`Memory::batched`] gives it each buffer whose elements a batch's tokens
+/// count, with as many as a batch has.
+trait Size {
+    /// A buffer, all zero.
+    fn gpu<T: Plain + 'static>(&mut self, x: &mut Mem<Buffer<T>>, len: usize) -> Result<()>;
+    /// A buffer of `values`.
+    fn values(&mut self, x: &mut Mem<Buffer<f32>>, values: &[f32]) -> Result<()>;
+}
+
+/// Counts the bytes of the GPU's memory of a batch, of each buffer in whole granules of `granule`.
+struct Count {
+    bytes: usize,
+    granule: usize,
+}
+
+impl Size for Count {
+    fn gpu<T: Plain + 'static>(&mut self, _: &mut Mem<Buffer<T>>, len: usize) -> Result<()> {
+        self.bytes += (len.max(1) * size_of::<T>()).next_multiple_of(self.granule);
+        Ok(())
+    }
+
+    fn values(&mut self, _: &mut Mem<Buffer<f32>>, values: &[f32]) -> Result<()> {
+        self.bytes += (values.len().max(1) * size_of::<f32>()).next_multiple_of(self.granule);
+        Ok(())
+    }
+}
+
+/// Makes the memory of a batch in `g`, by `cuda`, in the place of each memory there was.
+struct Make<'a> {
+    g: &'a mut Graph<'static>,
+    cuda: &'a Cuda,
+}
+
+impl Size for Make<'_> {
+    fn gpu<T: Plain + 'static>(&mut self, x: &mut Mem<Buffer<T>>, len: usize) -> Result<()> {
+        self.g.replace(x, Box::new(self.cuda.alloc::<T>(len.max(1)).map_err(text)?)).map_err(text)
+    }
+
+    fn values(&mut self, x: &mut Mem<Buffer<f32>>, values: &[f32]) -> Result<()> {
+        self.g.replace(x, Box::new(self.cuda.upload(values).map_err(text)?)).map_err(text)
+    }
+}
+
 impl Memory {
     /// The memory of steps of `batch` tokens at most, in `g`, for a model of `hp` and `w`, sequences of `ctx` tokens at
-    /// most, and `nodes` nodes.
+    /// most, and `nodes` nodes; whose GPU's buffers [`rebatch`](Memory::rebatch) makes again for batches of `most`
+    /// tokens at most, and the rest of which has room for those.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         g: &mut Graph<'static>,
         hp: &Hp,
@@ -571,13 +655,16 @@ impl Memory {
         w: &Weights,
         ctx: usize,
         nodes: usize,
-        batch: usize,
+        (batch, most): (usize, usize),
     ) -> Result<Memory> {
-        let (n, nff, nh, b) = (hp.n_embd, hp.n_ff_exp, HEADS * HEAD, batch);
-        if b == 0 || !b.is_multiple_of(16) || b > w.pad {
-            return Err(format!("batches of {b} tokens; the engine takes a multiple of 16, {} at most", w.pad));
+        let n = hp.n_embd;
+        let sixteens = |b: usize| b > 0 && b.is_multiple_of(16);
+        if batch > most || !sixteens(batch) || !sixteens(most) || most > w.pad {
+            return Err(format!(
+                "batches of {batch} to {most} tokens; the engine takes multiples of 16, {} at most",
+                w.pad
+            ));
         }
-        let (_, rows, _) = visits(hp)?;
         let f = |g: &mut Graph<'static>, len: usize| buffer::<f32>(g, cuda, len);
         let slots = hp.n_slots();
         let swa_of = |il: usize| {
@@ -590,20 +677,22 @@ impl Memory {
         let holds = cuda.memory().map_err(text)?.0 / (2 * full_slots.max(1) * KV * size_of::<u16>());
         let ctx = ctx.min(holds);
         let (mut swa, mut fulls, mut rows_of, mut at, mut full) = (vec![], vec![], vec![], vec![], vec![]);
-        let (window, mut chunks) = (hp.n_swa + T_MAX.max(b), 1);
+        // A window's ring has room for a batch's tokens after the window, and the partials of a token for those of the
+        // largest batch's.
+        let (window, mut chunks) = (ring(hp, batch), 1);
         for il in 0..slots {
             let (rows, most) = match swa_of(il) {
                 true => {
                     at.push(At::Window(swa.len() * window));
                     swa.push(il);
-                    (window, window)
+                    (window, ring(hp, most))
                 }
                 false => {
-                    let cache = || cuda.alloc::<u16>(full_rows(b, ctx) * KV).map(RefCell::new).map_err(text);
+                    let cache = || cuda.alloc::<u16>(full_rows(batch, ctx) * KV).map(RefCell::new).map_err(text);
                     at.push(At::Full(fulls.len()));
                     fulls.push([cache()?, cache()?]);
                     full.push(il);
-                    (full_rows(b, ctx), ctx + 16)
+                    (full_rows(batch, ctx), ctx + 16)
                 }
             };
             rows_of.push(rows);
@@ -612,54 +701,53 @@ impl Memory {
         let windows = || cuda.alloc::<u16>(swa.len() * window * KV).map(RefCell::new).map_err(text);
         let kv = Kv { windows: [windows()?, windows()?], fulls, rows: rows_of, at, full };
         let extent = w.layers.iter().map(|l| l.extent).max().unwrap_or(1);
+        let (nh, b) = (HEADS * HEAD, most);
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
-        let pairs = 32 * most_items(b);
-        let (values, of) = match cfg!(feature = "blackwell") {
-            true => ((b * n).max(pairs.max(USED) * nff), b.max(pairs.max(USED))),
-            false => (64, 1),
-        };
-        Ok(Memory {
-            batch: b,
-            stack: f(g, rows * b * n)?,
-            prelude: f(g, b * n)?,
-            bank: f(g, rows * b * n)?,
-            ins: f(g, 3 * b * n)?,
-            ctl: f(g, 4 * b * n)?,
-            both: f(g, b * 2 * n)?,
-            gates: f(g, b.max(3) * GATES)?,
-            msgs: f(g, 4 * b * n)?,
-            normed: f(g, 3 * b * n)?,
-            qproj: f(g, (b * qrows).max(w.layers.iter().map(|l| l.qkv.rows).max().unwrap_or(0)))?,
-            kproj: f(g, (b + 4) * kvrows)?,
-            vproj: f(g, (b + 4) * kvrows)?,
-            taus: f(g, b)?,
-            ones: g.memory(Box::new(cuda.upload(&vec![1.0f32; b]).map_err(text)?)).map_err(text)?,
-            q: f(g, b * nh)?,
-            r: f(g, b * HEADS * REL)?,
+        // The GPU's buffers of a batch, which `rebatch` makes for steps of `batch` tokens.
+        let (gf, gu) = (|g: &mut Graph<'static>| f(g, 1), |g: &mut Graph<'static>| buffer::<u32>(g, cuda, 1));
+        let mut memory = Memory {
+            batch: 0,
+            most,
+            stack: gf(g)?,
+            prelude: gf(g)?,
+            bank: gf(g)?,
+            ins: gf(g)?,
+            ctl: gf(g)?,
+            both: gf(g)?,
+            gates: gf(g)?,
+            msgs: gf(g)?,
+            normed: gf(g)?,
+            qproj: gf(g)?,
+            kproj: gf(g)?,
+            vproj: gf(g)?,
+            taus: gf(g)?,
+            ones: gf(g)?,
+            q: gf(g)?,
+            r: gf(g)?,
             bias: f(g, extent * HEADS)?,
             acc: [f(g, (nodes + chunks) * KV)?, f(g, (nodes + chunks) * KV)?, f(g, (nodes + chunks) * KV)?],
             ml: f(g, (nodes + chunks) * KV)?,
-            att: f(g, b * nh)?,
-            a: f(g, (b + 3) * n)?,
-            ffn: f(g, b * n)?,
-            xn: f(g, b * n)?,
-            xw: f(g, b * n)?,
-            logits_r: f(g, b * hp.n_expert)?,
-            ids: buffer(g, cuda, b * USED)?,
-            wts: f(g, b * USED)?,
-            act: f(g, pairs.max(USED) * nff)?,
-            y: f(g, pairs.max(USED) * n)?,
-            terms: (buffer(g, cuda, values / 4)?, buffer(g, cuda, values / 32)?, f(g, of)?),
-            items: buffer(g, cuda, 2 * most_items(b))?,
-            toks: buffer(g, cuda, pairs)?,
-            rows: buffer(g, cuda, b * USED)?,
+            att: gf(g)?,
+            a: gf(g)?,
+            ffn: gf(g)?,
+            xn: gf(g)?,
+            xw: gf(g)?,
+            logits_r: gf(g)?,
+            ids: gu(g)?,
+            wts: gf(g)?,
+            act: gf(g)?,
+            y: gf(g)?,
+            terms: (gu(g)?, gu(g)?, gf(g)?),
+            items: gu(g)?,
+            toks: gu(g)?,
+            rows: gu(g)?,
             items_host: common(g, cuda, 2 * most_items(b))?,
-            toks_host: common(g, cuda, pairs)?,
+            toks_host: common(g, cuda, 32 * most_items(b))?,
             rows_host: common(g, cuda, b * USED)?,
             count: g.memory(vec![0u32; 1 + crate::shape::EXPERTS]).map_err(text)?,
             stream_of: g.memory(vec![NONE; crate::shape::EXPERTS]).map_err(text)?,
-            out: f(g, b * n)?,
+            out: gf(g)?,
             logits: f(g, hp.n_vocab_padded)?,
             kv: Rc::new(kv),
             rings_k: f(g, slots * KV * 4)?,
@@ -689,7 +777,101 @@ impl Memory {
             best_host: common(g, cuda, 1)?,
             rooms: (0..nodes).map(|_| Arc::default()).collect(),
             far: None,
-        })
+        };
+        memory.batched(&mut Make { g, cuda }, hp, w, batch)?;
+        memory.batch = batch;
+        Ok(memory)
+    }
+
+    /// Gives `size` each of the GPU's buffers whose elements the tokens of a batch count, with as many as a batch of
+    /// `b` has, for a model of `hp` and `w`.
+    fn batched(&mut self, size: &mut impl Size, hp: &Hp, w: &Weights, b: usize) -> Result<()> {
+        let (n, nff, nh) = (hp.n_embd, hp.n_ff_exp, HEADS * HEAD);
+        let (_, rows, _) = visits(hp)?;
+        let qrows = w.layers.first().map_or(1, |l| l.q.rows);
+        let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
+        let qkv = w.layers.iter().map(|l| l.qkv.rows).max().unwrap_or(0);
+        let pairs = 32 * most_items(b);
+        let (values, of) = match cfg!(feature = "blackwell") {
+            true => ((b * n).max(pairs.max(USED) * nff), b.max(pairs.max(USED))),
+            false => (64, 1),
+        };
+        let floats = [
+            (&mut self.stack, rows * b * n),
+            (&mut self.prelude, b * n),
+            (&mut self.bank, rows * b * n),
+            (&mut self.ins, 3 * b * n),
+            (&mut self.ctl, 4 * b * n),
+            (&mut self.both, b * 2 * n),
+            (&mut self.gates, b.max(3) * GATES),
+            (&mut self.msgs, 4 * b * n),
+            (&mut self.normed, 3 * b * n),
+            (&mut self.qproj, (b * qrows).max(qkv)),
+            (&mut self.kproj, (b + 4) * kvrows),
+            (&mut self.vproj, (b + 4) * kvrows),
+            (&mut self.taus, b),
+            (&mut self.q, b * nh),
+            (&mut self.r, b * HEADS * REL),
+            (&mut self.att, b * nh),
+            (&mut self.a, (b + 3) * n),
+            (&mut self.ffn, b * n),
+            (&mut self.xn, b * n),
+            (&mut self.xw, b * n),
+            (&mut self.logits_r, b * hp.n_expert),
+            (&mut self.wts, b * USED),
+            (&mut self.act, pairs.max(USED) * nff),
+            (&mut self.y, pairs.max(USED) * n),
+            (&mut self.terms.2, of),
+            (&mut self.out, b * n),
+        ];
+        for (x, len) in floats {
+            size.gpu(x, len)?;
+        }
+        let words = [
+            (&mut self.ids, b * USED),
+            (&mut self.terms.0, values / 4),
+            (&mut self.terms.1, values / 32),
+            (&mut self.items, 2 * most_items(b)),
+            (&mut self.toks, pairs),
+            (&mut self.rows, b * USED),
+        ];
+        for (x, len) in words {
+            size.gpu(x, len)?;
+        }
+        size.values(&mut self.ones, &vec![1.0; b])
+    }
+
+    /// Makes the memory again for steps of `b` tokens at most, of the model of `hp` and `w`, in `g`, by `cuda`, after
+    /// `pos` positions of a sequence: a multiple of 16, as many as the memory was made for at most. It drops the
+    /// graph's calls, which reach the memory there was.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebatch(
+        &mut self,
+        g: &mut Graph<'static>,
+        cuda: &Cuda,
+        hp: &Hp,
+        w: &Weights,
+        b: usize,
+        pos: usize,
+    ) -> Result<()> {
+        if b == 0 || !b.is_multiple_of(16) || b > self.most || self.far.is_some() && b != self.batch {
+            return Err(format!("batches of {b} tokens; the memory was made for {} at most", self.most));
+        }
+        g.clear();
+        let kv = Rc::get_mut(&mut self.kv).ok_or("the graph has calls that hold the caches of K and V")?;
+        kv.rewindow(cuda, ring(hp, b), pos, hp.n_swa)?;
+        self.batched(&mut Make { g, cuda }, hp, w, b)?;
+        self.batch = b;
+        Ok(())
+    }
+
+    /// The bytes of the GPU's memory of a batch of `b` tokens, of the model of `hp` and `w`, of each buffer in whole
+    /// granules of `granule`: its buffers, and the sliding windows' rings.
+    pub fn bytes(&mut self, hp: &Hp, w: &Weights, b: usize, granule: usize) -> Result<usize> {
+        let mut count = Count { bytes: 0, granule };
+        self.batched(&mut count, hp, w, b)?;
+        let rings = (self.swa.len() * ring(hp, b) * KV * size_of::<u16>()).next_multiple_of(granule);
+        Ok(count.bytes + 2 * rings)
     }
 
     /// Makes the nodes hold the positions of the slots of full attention of sequences of `ctx` at most, in `g`, by
@@ -719,6 +901,11 @@ impl Memory {
     /// The most tokens of a step.
     pub fn batch(&self) -> usize {
         self.batch
+    }
+
+    /// The most tokens of a step of any batch that [`rebatch`](Memory::rebatch) makes the memory for.
+    pub fn most(&self) -> usize {
+        self.most
     }
 
     /// The rows of each cache of full attention, where there is one: the sequence it holds, and the 16 positions after
@@ -1747,7 +1934,9 @@ impl Memory {
             },
         );
         let c = given.cuda.clone();
-        let from = (m.items_host.part(..), m.toks_host.part(..), m.rows_host.part(..t * USED));
+        // The host's have room for the items of any batch, and the GPU's for those of this one.
+        let (ni, nt) = (m.items.len(), m.toks.len());
+        let from = (m.items_host.part(..ni), m.toks_host.part(..nt), m.rows_host.part(..t * USED));
         let to = (m.items.part_mut(..), m.toks.part_mut(..), m.rows.part_mut(..t * USED));
         gpu.call(g, (from, to), move |((items, toks, rows), (mut i, mut tk, mut r))| -> Done {
             c.copy(&mut i, &items)?;
@@ -2340,5 +2529,41 @@ mod tests {
         }
         // No room for the items: an error.
         assert!(group(&ids, &held, (&mut items[..2], &mut toks, &mut rows), &mut vec![], 0).is_err());
+    }
+
+    /// A sliding window's ring made again of another size has the window's positions before the sequence's end at the
+    /// rows of the new ring that they go to, `cap - 1 - p % cap`, where either ring wraps, and nothing else; and the
+    /// other windows', after it. It runs where a GPU is.
+    #[test]
+    fn a_ring_made_again_has_the_windows_positions_at_their_rows_in_the_new() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the ring is not made");
+            return;
+        };
+        // What row `p` of window `k` holds, of K and of V: a number for each.
+        let value = |k: usize, p: usize, v: usize| (1 + p + 100 * k + 1000 * v) as u16;
+        let window = 5;
+        for (old, cap, pos) in [(8, 12, 30usize), (12, 8, 30), (8, 12, 3), (12, 8, 11), (8, 12, 0), (8, 8, 21)] {
+            let rings = |cap: usize, v: usize| {
+                let mut rows = vec![0u16; 2 * cap * KV];
+                for k in 0..2 {
+                    for p in pos.saturating_sub(window)..pos {
+                        let row = k * cap + cap - 1 - p % cap;
+                        rows[row * KV..(row + 1) * KV].fill(value(k, p, v));
+                    }
+                }
+                rows
+            };
+            let upload = |v| RefCell::new(cuda.upload(&rings(old, v)).unwrap());
+            let at = vec![At::Window(0), At::Full(0), At::Window(old)];
+            let mut kv =
+                Kv { windows: [upload(0), upload(1)], fulls: vec![], rows: vec![old, 64, old], at, full: vec![1] };
+            kv.rewindow(&cuda, cap, pos, window).unwrap();
+            for (v, buffer) in kv.windows.iter().enumerate() {
+                assert_eq!(buffer.borrow().read().unwrap(), rings(cap, v), "{old} rows to {cap} at {pos}");
+            }
+            assert_eq!(kv.rows, [cap, 64, cap]);
+            assert!(matches!(kv.at[..], [At::Window(0), At::Full(0), At::Window(row)] if row == cap));
+        }
     }
 }

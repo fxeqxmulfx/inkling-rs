@@ -51,10 +51,11 @@ was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the limit
 on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below).
 
 The server's engine flags: `--ctx N` the longest sequence (16384), or the longest whose caches the GPU's memory holds
-where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the machine's); `--batch N` the most tokens
-of a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 from 3 GiB, else 256);
-`--reserve MiB` the GPU's memory that the caches leave free (a 32nd of it, 64 to 512); `--slots N` the most
-experts of a layer the cache holds.
+where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the machine's); `--batch N` the most tokens of
+a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 from 3 GiB, else 256); `--long N` the
+most of a prompt of more than 4 batches, with memory the cache of experts gives back until it ends (`--batch`'s where
+that is given, else 2048 from 12 GiB, 4096 from 3 GiB, a batch's under that); `--reserve MiB` the GPU's memory that the
+caches leave free (a 32nd of it, 64 to 512); `--slots N` the most experts of a layer the cache holds.
 
 ## API
 
@@ -175,14 +176,22 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   runs the round before. The nodes' memory is page-locked once before it is written, as the system would otherwise
   move pages that it holds for movable memory off their node as it locks them. On this PC's RTX 5070 Ti, held to 1800
   MiB free, a 2K prompt reads at 226 t/s (75 without), and a 4K one at 223 with a batch of 256; with all its memory,
-  an 8K one at 1511 (925 without), and a 16K one at 1470.
+  in steps of 512, an 8K one at 1511 (925 without), and a 16K one at 1470.
+- Long prompts: a prompt of more than 4 batches takes steps of more tokens, by `--long`, with memory that the cache of
+  experts gives back, each layer's least used experts, and the sliding windows' rings made again for them, each window's
+  positions copied to the rows they go to; as the prompt ends, the cache takes back as many, the most used first, read
+  from the checkpoint as swaps are, and swaps as many more as the steps of a batch would have. A larger step gives each
+  expert more tokens, and does the work that does not grow with them fewer times. On this PC's RTX 5070 Ti, a 4K prompt
+  reads at 1625 t/s (1414 in steps of 512), an 8K one at 1819 (1498), a 16K one at 1872 (1485) and a 32K one at 1808
+  (1326), and the tokens after decode as fast; held to 7000 MiB free, an 8K one at 1300 (656), and to 3500 MiB, at 474
+  (462).
 - The CPU's experts: each NUMA node holds, in its own memory, a range of each expert's pairs of gate and up rows, whole
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
   exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its
   pairs of every expert of a token that the GPU does not, so the nodes' work is even, and their parts add up.
-- The caches of K and V, f16: of each sliding window, its 1024 rows and the 256 of a branch or a batch past them, the
-  windows' all in one buffer of K and one of V, as the driver takes the GPU's memory in 2 MiB granules; of each slot of
-  full attention, the sequence's rows in a multiple of 1024, which grow with it.
+- The caches of K and V, f16: of each sliding window, its 1024 rows and the 256 of a branch or a step's tokens past
+  them, the more, the windows' all in one buffer of K and one of V, as the driver takes the GPU's memory in 2 MiB
+  granules; of each slot of full attention, the sequence's rows in a multiple of 1024, which grow with it.
 - The attention's projections and the vocabulary head: where the GPU's memory has no room for them beside the caches
   of K and V of 8192 tokens (or of a shorter `--ctx`), the GPU holds the projections of the layers a token visits the
   most first (the loop's three times, the others once), of each its output projection before its q, k and v, of more
@@ -226,7 +235,7 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 whose logits the engine gives as the reference does, decoded and prefilled, with its experts on the GPU, on the nodes
 and on both, as its caches of full attention grow and shrink, and as the nodes hold the positions past their rings.
 
-`ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--slots N] [--nodes N]
+`ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--long N] [--slots N] [--nodes N]
 [--outputs N] [--qkv N] [--head N] [--ring N]` prefills a chat's question, or the first `--depth` tokens of a text, and
 decodes; it says the speed, and the share of the routing's experts that the GPU's cache held, every 32 tokens.
 `--ring N` makes each cache of full attention N rows at most, past which the nodes hold the positions, as on a smaller

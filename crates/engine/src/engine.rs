@@ -35,8 +35,15 @@ pub struct Options {
     pub slots: Option<usize>,
     /// The most tokens of a prompt that a step takes at once, a multiple of 16; where none, by the memory free at the
     /// start: 512 from 3 GiB, else 256. A larger batch gives each expert more of its tokens, which pays for the GPU's
-    /// streaming of those its cache does not hold; on the smallest GPUs, its memory is the attention's ring's.
+    /// streaming of those its cache does not hold, and the steps' work that does not grow with their tokens is done
+    /// fewer times; on the smallest GPUs, its memory is the attention's ring's.
     pub batch: Option<usize>,
+    /// The most tokens of a step of a prompt of more than [`LONG`] batches, with memory that the cache of experts gives
+    /// back until the prompt ends, as much as the memory holds beside the caches of K and V of the prompt's end, a
+    /// multiple of 16; where none, a batch's where that is given, else by the memory free at the start: 2048 from 12
+    /// GiB, as more would take experts that the cache holds the most often, 4096 from 3 GiB, as there the GPU streams
+    /// many, and a batch's under that.
+    pub long: Option<usize>,
     /// How many layers' attention output projections the GPU holds, of the layers a token visits the most first, the
     /// nodes holding the others'; where none, as many as leave room for the caches of K and V of [`KEPT_CTX`] tokens,
     /// or of the context where it is shorter: of the layers it visits the most first, each one's output projection
@@ -61,6 +68,7 @@ impl Default for Options {
             reserve: None,
             slots: None,
             batch: None,
+            long: None,
             outputs: None,
             qkv: None,
             head: None,
@@ -68,6 +76,9 @@ impl Default for Options {
         }
     }
 }
+
+/// The batches past which a prompt takes steps of the most tokens of [`Options::batch`].
+pub const LONG: usize = 4;
 
 /// The engine of a sequence, a [`Decoder`]: a token fed gives the logits of the next, and joins the sequence.
 pub struct Engine {
@@ -79,6 +90,8 @@ pub struct Engine {
     most: usize,
     graph: Graph<'static>,
     memory: Memory,
+    /// The most tokens of a step but those of a long prompt.
+    batch: usize,
     given: Given,
     gpu: QueuePlace<Gpu>,
     cpus: Vec<(CpuPlace, usize)>,
@@ -96,6 +109,42 @@ pub struct Engine {
     stage: experts::Stage,
     /// The CPU of the thread that runs the graph, where it has one of its own.
     spare: Option<usize>,
+}
+
+/// Gives back the least used experts of each layer's cache of `cached`, of `hp`, as many bytes of each, until the
+/// GPU of `cuda` has `need` bytes free.
+fn give(cuda: &Cuda, hp: &Hp, cached: &mut [&mut Cached], need: usize) -> Result<()> {
+    loop {
+        let free = cuda.memory().map_err(text)?.0;
+        if free >= need || cached.iter().all(|c| c.slots == 0) {
+            return Ok(());
+        }
+        let each = (need - free).div_ceil(cached.len());
+        for c in cached.iter_mut() {
+            let fewer = each.div_ceil(c.slot_bytes(hp)).max(1);
+            c.shrink(hp, c.slots.saturating_sub(fewer))?;
+        }
+    }
+}
+
+/// Has each layer's cache of `cached` take as many experts as the memory of the GPU of `cuda` past `reserve` holds,
+/// `most` at most, each layer as much as each after it of what those before leave: those of the most `uses` first,
+/// read from the checkpoint `ck` through `stage`.
+fn take(
+    cuda: &Cuda,
+    (hp, ck): (&Hp, &Checkpoint),
+    cached: &mut [&mut Cached],
+    (uses, stage): (&Uses, &mut experts::Stage),
+    (reserve, most): (usize, usize),
+) -> Result<()> {
+    let (granule, layers) = (cuda.granule().map_err(text)?, cached.len());
+    for (i, c) in cached.iter_mut().enumerate() {
+        c.prefer(&uses.of(i));
+    }
+    experts::grow(cuda, ck, hp, cached, stage, &mut |i, c| {
+        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve) / (layers - i);
+        Ok(c.fits(hp, free, granule).min(most))
+    })
 }
 
 /// The tokens after which the cache of experts takes the most used that it does not hold.
@@ -174,10 +223,15 @@ impl Engine {
             3.. => 512,
             _ => 256,
         });
+        let most = options.long.or(options.batch).unwrap_or(match free >> 30 {
+            12.. => 2048,
+            3.. => 4096,
+            _ => batch,
+        });
         let round = if free >> 30 >= 3 { ROUND } else { ROUND / 2 };
         let reserve = options.reserve.unwrap_or((free / 32).clamp(64 << 20, 512 << 20));
         let kernels = Rc::new(Kernels::load(&cuda)?);
-        let loader = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: batch };
+        let loader = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: most };
         let mut weights = loader.weights()?;
         let embed = ck.bf16("model.llm.embed.weight", &[hp.n_vocab_padded, hp.n_embd])?;
         // A node has whole groups of 64 of each expert's pairs, one at least.
@@ -194,7 +248,7 @@ impl Engine {
             _ => places::<1>()?,
         };
         let gpu = graph.queue(Gpu::new(&cuda));
-        let mut memory = Memory::new(&mut graph, &hp, &cuda, &weights, options.ctx, nodes.len(), batch)?;
+        let mut memory = Memory::new(&mut graph, &hp, &cuda, &weights, options.ctx, nodes.len(), (batch, most))?;
         // The caches of experts, which hold none yet; then the longest sequence whose caches of full attention the
         // memory left holds, of which the cache of experts takes what the sequence does not yet, and gives it back as
         // the sequence grows: each layer as much as each after it, of what those before leave.
@@ -281,6 +335,13 @@ impl Engine {
             }
         }
         drop(all);
+        let (most, mut at_nodes) = (options.slots.unwrap_or(EXPERTS).min(EXPERTS), vec![]);
+        // Where the cache cannot hold all of each layer's experts, the GPU streams those of a batch that pay from the
+        // nodes: room for its rounds first, before the longest sequence is worked out, and the cache has the rest.
+        let all: usize = cached.iter().map(|c| EXPERTS * c.slot_bytes(&hp)).sum();
+        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+        let mut stream =
+            (most < EXPERTS || all > free).then(|| Stream::new(&cuda, &hp, nodes.len(), round)).transpose()?;
         // A sequence longer than the GPU's memory holds the caches of full attention of: each is a ring of the window
         // of a token's last positions, with room for a batch's after them, as a sliding window's is, and the nodes
         // hold all the positions.
@@ -303,13 +364,6 @@ impl Engine {
         if ctx < options.ctx.min(batch) {
             return Err(format!("the GPU's memory left holds the caches of a sequence of {ctx} tokens, under a batch"));
         }
-        let (most, mut at_nodes) = (options.slots.unwrap_or(EXPERTS).min(EXPERTS), vec![]);
-        // Where the cache cannot hold all of each layer's experts, the GPU streams those of a batch that pay from the
-        // nodes: room for a round of them first, and the cache has the rest.
-        let all: usize = cached.iter().map(|c| EXPERTS * c.slot_bytes(&hp)).sum();
-        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
-        let mut stream =
-            (most < EXPERTS || all > free).then(|| Stream::new(&cuda, &hp, nodes.len(), round)).transpose()?;
         for (i, cache) in cached.iter_mut().enumerate() {
             let layer = experts::read(&ck, &hp, i)?;
             let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
@@ -346,6 +400,7 @@ impl Engine {
             most,
             graph,
             memory,
+            batch,
             given,
             gpu,
             cpus,
@@ -361,11 +416,11 @@ impl Engine {
     }
 
     /// Puts in each layer's cache the most used experts that it does not hold, read from the checkpoint, in the slots
-    /// of the least used it holds, as [`Cached::swaps`] chooses them, [`SWAPS`] at most.
-    fn swap(&mut self) -> Result<()> {
+    /// of the least used it holds, as [`Cached::swaps`] chooses them, `most` at most.
+    fn swap(&mut self, most: usize) -> Result<()> {
         let uses = &self.given.uses;
         let swaps: Vec<_> =
-            self.given.cached.iter().enumerate().map(|(i, c)| c.borrow().swaps(&uses.of(i), SWAPS)).collect();
+            self.given.cached.iter().enumerate().map(|(i, c)| c.borrow().swaps(&uses.of(i), most)).collect();
         (self.since, self.rounds) = (0, self.rounds + 1);
         if self.rounds.is_multiple_of(HALVE_EVERY) {
             uses.halve();
@@ -421,28 +476,59 @@ impl Engine {
         let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
         let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
         if rows > old {
-            // The least used experts of each layer, as many bytes of each, until the growth has the memory.
-            let need = self.memory.growth(rows) + self.reserve;
-            loop {
-                let free = cuda.memory().map_err(text)?.0;
-                if free >= need || cached.iter().all(|c| c.slots == 0) {
-                    break;
-                }
-                let each = (need - free).div_ceil(cached.len());
-                for c in cached.iter_mut() {
-                    let fewer = each.div_ceil(c.slot_bytes(hp)).max(1);
-                    c.shrink(hp, c.slots.saturating_sub(fewer))?;
-                }
-            }
+            give(&cuda, hp, &mut cached, self.memory.growth(rows) + self.reserve)?;
         }
         self.memory.resize(&cuda, rows, self.tokens.len())?;
         if rows < old {
-            let (granule, layers) = (cuda.granule().map_err(text)?, cached.len());
-            for (i, c) in cached.iter_mut().enumerate() {
-                let free = cuda.memory().map_err(text)?.0.saturating_sub(self.reserve) / (layers - i);
-                let (slots, format, ck) = (c.fits(hp, free, granule), c.format, &self.ck);
-                c.grow(hp, slots.min(self.most), &mut |e, m, q, s| experts::fill(ck, hp, i, format, e, m, q, s))?;
-            }
+            let given = (&*self.given.uses, &mut self.stage);
+            take(&cuda, (hp, &self.ck), &mut cached, given, (self.reserve, self.most))?;
+        }
+        Ok(())
+    }
+
+    /// The most tokens of the steps of `len` tokens after the sequence's: of more than [`LONG`] batches, the most of a
+    /// long prompt's, or half as many, again and again, until the memory holds them with what the cache of experts
+    /// gives back, beside the caches of K and V of the steps' end; else a batch's.
+    pub(crate) fn long(&mut self, len: usize) -> Result<usize> {
+        let most = self.memory.most().min(len.next_multiple_of(16));
+        if len <= LONG * self.batch || most <= self.batch || self.memory.ring().is_some() {
+            return Ok(self.batch);
+        }
+        let (cuda, hp, w) = (&self.given.cuda, &self.hp, &self.given.weights);
+        let granule = cuda.granule().map_err(text)?;
+        let cache: usize = self.given.cached.iter().map(|c| c.borrow().slots * c.borrow().slot_bytes(hp)).sum();
+        let rows = full_rows(self.tokens.len() + len, self.ctx);
+        let growth = if self.memory.rows().is_some_and(|old| rows > old) { self.memory.growth(rows) } else { 0 };
+        let room = (cuda.memory().map_err(text)?.0 + cache).saturating_sub(growth + self.reserve);
+        let base = self.memory.bytes(hp, w, self.batch, granule)?;
+        let mut b = most;
+        while b > self.batch && self.memory.bytes(hp, w, b, granule)?.saturating_sub(base) > room {
+            b = (b / 2).next_multiple_of(16);
+        }
+        Ok(b.max(self.batch))
+    }
+
+    /// Makes the steps `b` tokens at most: more than now with memory that the cache of experts gives back, of the
+    /// least used experts of each layer, and fewer giving it back to the cache, which reads them again.
+    fn rebatch(&mut self, b: usize) -> Result<()> {
+        let old = self.memory.batch();
+        if b == old {
+            return Ok(());
+        }
+        self.graph.clear();
+        self.written = None;
+        let (cuda, hp, w) = (self.given.cuda.clone(), &self.hp, &self.given.weights);
+        let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
+        let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
+        if b > old {
+            let granule = cuda.granule().map_err(text)?;
+            let more = self.memory.bytes(hp, w, b, granule)?.saturating_sub(self.memory.bytes(hp, w, old, granule)?);
+            give(&cuda, hp, &mut cached, more + self.reserve)?;
+        }
+        self.memory.rebatch(&mut self.graph, &cuda, hp, w, b, self.tokens.len())?;
+        if b < old {
+            let given = (&*self.given.uses, &mut self.stage);
+            take(&cuda, (hp, &self.ck), &mut cached, given, (self.reserve, self.most))?;
         }
         Ok(())
     }
@@ -476,7 +562,7 @@ impl Engine {
         self.tokens.extend_from_slice(tokens);
         self.since += tokens.len();
         if self.since >= SWAP_EVERY {
-            self.swap()?;
+            self.swap(SWAPS)?;
         }
         Ok(())
     }
@@ -547,13 +633,25 @@ impl Decoder for Engine {
         Ok((logits, reused))
     }
 
-    /// The tokens, in steps of a batch's most at once, the last one's logits.
+    /// The tokens, in steps of a batch's most at once, the last one's logits: of more than [`LONG`] batches, in steps
+    /// of more, as [`long`](Engine::long) says, with memory that the cache of experts gives back until they end.
     fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
-        let batch = self.memory.batch();
+        let batch = self.long(tokens.len())?;
+        self.rebatch(batch)?;
+        let mut stepped = Ok(());
         for (k, step) in tokens.chunks(batch).enumerate() {
             let last = (k + 1) * batch >= tokens.len();
-            self.step(step, if last { Want::Logits } else { Want::Nothing })?;
+            stepped = self.step(step, if last { Want::Logits } else { Want::Nothing });
+            if stepped.is_err() {
+                break;
+            }
             progress(self.tokens.len());
+        }
+        let back = self.rebatch(self.batch);
+        stepped.and(back)?;
+        // The cache takes as many experts as it would have after the steps of a batch's tokens.
+        if batch > self.batch {
+            self.swap(SWAPS * tokens.len().div_ceil(self.batch).saturating_sub(tokens.len().div_ceil(batch)))?;
         }
         if tokens.is_empty() {
             return Ok(vec![]);
