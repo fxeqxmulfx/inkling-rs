@@ -5,6 +5,7 @@
 pub mod checkpoint;
 pub mod config;
 pub mod decoder;
+pub mod draft;
 pub mod reference;
 pub mod sampler;
 pub mod tokenizer;
@@ -12,5 +13,6 @@ pub mod tokenizer;
 pub use checkpoint::{Checkpoint, Dtype, Tensor};
 pub use config::{Hp, Step};
 pub use decoder::{Decoder, Reuse};
+pub use draft::{Draft, DraftHp, DraftWeights};
 pub use sampler::{Sampler, SamplingParams};
 pub use tokenizer::Tokenizer;

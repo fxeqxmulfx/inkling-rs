@@ -533,6 +533,10 @@ pub struct Memory {
     /// The output's mixes, and the logits.
     out: Mem<Buffer<f32>>,
     logits: Mem<Buffer<f32>>,
+    /// The taps of a drafter, `[targets][tokens][n]`: of a visit of `tapped`, its input, the stream as it starts; of
+    /// the visits' count, the output normed. No taps where it is empty.
+    taps: Mem<Buffer<f32>>,
+    tapped: Vec<usize>,
     /// The caches of K and V, which only the engine has between steps; the rings of the short convolutions of K, and of
     /// V, `[slots][1024][4]`, and of the attention's output and the experts', `[slots][2][n][4]`.
     kv: Rc<Kv>,
@@ -748,6 +752,8 @@ impl Memory {
             count: g.memory(vec![0u32; 1 + crate::shape::EXPERTS]).map_err(text)?,
             stream_of: g.memory(vec![NONE; crate::shape::EXPERTS]).map_err(text)?,
             out: gf(g)?,
+            taps: gf(g)?,
+            tapped: vec![],
             logits: f(g, hp.n_vocab_padded)?,
             kv: Rc::new(kv),
             rings_k: f(g, slots * KV * 4)?,
@@ -823,6 +829,7 @@ impl Memory {
             (&mut self.y, pairs.max(USED) * n),
             (&mut self.terms.2, of),
             (&mut self.out, b * n),
+            (&mut self.taps, self.tapped.len() * b * n),
         ];
         for (x, len) in floats {
             size.gpu(x, len)?;
@@ -901,6 +908,36 @@ impl Memory {
     /// The most tokens of a step.
     pub fn batch(&self) -> usize {
         self.batch
+    }
+
+    /// Has the steps write the taps of `targets`, as a drafter's context takes them: of a visit, its input; of the
+    /// visits' count, the output normed. It makes the memory of a batch again, of the model of `hp` and `w`, in `g`,
+    /// by `cuda`, which drops the graph's calls.
+    pub fn tap(&mut self, g: &mut Graph<'static>, cuda: &Cuda, hp: &Hp, w: &Weights, targets: &[usize]) -> Result<()> {
+        let count = visits(hp)?.0.len();
+        if let Some(&far) = targets.iter().find(|&&t| t > count) {
+            return Err(format!("a tap of visit {far}, of {count} visits"));
+        }
+        g.clear();
+        self.tapped = targets.to_vec();
+        self.batched(&mut Make { g, cuda }, hp, w, self.batch)
+    }
+
+    /// The taps of the last step's `t` tokens, as [`tap`](Memory::tap) has the steps write them, `[targets][t][n]`, by
+    /// a graph of its own of `g`'s memory on `gpu`.
+    pub fn taps(&self, g: &mut Graph<'static>, gpu: QueuePlace<Gpu>, n: usize, t: usize) -> Result<Vec<f32>> {
+        let out = Arc::new(Mutex::new(vec![]));
+        let to = out.clone();
+        let len = self.tapped.len() * t * n;
+        g.clear();
+        gpu.call(g, self.taps.part(..len), move |taps| -> Done {
+            *to.lock().map_err(|_| "a lock that a thread let go of in a panic")? = taps.read()?;
+            Ok(())
+        });
+        g.run().map_err(text)?;
+        g.clear();
+        let taps = out.lock().map_err(|_| "a lock that a thread let go of in a panic")?.clone();
+        Ok(taps)
     }
 
     /// The most tokens of a step of any batch that [`rebatch`](Memory::rebatch) makes the memory for.
@@ -1220,6 +1257,7 @@ impl Memory {
         let (n, eps, t) = (hp.n_embd, hp.eps, tokens);
         let (n32, t32, tn) = (n as u32, t as u32, t * n);
         let (visits, _, last) = visits(hp)?;
+        let count = visits.len();
         // The embeddings of the tokens, at node 0.
         let (embed, cpu0) = (given.embed.clone(), cpus.first().ok_or("an engine of no node")?.0);
         cpu0.call(g, (m.token.part(..t), m.embedded.part_mut(..tn)), move |(tokens, x)| -> Done {
@@ -1253,7 +1291,7 @@ impl Memory {
         gpu.call(g, (m.embedded.part(..tn), m.stack.part_mut(..tn)), move |(x, mut y)| -> Done {
             Ok(k.vector.rms_norm(norms(t), &x, &w.tok_norm, &mut y, n32, t32, n32, eps)?)
         });
-        for v in visits {
+        for (visit, v) in visits.into_iter().enumerate() {
             let l = &given.weights.layers[v.ip];
             let swa = l.swa;
             let lp = l.controllers.as_ref().filter(|_| v.looped).is_some();
@@ -1278,6 +1316,11 @@ impl Memory {
                     (m.prelude.part(..tn), m.stack.part_mut(to * tn..(to + 1) * tn)),
                     move |(f, mut t)| -> Done { Ok(c.copy(&mut t, &f)?) },
                 );
+            }
+            for (at, _) in m.tapped.iter().enumerate().filter(|&(_, &target)| target == visit) {
+                let c = given.cuda.clone();
+                let access = (m.stack.part(v.x * tn..(v.x + 1) * tn), m.taps.part_mut(at * tn..(at + 1) * tn));
+                gpu.call(g, access, move |(from, mut to)| -> Done { Ok(c.copy(&mut to, &from)?) });
             }
             let ip = v.ip;
             // The messages of the pass before.
@@ -1370,6 +1413,12 @@ impl Memory {
         gpu.call(g, (m.stack.part(..s * tn), m.out.part_mut(..tn)), move |(stack, mut out)| -> Done {
             mix(&k, s, &stack, &w.out_q, &mut out, n, 1, t)
         });
+        for (at, _) in m.tapped.iter().enumerate().filter(|&(_, &target)| target == count) {
+            let (k, w) = (given.kernels.clone(), given.weights.clone());
+            gpu.call(g, (m.out.part(..tn), m.taps.part_mut(at * tn..(at + 1) * tn)), move |(x, mut y)| -> Done {
+                Ok(k.vector.rms_norm(norms(t), &x, &w.out_norm, &mut y, n32, t32, n32, eps)?)
+            });
+        }
         // A step of a prompt but its last makes no logits. The GPU's rows of the vocabulary head, and the nodes' of the
         // others, of the output normed, which the GPU then has: the soft cap of all.
         let (k, w, cap, vocab) = (given.kernels.clone(), given.weights.clone(), hp.softcap, hp.n_vocab_padded);

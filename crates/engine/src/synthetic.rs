@@ -666,6 +666,40 @@ mod tests {
         }
     }
 
+    /// The taps that the steps write for a drafter are the reference's: the inputs of a visit of the prelude, of one of
+    /// the loop's second pass, and the output normed, of the first tokens decoded as close as their logits, and of a
+    /// batch after them, and a token after it, as close as [`PROMPT`] says. It runs where a GPU is.
+    #[test]
+    fn the_taps_of_the_steps_are_the_references() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(7);
+        let dir = Scratch::new("taps");
+        s.write(&dir.0).unwrap();
+        let count = s.hp.schedule().len();
+        let targets = [1, count / 2 + 1, count];
+        let model = Model { hp: s.hp.clone(), w: &s.weights };
+        let mut seq = ik_model::reference::Sequence::new(&s.hp);
+        let tokens: Vec<u32> = (0..21).map(|i| (i * 13 % 50) as u32).collect();
+        let want: Vec<Vec<Vec<f32>>> = tokens.iter().map(|&t| model.tapped(&mut seq, t, &targets).1).collect();
+        let options = Options { ctx: 64, nodes: Some(2), ..Options::default() };
+        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        engine.tap(&targets).unwrap();
+        let n = s.hp.n_embd;
+        for (from, to, close) in [(0, 1, 2e-3), (1, 2, 2e-3), (2, 3, 2e-3), (3, 20, PROMPT), (20, 21, PROMPT)] {
+            engine.extend(&tokens[from..to], &mut |_| {}).unwrap();
+            let (t, got) = (to - from, engine.taps(to - from).unwrap());
+            for (k, tap) in got.chunks_exact(t * n).enumerate() {
+                for (i, got) in tap.chunks_exact(n).enumerate() {
+                    let (worst, most) = apart(got, &want[from + i][k]);
+                    assert!(worst <= close * most.max(1.0), "tap {k} of token {}: {worst} apart", from + i);
+                }
+            }
+        }
+    }
+
     /// The experts that the routing chooses come into the cache, which holds others at first, in rounds as tokens are
     /// decoded, read from the checkpoint into the slots of those it does not choose: the logits are the reference's
     /// all the while. The router of each layer chooses the same experts for every token. It runs where a GPU is.

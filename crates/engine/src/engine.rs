@@ -486,6 +486,20 @@ impl Engine {
         Ok(())
     }
 
+    /// Has the steps write the taps of `targets`, as a drafter's context takes them: of a visit, its input; of the
+    /// visits' count, the output normed.
+    pub fn tap(&mut self, targets: &[usize]) -> Result<()> {
+        self.written = None;
+        let (cuda, w) = (&self.given.cuda, &self.given.weights);
+        self.memory.tap(&mut self.graph, cuda, &self.hp, w, targets)
+    }
+
+    /// The taps of the last step's `t` tokens, `[targets][t][n]`, as [`tap`](Engine::tap) has the steps write them.
+    pub fn taps(&mut self, t: usize) -> Result<Vec<f32>> {
+        self.written = None;
+        self.memory.taps(&mut self.graph, self.gpu, self.hp.n_embd, t)
+    }
+
     /// The most tokens of the steps of `len` tokens after the sequence's: of more than [`LONG`] batches, the most of a
     /// long prompt's, or half as many, again and again, until the memory holds them with what the cache of experts
     /// gives back, beside the caches of K and V of the steps' end; else a batch's.

@@ -384,11 +384,18 @@ struct Streams {
 impl Model<'_> {
     /// The logits after `token`, at the end of `seq`, which it joins.
     pub fn step(&self, seq: &mut Sequence, token: u32) -> Vec<f32> {
+        self.tapped(seq, token, &[]).0
+    }
+
+    /// The logits after `token`, at the end of `seq`, which it joins, and the taps of `targets`, as a drafter has them:
+    /// of a visit, its input, the current stream as it starts; of the visits' count, the output normed.
+    pub fn tapped(&self, seq: &mut Sequence, token: u32, targets: &[usize]) -> (Vec<f32>, Vec<Vec<f32>>) {
         let (hp, w) = (&self.hp, self.w);
         let x = rms_norm(w.embed.row(token as usize), Some(&w.tok_norm), hp.eps);
         let mut s = Streams { x, blocks: vec![] };
         let (mut prelude, mut prelude_blocks, mut bank, mut pass_out) = (vec![], 0, vec![], vec![]);
-        for st in hp.schedule() {
+        let (schedule, mut taps) = (hp.schedule(), vec![vec![]; targets.len()]);
+        for (k, st) in schedule.iter().copied().enumerate() {
             if st.ip == hp.loop_start {
                 if st.pass == 0 {
                     prelude = s.x.clone();
@@ -400,6 +407,9 @@ impl Model<'_> {
                     s.blocks.truncate(prelude_blocks);
                 }
             }
+            for (tap, _) in taps.iter_mut().zip(targets).filter(|&(_, &t)| t == k) {
+                tap.clone_from(&s.x);
+            }
             let mut states = bank.clone();
             states.push(pass_out.clone());
             self.visit(st, seq, &mut s, &states);
@@ -407,8 +417,11 @@ impl Model<'_> {
         let mut states: Vec<&[f32]> = s.blocks.iter().map(Vec::as_slice).collect();
         states.push(&s.x);
         let out = rms_norm(&mix(&states, &w.out_q), Some(&w.out_norm), hp.eps);
+        for (tap, _) in taps.iter_mut().zip(targets).filter(|&(_, &t)| t == schedule.len()) {
+            tap.clone_from(&out);
+        }
         seq.pos += 1;
-        w.unembed.times(&out).into_iter().map(|l| hp.softcap * (l / hp.softcap).tanh()).collect()
+        (w.unembed.times(&out).into_iter().map(|l| hp.softcap * (l / hp.softcap).tanh()).collect(), taps)
     }
 
     /// The controller `c` of a visit of the loop: `cur` mixed with `msg` by the gates of the down product of both,
