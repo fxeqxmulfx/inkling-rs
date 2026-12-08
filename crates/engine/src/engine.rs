@@ -15,7 +15,7 @@ use kernite_graph_engine::{Near, Node, nodes};
 
 use crate::experts::{self, Cached, Uses};
 use crate::shape::{self, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
-use crate::step::stream::Stream;
+use crate::step::stream::{ROUND, Stream};
 use crate::step::{Given, Kernels, Memory, Saved, Want, full_rows, node_rows};
 use crate::text;
 use crate::weights::Loader;
@@ -174,6 +174,7 @@ impl Engine {
             3.. => 512,
             _ => 256,
         });
+        let round = if free >> 30 >= 3 { ROUND } else { ROUND / 2 };
         let reserve = options.reserve.unwrap_or((free / 32).clamp(64 << 20, 512 << 20));
         let kernels = Rc::new(Kernels::load(&cuda)?);
         let loader = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: batch };
@@ -307,7 +308,8 @@ impl Engine {
         // nodes: room for a round of them first, and the cache has the rest.
         let all: usize = cached.iter().map(|c| EXPERTS * c.slot_bytes(&hp)).sum();
         let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
-        let mut stream = (most < EXPERTS || all > free).then(|| Stream::new(&cuda, &hp, nodes.len())).transpose()?;
+        let mut stream =
+            (most < EXPERTS || all > free).then(|| Stream::new(&cuda, &hp, nodes.len(), round)).transpose()?;
         for (i, cache) in cached.iter_mut().enumerate() {
             let layer = experts::read(&ck, &hp, i)?;
             let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
@@ -389,6 +391,14 @@ impl Engine {
     /// Of the experts the routing chose since the engine was made, how many, and how many the GPU's cache held.
     pub fn hits(&self) -> (u64, u64) {
         self.given.uses.hits()
+    }
+
+    /// Has the GPU stream every expert of a batch that its cache does not hold; and how many experts it has streamed.
+    #[cfg(test)]
+    pub(crate) fn stream_all(&self) -> Option<Rc<RefCell<Stream>>> {
+        let stream = self.given.stream.clone()?;
+        stream.borrow().cost.stream_all();
+        Some(stream)
     }
 
     /// Whether the GPU's cache holds each expert of each layer.

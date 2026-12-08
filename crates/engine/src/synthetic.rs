@@ -382,10 +382,11 @@ mod tests {
     /// difference before it may move a step; else in f16.
     const PROMPT: f32 = if cfg!(feature = "blackwell") { 0.1 } else { 1e-2 };
 
-    /// The largest difference of `got` and `want`, and the largest of `want`.
+    /// The largest difference of `got` and `want`, infinite where one is NaN, and the largest of `want`.
     fn apart(got: &[f32], want: &[f32]) -> (f32, f32) {
         assert_eq!(got.len(), want.len());
-        let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let differ = |(a, b): (&f32, &f32)| if (a - b).is_nan() { f32::INFINITY } else { (a - b).abs() };
+        let worst = got.iter().zip(want).map(differ).fold(0.0, f32::max);
         (worst, want.iter().map(|w| w.abs()).fold(0.0, f32::max))
     }
 
@@ -603,6 +604,36 @@ mod tests {
         for (k, t) in [1, 2, 3].into_iter().enumerate() {
             near(1508 + k, &ring.decode(t).unwrap(), &all.decode(t).unwrap());
         }
+    }
+
+    /// The experts of a batch that the GPU streams give the reference's logits, as close as [`PROMPT`] says: of a cache
+    /// of none, with every expert that a batch picks streamed, of NVFP4 and of MXFP8, in rounds of 4, which the copies
+    /// beside lay in a stage by the layer's format while the GPU works out the round before. The router of each layer
+    /// chooses the same 8 experts for every token. It runs where a GPU is.
+    #[test]
+    fn the_experts_that_the_gpu_streams_give_the_references_logits() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(3);
+        let dir = Scratch::new("stream");
+        s.write(&dir.0).unwrap();
+        let prompt: Vec<u32> = (0..300).map(|i| (i * 13 % 50) as u32).collect();
+        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 512);
+        let want =
+            [reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.feed(&[21, 3], &mut |_, _| {}).unwrap().0];
+        let options = Options { ctx: 512, nodes: Some(2), slots: Some(0), batch: Some(128), ..Options::default() };
+        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        let stream = engine.stream_all().expect("a cache of no slots streams");
+        let got = [engine.feed(&prompt, &mut |_, _| {}).unwrap().0, engine.feed(&[21, 3], &mut |_, _| {}).unwrap().0];
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            let (worst, most) = apart(got, want);
+            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
+        }
+        // 3 batches of the prompt, and one of 2 tokens, each of 8 experts of each layer the tokens visit.
+        let streamed = stream.borrow().streamed;
+        assert!(streamed >= 4 * 8 * s.hp.n_phys, "{streamed} experts streamed");
     }
 
     /// The experts that the routing chooses come into the cache, which holds others at first, in rounds as tokens are

@@ -1717,7 +1717,7 @@ impl Memory {
         // costs, in rounds of items after them.
         let (held, slots) = (given.cached[ip].borrow().held.clone(), given.cached[ip].borrow().slots);
         let format = given.cached[ip].borrow().format;
-        let cost = given.stream.as_ref().map(|s| s.borrow().cost.clone());
+        let cost = given.stream.as_ref().map(|s| (s.borrow().cost.clone(), s.borrow().round));
         let (cpu0, uses) = (cpus[0].0, given.uses.clone());
         let (mut pairs, mut order) = (vec![], vec![]);
         let access = (m.items_host.part_mut(..), m.toks_host.part_mut(..), m.rows_host.part_mut(..t * USED));
@@ -1731,13 +1731,13 @@ impl Memory {
                 count.fill(0);
                 count[0] = group(ids, &held, (items, toks, rows), &mut pairs, 0)? as u32;
                 stream_of.fill(NONE);
-                if let Some(cost) = &cost {
+                if let Some((cost, each)) = &cost {
                     stream::choose(ids, &held, cost.of(format), &mut order);
                     let mut first = count[0] as usize;
-                    for (r, round) in order.chunks(stream::ROUND).enumerate() {
+                    for (r, round) in order.chunks(*each).enumerate() {
                         let mut slot_of = [NONE; crate::shape::EXPERTS];
                         for (z, &e) in round.iter().enumerate() {
-                            (slot_of[e], stream_of[e]) = (z as u32, (r * stream::ROUND + z) as u32);
+                            (slot_of[e], stream_of[e]) = (z as u32, (r * each + z) as u32);
                         }
                         let items = group(ids, &slot_of, (items, toks, rows), &mut pairs, first)?;
                         (count[1 + r], first) = (items as u32, first + items);
@@ -1754,6 +1754,16 @@ impl Memory {
             c.copy(&mut tk, &toks)?;
             Ok(c.copy(&mut r, &rows)?)
         });
+        // The copies of the experts that the GPU streams, beside the work of the cache's.
+        if let Some(st) = given.stream.clone() {
+            let (c, mut order) = (given.cuda.clone(), vec![]);
+            gpu.call(g, m.stream_of.part(..), move |stream_of| -> Done {
+                order.clear();
+                order.extend((0..crate::shape::EXPERTS).filter(|&e| stream_of[e] != NONE));
+                order.sort_by_key(|&e| stream_of[e]);
+                st.borrow_mut().begin(&c, ip, &order)
+            });
+        }
         if slots > 0 {
             let (k, e, hp) = (given.kernels.clone(), given.cached.clone(), given.hp.clone());
             let terms = (m.terms.0.part_mut(..), m.terms.1.part_mut(..), m.terms.2.part_mut(..));

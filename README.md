@@ -65,9 +65,10 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   `chat_template_kwargs.enable_thinking: false` is `none`.
 - As in llama-server, no `max_tokens` (or 0, -1) generates until the context is full.
 - Sampling: a request's `temperature`, `top_k` (0 = all), `top_p`, `min_p`, `repeat_penalty`, `presence_penalty`,
-  `frequency_penalty`, `repeat_last_n`, `seed`; otherwise the server's, set by `--temp`, `--top-k`, `--top-p`, `--min-p`,
-  `--repeat-penalty`, `--presence-penalty`, `--frequency-penalty`, `--repeat-last-n` (llama-server's defaults: 1.0,
-  40, 0.95, 0.05, 1.0, 0, 0, 64). The checkpoint's `generation_config.json` sets temperature 1.0 and no other sampler.
+  `frequency_penalty`, `repeat_last_n`, `seed`; otherwise the server's, set by `--temp`, `--top-k`, `--top-p`,
+  `--min-p`, `--repeat-penalty`, `--presence-penalty`, `--frequency-penalty`, `--repeat-last-n` (llama-server's
+  defaults: 1.0, 40, 0.95, 0.05, 1.0, 0, 0, 64). The checkpoint's `generation_config.json` sets temperature 1.0 and no
+  other sampler.
 - The server ends a thinking block (it writes the tokens that close it, then the model answers) at
   `thinking_budget_tokens`, when a finite `max_tokens` has a quarter (at most 1024) left for the answer, or on
   `POST /v1/chat/completions/control {"action": "reasoning_end", "id": <completion id>}`.
@@ -166,13 +167,15 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - Streaming: where the GPU's cache cannot hold every expert, the GPU streams those of a batch that the nodes would
   take longer for: the experts with the most tokens, as many as make the longer of the two parts shortest, by the
   bytes of an expert over the speed of a copy measured at load, and a node's time for a group of tokens, which the
-  nodes measure as they run. It copies them 4 at a time from the nodes' memory, which the engine page-locks once as
-  it loads, at the link's full speed (12.5 GB/s on PCIe 3 x16, of 6 to 9 from memory that is not), puts each node's
-  layout back as the checkpoint's in slots of its own, and runs them as the cache's, while the nodes run the rest.
-  The nodes' memory is page-locked once before it is written, as the system would otherwise move pages that it holds
-  for movable memory off their node as it locks them. On this PC's RTX 5070 Ti, held to 1800 MiB free, a 2K prompt
-  reads at 163 t/s (75 without), and a 4K one at 211 with a batch of 256; with all its memory, an 8K one at 1325
-  (925 without).
+  nodes measure as they run. It copies them 4 at a time, 2 on a GPU of less than 3 GiB free, from the nodes' memory,
+  which the engine page-locks once as it loads, at the link's full speed (12.5 GB/s on PCIe 3 x16, of 6 to 9 from
+  memory that is not), puts each node's layout back as the checkpoint's in slots of its own, and runs them as the
+  cache's, while the nodes run the rest. The copies run beside the kernels, by kernite-cuda's copies beside, into two
+  stages in turn: a batch's first two rounds while the GPU runs its cache's experts, and each round after while it
+  runs the round before. The nodes' memory is page-locked once before it is written, as the system would otherwise
+  move pages that it holds for movable memory off their node as it locks them. On this PC's RTX 5070 Ti, held to 1800
+  MiB free, a 2K prompt reads at 226 t/s (75 without), and a 4K one at 223 with a batch of 256; with all its memory,
+  an 8K one at 1511 (925 without), and a 16K one at 1470.
 - The CPU's experts: each NUMA node holds, in its own memory, a range of each expert's pairs of gate and up rows, whole
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
   exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its
@@ -190,10 +193,10 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - The GPU's cache of experts holds the checkpoint's bytes of each expert, in slots of each layer, of the GPU's free
   memory past `--reserve` each layer as much as each after it of what those before leave, counted in the driver's
   granules. The context is at most the sequence whose caches of K and V that memory holds with no expert in it: the
-  cache gives slots back as a sequence grows, and takes them again when a shorter one starts. The first node counts how often the routing chooses
-  each expert, and every 64 tokens the engine puts the most used experts the cache does not hold, read from the
-  checkpoint, in the slots of the least used it holds: where the first were used half again as often, up to 4 a layer.
-  The counts are halved every 4096 tokens.
+  cache gives slots back as a sequence grows, and takes them again when a shorter one starts. The first node counts
+  how often the routing chooses each expert, and every 32 tokens the engine puts the most used experts the cache does
+  not hold, read from the checkpoint, in the slots of the least used it holds: where the first were used half again as
+  often, up to 4 a layer. The counts are halved every 4096 tokens.
 - The caches of K and V hold f16, as the reference code keeps them in BF16: the f32 values the kernels compute,
   rounded once. A position's row comes before the rows of the positions before it, so a token's keys are one run of
   rows. A sliding window's caches are rings of its 1024 positions and of a batch's or a branch's, 256 at least. A

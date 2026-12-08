@@ -1,11 +1,15 @@
 //! The experts of a batch that the GPU's cache does not hold, which the GPU streams from the nodes while the nodes take
 //! the others: those that the most of the batch's tokens chose, as many as the GPU copies over the bus in the time that
 //! the nodes take the rest. Each node's experts are frozen, page-locked where they are, so that the GPU copies them at
-//! the bus's speed while the node's threads read them. The GPU copies [`ROUND`] experts at a time, of each node its
+//! the bus's speed while the node's threads read them. The GPU copies a round of experts at a time, of each node its
 //! pairs' gate and up rows and its columns of down, in ik-cpu's layout; puts them back in the checkpoint's, in slots of
-//! its own; and works out their pairs there, as it does those of its cache.
+//! its own; and works out their pairs there, as it does those of its cache. The copies run beside the kernels, into
+//! two stages in turn: the first two rounds' while the cache's experts are worked out, and each round's after while
+//! the GPU puts back and works out the round's before.
 
 use std::cmp::Reverse;
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
@@ -13,7 +17,7 @@ use std::time::Instant;
 use ik_cpu::Format::{Mxfp8, Nvfp4};
 use ik_cpu::{Experts, Format};
 use ik_model::config::Hp;
-use kernite_cuda::{Buffer, Cuda, Frozen, Grid, Part, Plain};
+use kernite_cuda::{Beside, Buffer, Cuda, Frozen, Grid, Part, Plain};
 use kernite_graph_engine::Near;
 
 use super::{Done, Kernels, Scales, Terms, grid, products};
@@ -21,7 +25,8 @@ use crate::experts::{self, Cached, NONE};
 use crate::shape::EXPERTS;
 use crate::{Result, text};
 
-/// The experts that the GPU copies at once, and so the slots it has for them.
+/// The most experts that the GPU copies at once, and so the slots it has for them: a round, of a GPU of 3 GiB free
+/// at least; of one of less, half as many, so that its two stages take the memory of one of these.
 pub const ROUND: usize = 4;
 
 /// What the nodes' and the GPU's parts of a batch's experts cost, in microseconds, as the engine measures them: a group
@@ -45,6 +50,14 @@ impl Cost {
             let was = f32::from_bits(self.group.load(Ordering::Relaxed));
             let now = (seconds * 1e6 / groups as f64) as f32;
             self.group.store((0.75 * was + 0.25 * now).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Has the GPU stream every expert of a batch that its cache does not hold: an expert costs it nothing.
+    #[cfg(test)]
+    pub fn stream_all(&self) {
+        for a in &self.expert {
+            a.store(0f32.to_bits(), Ordering::Relaxed);
         }
     }
 }
@@ -75,17 +88,28 @@ pub fn choose(ids: &[u32], held: &[u32; EXPERTS], (expert, group): (f32, f32), o
     order.truncate(best);
 }
 
-/// A matrix of each node's part of the experts, frozen.
-type Frozen8 = Frozen<Arc<Experts<Near<u8>>>, u8>;
+/// A matrix of each node's part of the experts, frozen, which the copies beside that read it hold as well.
+type Frozen8 = Rc<Frozen<Arc<Experts<Near<u8>>>, u8>>;
+
+/// The copies of a round's experts, of each matrix of each node, `[m * nodes + p]`, to a stage that they hold.
+type Copies = Vec<Beside<Buffer<u8>, Frozen8>>;
 
 /// What the GPU streams the experts with.
 pub struct Stream {
     /// Each layer's experts at each node, of gate and up and of down, frozen once the nodes have them.
     frozen: Vec<Vec<[Frozen8; 2]>>,
-    /// The layout's bytes of a round's experts, of each matrix of each node from `at[m][p]` on, room for an expert of
-    /// either format.
-    staged: Buffer<u8>,
-    at: [Vec<usize>; 2],
+    /// The stages that no copy holds: each the layout's bytes of a round's experts, of each matrix of each node,
+    /// `[m * nodes + p]`, of `room` bytes, room for a round's experts of either format. There are two.
+    stages: Vec<Vec<Buffer<u8>>>,
+    room: Vec<usize>,
+    /// How many experts a round has.
+    pub round: usize,
+    /// The copies of the rounds queued that no round has joined, in order; and the layer and the experts in order
+    /// whose rounds they are, and how many rounds of them are queued.
+    copying: VecDeque<Copies>,
+    queued: (usize, Vec<usize>, usize),
+    /// How many experts it has streamed.
+    pub streamed: usize,
     /// The slots of a round's experts, of gate and up and of down, as a bank of either format has them: the codes,
     /// and the scales of NVFP4 and of MXFP8.
     codes: [Buffer<u32>; 2],
@@ -108,29 +132,29 @@ fn laid(hp: &Hp, format: Format, m: usize, p: usize, nodes: usize) -> usize {
 }
 
 impl Stream {
-    /// The GPU's memory for the experts of `hp` at `nodes` nodes, which streams none until [`freeze`](Stream::freeze).
-    pub fn new(cuda: &Cuda, hp: &Hp, nodes: usize) -> Result<Stream> {
+    /// The GPU's memory for the experts of `hp` at `nodes` nodes, in rounds of `round`, which streams none until
+    /// [`freeze`](Stream::freeze).
+    pub fn new(cuda: &Cuda, hp: &Hp, nodes: usize, round: usize) -> Result<Stream> {
         let formats = [Nvfp4, Mxfp8];
-        let room = |m: usize, p: usize| formats.map(|f| laid(hp, f, m, p, nodes)).into_iter().max().unwrap_or(0);
-        let (mut at, mut end) = ([vec![], vec![]], 0);
-        for (m, at) in at.iter_mut().enumerate() {
-            for p in 0..nodes {
-                at.push(end);
-                end += ROUND * room(m, p);
-            }
-        }
+        let most = |m: usize, p: usize| formats.map(|f| laid(hp, f, m, p, nodes)).into_iter().max().unwrap_or(0);
+        let room: Vec<usize> = (0..2 * nodes).map(|mp| round * most(mp / nodes, mp % nodes)).collect();
         let each = |m: usize, f: Format, of: usize| {
             let (rows, k) = shape(hp, m);
-            ROUND * rows * f.row(k)[of]
+            round * rows * f.row(k)[of]
         };
         fn alloc<T: Plain>(cuda: &Cuda, len: usize) -> Result<Buffer<T>> {
             cuda.alloc(len.max(1)).map_err(text)
         }
         let codes = [0, 1].map(|m| formats.map(|f| each(m, f, 0) / 4).into_iter().max().unwrap_or(0));
+        let stage = || room.iter().map(|&bytes| alloc(cuda, bytes)).collect::<Result<Vec<_>>>();
         Ok(Stream {
             frozen: vec![],
-            staged: alloc(cuda, end)?,
-            at,
+            stages: vec![stage()?, stage()?],
+            room,
+            round,
+            copying: VecDeque::new(),
+            queued: (0, vec![], 0),
+            streamed: 0,
             codes: [alloc(cuda, codes[0])?, alloc(cuda, codes[1])?],
             halves: [alloc(cuda, each(0, Nvfp4, 1) / 2)?, alloc(cuda, each(1, Nvfp4, 1) / 2)?],
             bytes: [alloc(cuda, each(0, Mxfp8, 1))?, alloc(cuda, each(1, Mxfp8, 1))?],
@@ -147,17 +171,20 @@ impl Stream {
         for layer in at_nodes {
             let mut each = vec![];
             for node in layer {
-                let gate_up = cuda.freeze(node.clone(), |e| e.laid(0)).map_err(text)?;
-                each.push([gate_up, cuda.freeze(node.clone(), |e| e.laid(1)).map_err(text)?]);
+                let gate_up = Rc::new(cuda.freeze(node.clone(), |e| e.laid(0)).map_err(text)?);
+                each.push([gate_up, Rc::new(cuda.freeze(node.clone(), |e| e.laid(1)).map_err(text)?)]);
             }
             self.frozen.push(each);
         }
         let from = self.frozen.first().and_then(|l| l.last()).ok_or("no node's experts to stream")?;
-        let len = self.staged.len().min(from[0].len());
+        // The stage of the gate and up of the node that the experts are copied from.
+        let nodes = self.room.len() / 2;
+        let to = self.stages.first_mut().and_then(|s| s.get_mut(nodes - 1)).ok_or("no stage")?;
+        let len = to.len().min(from[0].len());
         let mut speed = 0.0;
         for _ in 0..2 {
             let start = Instant::now();
-            cuda.copy(&mut self.staged.part_mut(..len).ok_or("a stage past")?, &from[0].part(..len).ok_or("past")?)
+            cuda.copy(&mut to.part_mut(..len).ok_or("a stage past")?, &from[0].part(..len).ok_or("past")?)
                 .map_err(text)?;
             cuda.sync().map_err(text)?;
             speed = len as f64 / start.elapsed().as_secs_f64();
@@ -171,10 +198,53 @@ impl Stream {
         Ok(())
     }
 
-    /// Streams the experts of `order` of layer `ip`, whose cache is `c`, [`ROUND`] at a time, and works out their
+    /// Starts the copies of the experts of `order` of layer `ip`, whose rounds [`run`](Stream::run) works out: those of
+    /// the first two rounds, beside the work that the GPU is given after. Copies of rounds that no run joined are
+    /// waited for, and their stages kept.
+    pub fn begin(&mut self, cuda: &Cuda, ip: usize, order: &[usize]) -> Done {
+        while let Some(copies) = self.copying.pop_front() {
+            let mut stage = vec![];
+            for copy in copies {
+                stage.push(copy.wait()?.0.into_inner());
+            }
+            self.stages.push(stage);
+        }
+        self.queued = (ip, order.to_vec(), 0);
+        self.queue(cuda)
+    }
+
+    /// Queues the copies of the rounds after those queued, as many as there are stages that no copy holds, after the
+    /// work that the GPU was given so far: of each matrix of each node, its part of each of the round's experts in
+    /// turn. A stage that an error lost is made again.
+    fn queue(&mut self, cuda: &Cuda) -> Done {
+        let (ip, ref order, ref mut rounds) = self.queued;
+        let frozen = self.frozen.get(ip).ok_or("a layer past the frozen experts")?;
+        let nodes = frozen.len();
+        while let Some(round) = order.chunks(self.round).nth(*rounds) {
+            if self.stages.len() + self.copying.len() < 2 {
+                let stage = self.room.iter().map(|&bytes| cuda.alloc(bytes.max(1)).map_err(text));
+                self.stages.push(stage.collect::<Result<Vec<_>>>()?);
+            }
+            let Some(stage) = self.stages.pop() else { break };
+            let mut copies = Vec::with_capacity(stage.len());
+            for (mp, to) in stage.into_iter().enumerate() {
+                let from = &frozen.get(mp % nodes).ok_or("a node past the frozen experts")?[mp / nodes];
+                let each = from.len() / EXPERTS;
+                let pieces: Vec<_> =
+                    round.iter().enumerate().map(|(z, &e)| (z * each, e * each..(e + 1) * each)).collect();
+                copies.push(cuda.copy_beside(to, Rc::clone(from), &pieces)?);
+            }
+            self.copying.push_back(copies);
+            *rounds += 1;
+        }
+        Ok(())
+    }
+
+    /// Streams the experts of `order` of layer `ip`, whose cache is `c`, a round at a time, and works out their
     /// pairs: those of round `r`'s experts are its `counts[r]` items, after those of the rounds before, from item
     /// `first` on of `items` and `toks`, as `group` gives them, of the tokens of `x` `[tokens][n]`, into their rows of
-    /// `act` and `y`.
+    /// `act` and `y`. The copies of the experts are those that [`begin`](Stream::begin) started, begun now where it was
+    /// not called for them: each round's work waits for its copies, and the copies of the round two after start then.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
@@ -187,32 +257,43 @@ impl Stream {
         (act, y, terms): (&mut Part<&mut Buffer<f32>>, &mut Part<&mut Buffer<f32>>, Terms<'_, '_>),
         tokens: usize,
     ) -> Done {
+        // Begun where its rounds are queued, none joined yet.
+        let (layer, ref queued, rounds) = self.queued;
+        if (layer, queued.as_slice(), rounds) != (ip, order, self.copying.len()) || rounds == 0 {
+            self.begin(cuda, ip, order)?;
+        }
         let (qc, qs, qg) = terms;
         let (n, nff) = (hp.n_embd, hp.n_ff_exp);
+        // An expert's bytes of each matrix at each node in the layer's format, as the copies lay them in a stage: less
+        // than the stage's room for one, which is for either format.
         let frozen = self.frozen.get(ip).ok_or("a layer past the frozen experts")?;
-        let nodes = frozen.len();
+        let eaches: Vec<[usize; 2]> = frozen.iter().map(|f| f.each_ref().map(|m| m.len() / EXPERTS)).collect();
+        let nodes = eaches.len();
         let mut first = first;
-        for (round, &count) in order.chunks(ROUND).zip(counts) {
-            for (p, matrices) in frozen.iter().enumerate() {
-                let pairs = experts::pairs(nff, p, nodes);
-                for (m, from) in matrices.iter().enumerate() {
-                    let (each, at) = (from.len() / EXPERTS, self.at[m][p]);
-                    for (z, &e) in round.iter().enumerate() {
-                        let mut to = self.staged.part_mut(at + z * each..at + (z + 1) * each).ok_or("a stage past")?;
-                        cuda.copy(&mut to, &from.part(e * each..(e + 1) * each).ok_or("an expert past a node's")?)?;
-                    }
-                    let per = [n / 64, nff / 64][m];
-                    let (groups, rows, base) = match m {
-                        0 => (per, 2 * pairs.len(), 2 * pairs.start * per),
-                        _ => (pairs.len() / 64, n, pairs.start / 64),
-                    };
-                    let g = grid([groups.div_ceil(32), rows, round.len()], [32, 1, 1]);
-                    let laid = self.staged.part(at..at + round.len() * each).ok_or("a stage past")?;
-                    let p = [per, groups, rows, shape(hp, m).0 * per, base, each, round.len()].map(|x| x as u32);
-                    let into = (&mut self.codes[m], &mut self.halves[m], &mut self.bytes[m]);
-                    unlay(k, c.format, m, g, &laid, into, p)?;
-                }
+        for (round, &count) in order.chunks(self.round).zip(counts) {
+            let copies = self.copying.pop_front().ok_or("a round's experts that no copy holds")?;
+            let mut stage = Vec::with_capacity(copies.len());
+            for copy in copies {
+                stage.push(copy.join()?.0);
             }
+            for (mp, laid) in stage.iter().enumerate() {
+                let (p, m) = (mp % nodes, mp / nodes);
+                let pairs = experts::pairs(nff, p, nodes);
+                let each = eaches[p][m];
+                let per = [n / 64, nff / 64][m];
+                let (groups, rows, base) = match m {
+                    0 => (per, 2 * pairs.len(), 2 * pairs.start * per),
+                    _ => (pairs.len() / 64, n, pairs.start / 64),
+                };
+                let g = grid([groups.div_ceil(32), rows, round.len()], [32, 1, 1]);
+                let laid = laid.part(..round.len() * each).ok_or("a stage past")?;
+                let p = [per, groups, rows, shape(hp, m).0 * per, base, each, round.len()].map(|x| x as u32);
+                let into = (&mut self.codes[m], &mut self.halves[m], &mut self.bytes[m]);
+                unlay(k, c.format, m, g, &laid, into, p)?;
+            }
+            // The round two after is copied to this stage once the GPU has put this round's experts back.
+            self.stages.push(stage);
+            self.queue(cuda)?;
             let count = count as usize;
             let (to, end) = (first, first + count);
             let mine = (
@@ -226,11 +307,11 @@ impl Stream {
             let mut a = act.part_mut(32 * to * nff..32 * end * nff).ok_or("activations past")?;
             let (gu, down) = ((&self.codes[0], scales(0)), (&self.codes[1], scales(1)));
             let q = (&mut *qc, &mut *qs, &mut *qg);
-            products::<1>(k, hp, gu, &c.factors[0], ROUND, mine, x, &mut a, count, tokens, q)?;
+            products::<1>(k, hp, gu, &c.factors[0], self.round, mine, x, &mut a, count, tokens, q)?;
             let mut out = y.part_mut(32 * to * n..32 * end * n).ok_or("outputs past")?;
             let q = (&mut *qc, &mut *qs, &mut *qg);
-            products::<0>(k, hp, down, &c.factors[1], ROUND, mine, &a, &mut out, count, tokens, q)?;
-            first = end;
+            products::<0>(k, hp, down, &c.factors[1], self.round, mine, &a, &mut out, count, tokens, q)?;
+            (first, self.streamed) = (end, self.streamed + round.len());
         }
         Ok(())
     }
