@@ -33,6 +33,7 @@ use kernite_graph::{Common, CpuPlace, Gpu, Graph, Mem, QueuePlace, Read};
 use kernite_graph_engine::Near;
 
 use crate::draft::Drafter;
+use crate::engine::SURE;
 use crate::experts::{self, Bank, NONE};
 use crate::shape::{ALONE, CHUNK, EXPERT_ROWS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, T_MAX, USED};
 use crate::weights::{Dense, Layer, Rows, Weights};
@@ -1632,7 +1633,8 @@ impl Memory {
         gpu.call(g, access, move |((kept, pos), x, (mut picks, mut sure))| -> Done {
             let next = *kept.get(2).ok_or("no token after those kept")?;
             let (head, at) = ((&w.unembed.w, rows), first(pos) + first(kept));
-            Ok(dc.guess(&k, &c, (&w.tok_norm, eps), &x, head, next, (&mut picks, &mut sure), at, guesses)?)
+            let outs = (&mut picks, &mut sure, SURE);
+            Ok(dc.guess(&k, &c, (&w.tok_norm, eps), &x, head, next, outs, at, guesses)?)
         });
         Ok(())
     }

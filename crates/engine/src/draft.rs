@@ -147,9 +147,11 @@ struct State {
     hout: Buffer<f32>,
     hidden: Buffer<f32>,
     logits: Buffer<f32>,
-    /// The token of the block and its guesses, `[block]`, and how sure the drafter is of each guess, `[block]`.
+    /// The token of the block and its guesses, `[block]`, and how sure the drafter is of each guess, `[block]`, and
+    /// of the guesses so far, `[1]`.
     picks: Buffer<u32>,
     sure: Buffer<f32>,
+    so_far: Buffer<f32>,
     /// A piece of a commit: the mixes of its taps, `[layers + 1][PIECE][n]`, normed, and a row of zeros after; and the
     /// layers' keys and values of its mixes, `[PIECE][layers][2 kv]`.
     mixes: Buffer<f32>,
@@ -350,6 +352,7 @@ impl Drafter {
             logits: f(tokens.len().next_multiple_of(4))?,
             picks: cuda.alloc::<u32>(b).map_err(text)?,
             sure: f(b)?,
+            so_far: f(1)?,
             mixes: f((layers + 1) * PIECE * n)?,
             normed: f(((layers + 1) * PIECE + 1) * n)?,
             kv_ctx: f(PIECE * layers * 2 * kv)?,
@@ -437,8 +440,10 @@ impl Drafter {
     /// Guesses `guesses` tokens after `anchor`, the token at position `pos` after those committed, whose embedding
     /// is `embedded` `[n]`, into `out`: each the token of the greatest logit of the vocabulary head `head`, BF16
     /// `[head_rows][n]` as words, of those of its tokens, a token past the rows of none; and how sure the drafter is of
-    /// each, its probability by the softmax of the logits, into `sure`. The model's first state of a token is its
-    /// embedding normed, by `tok_norm` and `eps`. The launches of a call at the GPU of a graph's.
+    /// each, its probability by the softmax of the logits, into `sure`, those after the first after which the product
+    /// of how sure it is of them is below `least` as they are, of logits that none wants: the head does not make them.
+    /// The model's first state of a token is its embedding normed, by `tok_norm` and `eps`. The launches of a call at
+    /// the GPU of a graph's.
     #[allow(clippy::too_many_arguments)]
     pub fn guess(
         &self,
@@ -448,7 +453,7 @@ impl Drafter {
         embedded: &impl Reads<f32>,
         (head, head_rows): (&impl Reads<u32>, usize),
         anchor: u32,
-        (out, sure): (&mut impl Writes<u32>, &mut impl Writes<f32>),
+        (out, sure, least): (&mut impl Writes<u32>, &mut impl Writes<f32>, f32),
         pos: usize,
         guesses: usize,
     ) -> Result<()> {
@@ -548,11 +553,16 @@ impl Drafter {
             k.draft.hidden(each(n, 1), &s.states, &s.hout, &w.hidden_out_b, &mut s.hidden, g32, n32).map_err(text)?;
             let (count, rows, quads) = (w.count as u32, head_rows as u32, (n / 8) as u32);
             let grid = Grid { blocks: [w.count.div_ceil(8) as u32, 1, 1], threads: [32, 8, 1], shared: 0 };
-            k.draft.head(grid, head, &w.tokens, &s.hidden, &mut s.logits, count, rows, quads).map_err(text)?;
+            // Of the first guess, whatever the drafter's last guesses left.
+            let least = if guess == 1 { f32::NEG_INFINITY } else { least };
+            let logits = &mut s.logits;
+            k.draft
+                .head(grid, head, &w.tokens, &s.hidden, logits, &s.so_far, least, count, rows, quads)
+                .map_err(text)?;
             let best = &mut part_mut(&mut s.picks, guess..guess + 1)?;
             k.vector.argmax(one, &s.logits, w.count.div_ceil(4) as u32, count, best).map_err(text)?;
             let quads = w.count.div_ceil(4) as u32;
-            k.draft.sure(one, &s.logits, &s.picks, &mut s.sure, quads, count, g32).map_err(text)?;
+            k.draft.sure(one, &s.logits, &s.picks, &mut s.sure, &mut s.so_far, quads, count, g32).map_err(text)?;
             let single = Grid { blocks: [1, 1, 1], threads: [1, 1, 1], shared: 0 };
             k.draft.pick(single, &w.tokens, &mut s.picks, count, g32).map_err(text)?;
         }
@@ -651,12 +661,19 @@ mod tests {
         }
         let (words, token, guesses) = (super::words(&head), 17u32, 7);
         let head_gpu = cuda.upload(&words).unwrap();
-        let (mut out, mut sure) = (cuda.alloc::<u32>(guesses).unwrap(), cuda.alloc::<f32>(guesses).unwrap());
+        let (mut out, mut sures) = (cuda.alloc::<u32>(guesses).unwrap(), cuda.alloc::<f32>(guesses).unwrap());
         let e = cuda.upload(&embedded).unwrap();
         let norm = cuda.upload(&tok_norm).unwrap();
-        gpu.guess(&k, &cuda, (&norm, 1e-6), &e, (&head_gpu, vocab), token, (&mut out, &mut sure), pos, guesses)
-            .unwrap();
-        let (picks, sure) = (out.read().unwrap(), sure.read().unwrap());
+        let mut guess = |least| {
+            let outs = (&mut out, &mut sures, least);
+            gpu.guess(&k, &cuda, (&norm, 1e-6), &e, (&head_gpu, vocab), token, outs, pos, guesses).unwrap();
+            (out.read().unwrap(), sures.read().unwrap())
+        };
+        let (picks, sure) = guess(0.0);
+        // Where the product of how sure the drafter is of the guesses is below the least wanted from the first on, the
+        // head makes no logits after the first's: each guess after it is the first again, of the first's logits.
+        let (first, first_sure) = guess(2.0);
+        assert_eq!((first, first_sure), (vec![picks[0]; guesses], vec![sure[0]; guesses]));
         let x = rms_norm(&embedded, Some(&tok_norm), 1e-6);
         let (want, logits) =
             reference.guesses(pos, &x, token, &head, &tokens[..tokens.len() - 1], Some(&picks)).unwrap();

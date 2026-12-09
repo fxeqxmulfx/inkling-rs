@@ -923,22 +923,26 @@ pub mod kernels {
     /// `quads` runs of 8 BF16 values a row as words, two values each, the first in the low half, and `x`, `quads` runs
     /// of 8 floats, into `y[r]`; of a token not below `rows`, minus infinity. A warp a token, `ctaid.x ntid.y + tid.y`:
     /// lane `tid.x` sums its runs, the `tid.x`th and every 32nd after, 4 at once, which the lanes add up by shuffles,
-    /// and the first lane writes the sum. Blocks of `[32, .]` threads.
+    /// and the first lane writes the sum. Blocks of `[32, .]` threads. Where `sure[0]`, how sure the drafter is of the
+    /// guesses before, as [`sure`] keeps it, is below `least`, it writes nothing: none of these logits is wanted.
     #[allow(clippy::too_many_arguments)]
     pub extern "ptx-kernel" fn head(
         w: *const u32,
         tokens: *const u32,
         x: *const f32,
         y: *mut f32,
+        sure: *const f32,
+        least: f32,
         count: u32,
         rows: u32,
         quads: u32,
     ) {
         let (lane, r, token, q, e, run): (u32, u32, u32, u32, u32, u32);
-        let (past, out): (pred, pred);
+        let (past, out, stop): (pred, pred, pred);
         let has: [pred; 4];
         let sums: [f32; 4];
-        let (at, at_x): (u64, u64);
+        let (at, at_x, at_sure): (u64, u64, u64);
+        let so_far: f32;
         mov.u32(lane, tid.x);
         mov.u32(r, ctaid.x);
         mov.u32(e, ntid.y);
@@ -947,8 +951,16 @@ pub mod kernels {
         for j in 0..4 {
             mov.f32(sums[j], 0.0);
         }
-        // A warp past the tokens, or of a token past the rows, sums none.
+        // A warp of logits none wants sums none, nor writes them; nor does a warp past the tokens, or of a token past
+        // the rows, sum any.
         setp.ge.u32(out, r, count);
+        mov.u32(e, 0);
+        mad.wide.u32(at_sure, e, 4, sure);
+        ld.global.nc.f32(so_far, [at_sure]);
+        setp.lt.f32(stop, so_far, least);
+        if stop {
+            bra(summed);
+        }
         if out {
             bra(summed);
         }
@@ -1015,6 +1027,9 @@ pub mod kernels {
         if past {
             ret();
         }
+        if stop {
+            ret();
+        }
         if out {
             mov.f32(sum, f32::NEG_INFINITY);
         }
@@ -1026,8 +1041,18 @@ pub mod kernels {
     /// probability, `1 / Σ exp(x[i] - x[picks[at]])`, into `sure[at]`; of an index not below `n`, 0. `x` has `quads`
     /// runs of 4, which hold the `n`. A block of whole warps, 1024 threads at most, of which thread `tid.x` sums its
     /// runs, the `tid.x`th and every `ntid.x`th after; then the lanes add theirs up by shuffles, and the first thread
-    /// the warps', which it reads from shared memory.
-    pub extern "ptx-kernel" fn sure(x: *const f32, picks: *const u32, sure: *mut f32, quads: u32, n: u32, at: u32) {
+    /// the warps', which it reads from shared memory. Into `so_far[0]` it writes the product of how sure the drafter
+    /// is of the guesses up to this one: of guess 1, this one's; of another, what `so_far[0]` holds times this one's.
+    #[allow(clippy::too_many_arguments)]
+    pub extern "ptx-kernel" fn sure(
+        x: *const f32,
+        picks: *const u32,
+        sure: *mut f32,
+        so_far: *mut f32,
+        quads: u32,
+        n: u32,
+        at: u32,
+    ) {
         let sums: shared<[f32; 1024]>;
         let (t, size, q, i, best, base, mine): (u32, u32, u32, u32, u32, u32, u32);
         let (past, take): (pred, pred);
@@ -1098,6 +1123,17 @@ pub mod kernels {
         }
         mad.wide.u32(at_sure, at, 4, sure);
         st.global.f32([at_sure], sum);
+        let (before, zero): (f32, u32);
+        let at_so_far: u64;
+        mov.u32(zero, 0);
+        mad.wide.u32(at_so_far, zero, 4, so_far);
+        mov.f32(before, 1.0);
+        setp.ge.u32(past, at, 2);
+        if past {
+            ld.global.f32(before, [at_so_far]);
+        }
+        mul.rn.f32(sum, before, sum);
+        st.global.f32([at_so_far], sum);
     }
 
     /// The token of a guess, `picks[at]`, an index of the `count` of `tokens`: the token there, which an index not

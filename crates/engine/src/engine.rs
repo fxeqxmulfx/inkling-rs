@@ -157,7 +157,7 @@ fn page(t: usize, cycle: bool) -> usize {
 /// where the sequence keeps 95% of the guesses the drafter is 0.95 sure of and fewer than 40% of those under 0.6: of
 /// the cycles of its logs, products from 0.85 to 0.93 give the most tokens a second. It decodes code 1.09 times as
 /// fast as cycles of 2 guesses, and prose of 4 guesses 1.07 times as fast as steps of a token.
-const SURE: f32 = 0.9;
+pub(crate) const SURE: f32 = 0.9;
 
 /// How many of the drafter's guesses a cycle checks, of how sure it is of each, `sure`: those up to the first after
 /// which the product of their sureness is below [`SURE`], one at least.
