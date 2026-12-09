@@ -235,7 +235,7 @@ fn gemv_of<const P: usize>(
     let before = tokens.count.saturating_sub(1) as u32;
     let (xs, xs2) = (before * tx + quads, if P == 2 { before * tx2 + quads } else { 0 });
     match d.rows {
-        8192.. => k.dense.gemv::<32, P>(
+        8192.. => k.dense.gemv::<32, P, 1>(
             block(32),
             w,
             x,
@@ -257,8 +257,9 @@ fn gemv_of<const P: usize>(
             tx,
             tx2,
             ty,
+            tokens.count as u32,
         )?,
-        4096.. => k.dense.gemv::<8, P>(
+        4096.. => k.dense.gemv::<8, P, 1>(
             block(8),
             w,
             x,
@@ -280,8 +281,9 @@ fn gemv_of<const P: usize>(
             tx,
             tx2,
             ty,
+            tokens.count as u32,
         )?,
-        _ => k.dense.gemv::<2, P>(
+        _ => k.dense.gemv::<2, P, 1>(
             block(2),
             w,
             x,
@@ -303,6 +305,7 @@ fn gemv_of<const P: usize>(
             tx,
             tx2,
             ty,
+            tokens.count as u32,
         )?,
     }
     Ok(())
@@ -341,7 +344,7 @@ fn gemv_three(
     let [second, third, xs, gs] = [ends[0], ends[1], xs / 8, gs / 8].map(|x| x as u32);
     let [zx, zg] = apart.map(|a| (a / 8) as u32);
     match r {
-        32 => k.dense.gemv::<32, 1>(
+        32 => k.dense.gemv::<32, 1, 1>(
             block(32),
             &d.w,
             x,
@@ -363,8 +366,9 @@ fn gemv_three(
             tx,
             tx2,
             ty,
+            tokens.count as u32,
         )?,
-        8 => k.dense.gemv::<8, 1>(
+        8 => k.dense.gemv::<8, 1, 1>(
             block(8),
             &d.w,
             x,
@@ -386,8 +390,9 @@ fn gemv_three(
             tx,
             tx2,
             ty,
+            tokens.count as u32,
         )?,
-        _ => k.dense.gemv::<2, 1>(
+        _ => k.dense.gemv::<2, 1, 1>(
             block(2),
             &d.w,
             x,
@@ -409,6 +414,7 @@ fn gemv_three(
             tx,
             tx2,
             ty,
+            tokens.count as u32,
         )?,
     }
     Ok(())
@@ -2672,7 +2678,7 @@ impl Memory {
                 let block = grid([t, GATES / 2, count], [32 * (2 * n).div_ceil(256).min(16), 1, 1]);
                 let [rows, zx, zx2, xs, xs2] = [GATES, step * tn / 8, tn / 8, ins * tn / 8, count * tn / 8];
                 let [rows, zx, zx2, xs, xs2, products] = [rows, zx, zx2, xs, xs2, count].map(|x| x as u32);
-                Ok(k.dense.gemv::<2, 2>(
+                Ok(k.dense.gemv::<2, 2, 1>(
                     block,
                     &down,
                     &x,
@@ -2694,6 +2700,7 @@ impl Memory {
                     quads,
                     quads,
                     products * rows,
+                    t as u32,
                 )?)
             });
         } else {

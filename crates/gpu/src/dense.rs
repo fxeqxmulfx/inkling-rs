@@ -22,11 +22,16 @@ pub mod kernels {
     /// from `third`, which are multiples of `R`, with `g` `zg` runs on, of the `gs` it has: three inputs of one
     /// matrix's rows, each its own norm.
     ///
-    /// A grid of more than one block along x takes as many tokens, each as a grid of one takes it: token `ctaid.x`'s
-    /// inputs are `tx` runs on in `x` and `tx2` in `x2`, of the `xs` and `xs2` runs that the two have, and its products
-    /// `ty` floats on in `y`, of which a product's rows past `ty` are not written.
-    #[instances((2, 0), (8, 0), (32, 0), (2, 1), (8, 1), (32, 1), (2, 2), (8, 2), (32, 2))]
-    pub extern "ptx-kernel" fn gemv<const R: usize, const P: usize>(
+    /// A block takes `T` tokens, `ctaid.x` and those a grid's width after it, `nctaid.x` apart, of the `tokens` there
+    /// are: token `i`'s inputs are `i tx` runs on in `x` and `i tx2` in `x2`, of the `xs` and `xs2` runs that the two
+    /// have, and its products `i ty` floats on in `y`, of which a product's rows past `ty` are not written. It reads
+    /// each run of its rows once for all its tokens, and sums each token's products as a block of one token sums them,
+    /// in the same order, so that they are the same whatever `T` is. Its sums, `(1 + P / 2) R T`, are 64 at most.
+    #[instances(
+        (2, 0, 1), (8, 0, 1), (32, 0, 1), (2, 1, 1), (8, 1, 1), (32, 1, 1), (2, 2, 1), (8, 2, 1), (32, 2, 1),
+        (8, 0, 4), (8, 0, 8)
+    )]
+    pub extern "ptx-kernel" fn gemv<const R: usize, const P: usize, const T: usize>(
         w: *const u32,
         x: *const f32,
         x2: *const f32,
@@ -47,24 +52,31 @@ pub mod kernels {
         tx: u32,
         tx2: u32,
         ty: u32,
+        tokens: u32,
     ) {
         let sums: shared<[f32; 512]>;
         let sums2: shared<[f32; 512]>;
         let squares: shared<[f32; 1024]>;
-        let (t, size, row, z, token): (u32, u32, u32, u32, u32);
-        mov.u32(token, ctaid.x);
+        let (t, size, row, z, first, width, token): (u32, u32, u32, u32, u32, u32, u32);
+        mov.u32(first, ctaid.x);
+        mov.u32(width, nctaid.x);
         mov.u32(t, tid.x);
         mov.u32(size, ntid.x);
         mov.u32(row, ctaid.y);
         mul.lo.u32(row, row, R as u32);
         mov.u32(z, ctaid.z);
-        // The sums of each row, of the first half and of the second, and the squares of each half.
+        // Of each token, the sums of each row, of the first half and of the second, and the squares of each half:
+        // token `k`'s sum of row `r` of half `h` is `acc[(k (1 + P / 2) + h) R + r]`, and its squares `ss[2 k + h]`.
         let acc: [f32; 64];
-        let ss: [f32; 2];
-        for h in 0..2 {
-            mov.f32(ss[h], 0.0);
-            for r in 0..R {
-                mov.f32(acc[h * R + r], 0.0);
+        let ss: [f32; 16];
+        for k in 0..T {
+            for h in 0..2 {
+                mov.f32(ss[2 * k + h], 0.0);
+            }
+            for h in 0..1 + P / 2 {
+                for r in 0..R {
+                    mov.f32(acc[(k * (1 + P / 2) + h) * R + r], 0.0);
+                }
             }
         }
         let (q, e, last): (u32, u32, u32);
@@ -91,37 +103,42 @@ pub mod kernels {
             if past {
                 bra(half_summed);
             }
-            let xv: [f32; 8];
+            // Each token's run of 8 inputs, `xv[8 k]` on, of which the block's alone loads.
+            let xv: [f32; 64];
             let (at_x, xq, xt): (u64, u32, u32);
             let has: pred;
-            for i in 0..8 {
+            for i in 0..8 * T {
                 mov.f32(xv[i], 0.0);
             }
-            if h == 0 {
-                // The run of each input, of which the block's alone loads.
-                mad.lo.u32(xq, z, zx, q);
-                mad.lo.u32(xt, token, tx, xq);
-                for j in 0..3 {
-                    setp.ge.u32(has, xt, xs);
+            for k in 0..T {
+                let o = 8 * k;
+                mad.lo.u32(token, width, k as u32, first);
+                if h == 0 {
+                    // The run of each input, of which the block's alone loads.
+                    mad.lo.u32(xq, z, zx, q);
+                    mad.lo.u32(xt, token, tx, xq);
+                    for j in 0..3 {
+                        setp.ge.u32(has, xt, xs);
+                        if has {
+                            bra(past_x);
+                        }
+                        mad.wide.u32(at_x, xt, 32, x);
+                        if ins[j] {
+                            ld.global.nc.v4.f32((xv[o], xv[o + 1], xv[o + 2], xv[o + 3]), [at_x]);
+                            ld.global.nc.v4.f32((xv[o + 4], xv[o + 5], xv[o + 6], xv[o + 7]), [at_x + 16]);
+                        }
+                        add.u32(xt, xt, zx);
+                    }
+                    label(past_x);
+                } else {
+                    mad.lo.u32(xq, z, zx2, q);
+                    mad.lo.u32(xt, token, tx2, xq);
+                    setp.lt.u32(has, xt, xs2);
+                    mad.wide.u32(at_x, xt, 32, x2);
                     if has {
-                        bra(past_x);
+                        ld.global.nc.v4.f32((xv[o], xv[o + 1], xv[o + 2], xv[o + 3]), [at_x]);
+                        ld.global.nc.v4.f32((xv[o + 4], xv[o + 5], xv[o + 6], xv[o + 7]), [at_x + 16]);
                     }
-                    mad.wide.u32(at_x, xt, 32, x);
-                    if ins[j] {
-                        ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at_x]);
-                        ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at_x + 16]);
-                    }
-                    add.u32(xt, xt, zx);
-                }
-                label(past_x);
-            } else {
-                mad.lo.u32(xq, z, zx2, q);
-                mad.lo.u32(xt, token, tx2, xq);
-                setp.lt.u32(has, xt, xs2);
-                mad.wide.u32(at_x, xt, 32, x2);
-                if has {
-                    ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at_x]);
-                    ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at_x + 16]);
                 }
             }
             if P > 0 {
@@ -144,9 +161,11 @@ pub mod kernels {
                     add.u32(gq, gq, zg);
                 }
                 label(past_g);
-                for i in 0..8 {
-                    fma.rn.f32(ss[h], xv[i], xv[i], ss[h]);
-                    mul.rn.f32(xv[i], xv[i], gv[i]);
+                for k in 0..T {
+                    for i in 0..8 {
+                        fma.rn.f32(ss[2 * k + h], xv[8 * k + i], xv[8 * k + i], ss[2 * k + h]);
+                        mul.rn.f32(xv[8 * k + i], xv[8 * k + i], gv[i]);
+                    }
                 }
             }
             for r in 0..R {
@@ -167,8 +186,11 @@ pub mod kernels {
                     mov.b32(lo, b);
                     and.b32(b, v[j], 0xffff0000);
                     mov.b32(hi, b);
-                    fma.rn.f32(acc[h * R + r], lo, xv[2 * j], acc[h * R + r]);
-                    fma.rn.f32(acc[h * R + r], hi, xv[2 * j + 1], acc[h * R + r]);
+                    for k in 0..T {
+                        let a = (k * (1 + P / 2) + h) * R + r;
+                        fma.rn.f32(acc[a], lo, xv[8 * k + 2 * j], acc[a]);
+                        fma.rn.f32(acc[a], hi, xv[8 * k + 2 * j + 1], acc[a]);
+                    }
                 }
             }
             add.u32(q, q, size);
@@ -176,42 +198,57 @@ pub mod kernels {
             label(half_summed);
         }
         label(summed);
-        // Each round halves the sums a lane has: it keeps the half of its rows whose bit is its own, and adds the
-        // other lane's sums of them, which takes the half it gives. Then the lanes of a row add up their sums, and of a
-        // normed input all the lanes their squares.
-        for h in 0..1 + P / 2 {
-            for half in [16usize, 8, 4, 2, 1] {
-                if half < R {
-                    let (bit, mine): (u32, pred);
-                    and.b32(bit, t, half as u32);
-                    setp.ne.u32(mine, bit, 0);
-                    for i in 0..half {
-                        let (keep, give, got): (f32, f32, f32);
-                        selp.f32(keep, acc[h * R + i + half], acc[h * R + i], mine);
-                        selp.f32(give, acc[h * R + i], acc[h * R + i + half], mine);
-                        shfl.sync.bfly.b32(got, give, half as u32, 31, 0xffffffff);
-                        add.rn.f32(acc[h * R + i], keep, got);
+        // Of each token, each round halves the sums a lane has: it keeps the half of its rows whose bit is its own, and
+        // adds the other lane's sums of them, which takes the half it gives. Then the lanes of a row add up their sums,
+        // and of a normed input all the lanes their squares.
+        for k in 0..T {
+            for h in 0..1 + P / 2 {
+                let a = (k * (1 + P / 2) + h) * R;
+                for half in [16usize, 8, 4, 2, 1] {
+                    if half < R {
+                        let (bit, mine): (u32, pred);
+                        and.b32(bit, t, half as u32);
+                        setp.ne.u32(mine, bit, 0);
+                        for i in 0..half {
+                            let (keep, give, got): (f32, f32, f32);
+                            selp.f32(keep, acc[a + i + half], acc[a + i], mine);
+                            selp.f32(give, acc[a + i], acc[a + i + half], mine);
+                            shfl.sync.bfly.b32(got, give, half as u32, 31, 0xffffffff);
+                            add.rn.f32(acc[a + i], keep, got);
+                        }
+                    }
+                }
+                for apart in [1usize, 2, 4, 8, 16] {
+                    let got: f32;
+                    if apart >= R {
+                        shfl.sync.bfly.b32(got, acc[a], apart as u32, 31, 0xffffffff);
+                        add.rn.f32(acc[a], acc[a], got);
+                    }
+                    if P > 0 {
+                        shfl.sync.bfly.b32(got, ss[2 * k + h], apart as u32, 31, 0xffffffff);
+                        add.rn.f32(ss[2 * k + h], ss[2 * k + h], got);
                     }
                 }
             }
-            for apart in [1usize, 2, 4, 8, 16] {
-                let got: f32;
-                if apart >= R {
-                    shfl.sync.bfly.b32(got, acc[h * R + 0], apart as u32, 31, 0xffffffff);
-                    add.rn.f32(acc[h * R + 0], acc[h * R + 0], got);
-                }
-                if P > 0 {
-                    shfl.sync.bfly.b32(got, ss[h], apart as u32, 31, 0xffffffff);
-                    add.rn.f32(ss[h], ss[h], got);
-                }
-            }
         }
-        // Each thread's sums at `tid.x` of the shared sums; the first `R` threads add up each row's, and of a normed
-        // input the first lane's squares of each warp.
-        let (base, base2, base_s, mine): (u32, u32, u32, u32);
+        // A token at a time: each thread's sums at `tid.x` of the shared sums; the first `R` threads add up each row's,
+        // and of a normed input the first lane's squares of each warp, and write them; then the next token's sums take
+        // the places of these, and its products are a grid's width on.
+        let (base, base2, base_s, mine, round): (u32, u32, u32, u32, u32);
         mov.u32(base, sums);
         mov.u32(base2, sums2);
         mov.u32(base_s, squares);
+        let (total, v): (f32, f32);
+        let totals: [f32; 2];
+        let (j, at): (u32, u32);
+        let (own, at_y): (u32, u64);
+        mov.u32(round, 0);
+        mov.u32(token, first);
+        label(each_token);
+        setp.ge.u32(past, round, T as u32);
+        if past {
+            bra(done);
+        }
         setp.ge.u32(past, t, 512);
         if past {
             bra(stored);
@@ -233,11 +270,8 @@ pub mod kernels {
         bar.sync(0);
         setp.ge.u32(past, t, R as u32);
         if past {
-            ret();
+            bra(written);
         }
-        let (total, v): (f32, f32);
-        let totals: [f32; 2];
-        let (j, at): (u32, u32);
         for h in 0..1 + P / 2 {
             mov.f32(totals[h], 0.0);
             mov.u32(j, t);
@@ -286,24 +320,39 @@ pub mod kernels {
                 add.rn.f32(total, total, v);
             }
         }
-        // Only a row below `rows`, of a product below `products`.
-        let (own, at_y): (u32, u64);
+        // Only a row below `rows`, of a product below `products`, of a token below `tokens`.
         add.u32(own, row, t);
         setp.ge.u32(past, own, rows);
         if past {
-            ret();
+            bra(written);
         }
         setp.ge.u32(past, z, products);
         if past {
-            ret();
+            bra(written);
+        }
+        setp.ge.u32(past, token, tokens);
+        if past {
+            bra(written);
         }
         mad.lo.u32(own, z, rows, own);
         setp.ge.u32(past, own, ty);
         if past {
-            ret();
+            bra(written);
         }
         mad.lo.u32(own, token, ty, own);
         mad.wide.u32(at_y, own, 4, y);
         st.global.f32([at_y], total);
+        label(written);
+        bar.sync(0);
+        for i in 0..(T - 1) * (1 + P / 2) * R {
+            mov.f32(acc[i], acc[i + (1 + P / 2) * R]);
+        }
+        for i in 0..2 * (T - 1) {
+            mov.f32(ss[i], ss[i + 2]);
+        }
+        add.u32(token, token, width);
+        add.u32(round, round, 1);
+        bra(each_token);
+        label(done);
     }
 }
