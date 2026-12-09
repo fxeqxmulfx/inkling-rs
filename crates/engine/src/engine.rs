@@ -524,11 +524,14 @@ impl Engine {
     }
 
     /// Puts in each layer's cache the most used experts that it does not hold in the slots of the least used it holds,
-    /// as [`Cached::swaps`] chooses them, `most` at most, once the swaps before are done: where the GPU streams
-    /// experts, it copies them from the nodes beside the runs, and [`land`](Engine::land) puts them in the slots; else
-    /// the host reads them from the checkpoint now.
+    /// as [`Cached::swaps`] chooses them, `most` at most: where the GPU streams experts, it copies them from the nodes
+    /// beside the runs, and [`land`](Engine::land) puts them in the slots; else the host reads them from the
+    /// checkpoint now. Where the swaps before are not all in their slots, it waits for the next step: a round that
+    /// waited for their copies kept the GPU waiting after a cache grew by 90 experts.
     fn swap(&mut self, most: usize) -> Result<()> {
-        self.land(true)?;
+        if self.given.stream.as_ref().is_some_and(|stream| stream.borrow().swapping()) {
+            return Ok(());
+        }
         let uses = &self.given.uses;
         let swaps: Vec<_> =
             self.given.cached.iter().enumerate().map(|(i, c)| c.borrow().swaps(&uses.of(i), most)).collect();

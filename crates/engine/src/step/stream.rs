@@ -217,13 +217,13 @@ impl Stream {
     }
 
     /// Starts the swaps of each layer's cache, `swaps[i]` `(out, e)` each: the GPU copies each expert `e` from the
-    /// nodes beside the runs, a round of a layer's at a time, into the stages that no copy holds, and
+    /// nodes beside the runs, as many of a layer's at a time as a stage holds, into the stages that no copy holds, and
     /// [`land`](Stream::land) puts them in the slots of the experts `out`. A swap that takes the host's reads of the
     /// checkpoint and a wait for the copies between two runs kept the GPU waiting 80 ms after a prompt, where it put 81
     /// experts in the cache, and 12 to 24 ms after each 32 tokens of the next 100.
     pub fn swap(&mut self, cuda: &Cuda, swaps: &[Vec<(usize, usize)>]) -> Done {
         for (layer, swaps) in swaps.iter().enumerate() {
-            for round in swaps.chunks(self.round) {
+            for round in swaps.chunks(self.holds(layer)) {
                 self.waiting.push_back((layer, round.iter().map(|&(out, e)| (Some(out), e)).collect()));
             }
         }
@@ -236,11 +236,23 @@ impl Stream {
     /// batch's and it took 90 experts more.
     pub fn fill(&mut self, cuda: &Cuda, coming: &[(usize, usize, usize)]) -> Done {
         for layer in coming.chunk_by(|a, b| a.0 == b.0) {
-            for round in layer.chunks(self.round) {
+            for round in layer.chunks(self.holds(layer[0].0)) {
                 self.waiting.push_back((round[0].0, round.iter().map(|&(_, e, _)| (None, e)).collect()));
             }
         }
         self.copy_swaps(cuda)
+    }
+
+    /// The experts of `layer` that a stage holds: a round's of the larger format, and more of the smaller.
+    fn holds(&self, layer: usize) -> usize {
+        let Some(frozen) = self.frozen.get(layer) else { return self.round };
+        let each = |mp: usize| frozen.get(mp % frozen.len()).map_or(0, |f| f[mp / frozen.len()].len() / EXPERTS);
+        self.room.iter().enumerate().map(|(mp, &room)| room / each(mp).max(1)).min().unwrap_or(self.round).max(1)
+    }
+
+    /// Whether it has swaps whose experts it has not put in their slots.
+    pub fn swapping(&self) -> bool {
+        !(self.waiting.is_empty() && self.swapping.is_empty())
     }
 
     /// Starts the copies of the swaps waiting, as many rounds as there are stages that no copy holds.
