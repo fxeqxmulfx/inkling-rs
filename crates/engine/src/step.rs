@@ -216,7 +216,7 @@ fn gemv_normed(
 
 /// `y = d x` of `x` as `gemv` takes it of `P`, of `tokens`: of a block for each 2, 4, 8 or 32 rows, as many as leave
 /// the GPU some 500 blocks at least, which keep more of its reads in flight, and of a warp for each 256 of `k`, 16 at
-/// most.
+/// most. A block takes as many of several tokens as [`per_block`] says, and reads its rows once for them.
 #[allow(clippy::too_many_arguments)]
 fn gemv_of<const P: usize>(
     k: &Kernels,
@@ -225,114 +225,46 @@ fn gemv_of<const P: usize>(
     x2: &impl Reads<f32>,
     g: &impl Reads<f32>,
     y: &mut impl Writes<f32>,
-    eps: f32,
+    e: f32,
     tokens: Tokens,
 ) -> Done {
-    let (rows, quads) = (d.rows as u32, (d.k / 8 / P.max(1)) as u32);
-    let block = |r: usize| grid([tokens.count, d.rows.div_ceil(r), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
-    let (w, [tx, tx2, ty]) = (&d.w, tokens.params());
+    let (rs, q) = (d.rows as u32, (d.k / 8 / P.max(1)) as u32);
+    let (w, [tx, tx2, ty], n, o) = (&d.w, tokens.params(), tokens.count as u32, ONE);
     // The runs of the tokens before the last and of the last.
     let before = tokens.count.saturating_sub(1) as u32;
-    let (xs, xs2) = (before * tx + quads, if P == 2 { before * tx2 + quads } else { 0 });
-    match d.rows {
-        8192.. => k.dense.gemv::<32, P, 1>(
-            block(32),
-            w,
-            x,
-            x2,
-            g,
-            y,
-            rows,
-            quads,
-            eps,
-            0,
-            0,
-            xs,
-            xs2,
-            1,
-            ONE,
-            ONE,
-            0,
-            quads,
-            tx,
-            tx2,
-            ty,
-            tokens.count as u32,
-        )?,
-        4096.. => k.dense.gemv::<8, P, 1>(
-            block(8),
-            w,
-            x,
-            x2,
-            g,
-            y,
-            rows,
-            quads,
-            eps,
-            0,
-            0,
-            xs,
-            xs2,
-            1,
-            ONE,
-            ONE,
-            0,
-            quads,
-            tx,
-            tx2,
-            ty,
-            tokens.count as u32,
-        )?,
-        2048.. => k.dense.gemv::<4, P, 1>(
-            block(4),
-            w,
-            x,
-            x2,
-            g,
-            y,
-            rows,
-            quads,
-            eps,
-            0,
-            0,
-            xs,
-            xs2,
-            1,
-            ONE,
-            ONE,
-            0,
-            quads,
-            tx,
-            tx2,
-            ty,
-            tokens.count as u32,
-        )?,
-        _ => k.dense.gemv::<2, P, 1>(
-            block(2),
-            w,
-            x,
-            x2,
-            g,
-            y,
-            rows,
-            quads,
-            eps,
-            0,
-            0,
-            xs,
-            xs2,
-            1,
-            ONE,
-            ONE,
-            0,
-            quads,
-            tx,
-            tx2,
-            ty,
-            tokens.count as u32,
-        )?,
+    let (xs, xs2) = (before * tx + q, if P == 2 { before * tx2 + q } else { 0 });
+    let r = match d.rows {
+        8192.. => 32,
+        4096.. => 8,
+        2048.. => 4,
+        _ => 2,
+    };
+    let threads = 32 * d.k.div_ceil(256).clamp(1, 16);
+    let t = per_block(r, P, threads, tokens.count);
+    let b = grid([tokens.count.div_ceil(t), d.rows.div_ceil(r), 1], [threads, 1, 1]);
+    let kd = &k.dense;
+    match (r, t) {
+        (32, 2) => kd.gemv::<32, 1, 2>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
+        (32, _) => kd.gemv::<32, P, 1>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
+        (8, _) => kd.gemv::<8, P, 1>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
+        (4, 2) => kd.gemv::<4, 0, 2>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
+        (4, _) => kd.gemv::<4, P, 1>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
+        _ => kd.gemv::<2, P, 1>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
     }
     Ok(())
+}
+
+/// The tokens a block of `gemv` of `r` rows of `P` and of `threads` takes of `count` tokens each alone: of 4 at least,
+/// 2 of normed inputs in blocks of 32 rows, whose 64 sums leave a thread registers enough for 384 threads at most, and
+/// of plain inputs in blocks of 4; else 1. A block of 2 reads its rows once for both, where each token's own blocks
+/// read them again from the L2 cache: on this PC, of 8 tokens, the projections of a token take 84 us where they took
+/// 98, and the attention's output 41 where 51; but of 3 tokens at most, the fewer blocks keep fewer reads in flight.
+fn per_block(r: usize, p: usize, threads: usize, count: usize) -> usize {
+    match (r, p, count) {
+        (32, 1, 4..) if threads <= 384 => 2,
+        (4, 0, 4..) => 2,
+        _ => 1,
+    }
 }
 
 /// The `second` and `third` of `gemv` that leave all rows to one input.
@@ -355,8 +287,7 @@ fn gemv_three(
     eps: f32,
     tokens: Tokens,
 ) -> Done {
-    let (rows, quads, [tx, tx2, ty]) = (d.rows as u32, (d.k / 8) as u32, tokens.params());
-    let block = |r: usize| grid([tokens.count, d.rows.div_ceil(r), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
+    let (rs, q, [tx, tx2, ty], n) = (d.rows as u32, (d.k / 8) as u32, tokens.params(), tokens.count as u32);
     let r = match d.rows {
         8192.. => 32,
         4096.. => 8,
@@ -367,79 +298,15 @@ fn gemv_three(
     }
     let [second, third, xs, gs] = [ends[0], ends[1], xs / 8, gs / 8].map(|x| x as u32);
     let [zx, zg] = apart.map(|a| (a / 8) as u32);
-    match r {
-        32 => k.dense.gemv::<32, 1, 1>(
-            block(32),
-            &d.w,
-            x,
-            x,
-            g,
-            y,
-            rows,
-            quads,
-            eps,
-            zx,
-            0,
-            xs,
-            0,
-            1,
-            second,
-            third,
-            zg,
-            gs,
-            tx,
-            tx2,
-            ty,
-            tokens.count as u32,
-        )?,
-        8 => k.dense.gemv::<8, 1, 1>(
-            block(8),
-            &d.w,
-            x,
-            x,
-            g,
-            y,
-            rows,
-            quads,
-            eps,
-            zx,
-            0,
-            xs,
-            0,
-            1,
-            second,
-            third,
-            zg,
-            gs,
-            tx,
-            tx2,
-            ty,
-            tokens.count as u32,
-        )?,
-        _ => k.dense.gemv::<2, 1, 1>(
-            block(2),
-            &d.w,
-            x,
-            x,
-            g,
-            y,
-            rows,
-            quads,
-            eps,
-            zx,
-            0,
-            xs,
-            0,
-            1,
-            second,
-            third,
-            zg,
-            gs,
-            tx,
-            tx2,
-            ty,
-            tokens.count as u32,
-        )?,
+    let threads = 32 * d.k.div_ceil(256).clamp(1, 16);
+    let t = per_block(r, 1, threads, tokens.count);
+    let b = grid([tokens.count.div_ceil(t), d.rows.div_ceil(r), 1], [threads, 1, 1]);
+    let (kd, w, (s2, s3), e) = (&k.dense, &d.w, (second, third), eps);
+    match (r, t) {
+        (32, 2) => kd.gemv::<32, 1, 2>(b, w, x, x, g, y, rs, q, e, zx, 0, xs, 0, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
+        (32, _) => kd.gemv::<32, 1, 1>(b, w, x, x, g, y, rs, q, e, zx, 0, xs, 0, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
+        (8, _) => kd.gemv::<8, 1, 1>(b, w, x, x, g, y, rs, q, e, zx, 0, xs, 0, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
+        _ => kd.gemv::<2, 1, 1>(b, w, x, x, g, y, rs, q, e, zx, 0, xs, 0, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
     }
     Ok(())
 }

@@ -29,7 +29,7 @@ pub mod kernels {
     /// in the same order, so that they are the same whatever `T` is. Its sums, `(1 + P / 2) R T`, are 64 at most.
     #[instances(
         (2, 0, 1), (4, 0, 1), (8, 0, 1), (32, 0, 1), (2, 1, 1), (4, 1, 1), (8, 1, 1), (32, 1, 1), (2, 2, 1),
-        (8, 2, 1), (32, 2, 1), (8, 0, 4), (8, 0, 8)
+        (8, 2, 1), (32, 2, 1), (8, 0, 4), (8, 0, 8), (32, 1, 2), (4, 0, 2)
     )]
     pub extern "ptx-kernel" fn gemv<const R: usize, const P: usize, const T: usize>(
         w: *const u32,
@@ -364,7 +364,7 @@ mod tests {
     use super::kernels::Kernels;
 
     /// The products of `gemv` are within the rounding of f32 of the matrix's times the input, normed or not, of each
-    /// count of rows a block; and a block of 4 or 8 tokens gives each token's, bit for bit, as a block of one, of a
+    /// count of rows a block; and a block of 2, 4 or 8 tokens gives each token's, bit for bit, as a block of one, of a
     /// count of tokens that is not a multiple of them, past whose products it writes nothing. It runs where a GPU is.
     #[test]
     fn a_block_of_tokens_sums_each_as_a_block_of_one() {
@@ -417,6 +417,8 @@ mod tests {
                     (32, 1, 1) => go!(32, 1, 1),
                     (8, 0, 4) => go!(8, 0, 4),
                     (8, 0, 8) => go!(8, 0, 8),
+                    (32, 1, 2) => go!(32, 1, 2),
+                    (4, 0, 2) => go!(4, 0, 2),
                     _ => unreachable!(),
                 }
                 .unwrap();
@@ -448,9 +450,11 @@ mod tests {
                     assert!(got[tokens * rows..].iter().all(|&v| v == BEYOND), "{rows}x{cols}, P {p}, R {r}");
                 }
             }
-            let one = run(8, 0, 1);
-            for t in [4, 8].into_iter().filter(|&t| t < 8 || threads <= 384) {
-                assert_eq!(run(8, 0, t), one, "{rows}x{cols} of {tokens} tokens, {t} a block");
+            // Each of a block's tokens as a block of one's, of the blocks of tokens that the engine and the drafter take.
+            let blocks = [(8, 0, 4), (8, 0, 8), (32, 1, 2), (4, 0, 2)];
+            for (r, p, t) in blocks.into_iter().filter(|&(r, _, t)| r * t < 64 || threads <= 384) {
+                let what = format!("{rows}x{cols}, P {p}, R {r}, of {tokens} tokens, {t} a block");
+                assert_eq!(run(r, p, t), run(r, p, 1), "{what}");
             }
         }
     }
