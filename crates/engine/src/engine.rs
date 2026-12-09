@@ -636,6 +636,9 @@ impl Engine {
     /// step of it alone gives, bit for bit.
     pub fn alone(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         self.settle()?;
+        if tokens.len() > 1 {
+            self.memory.alone(&mut self.graph, &self.given.cuda)?;
+        }
         self.step(tokens, Want::Logits, true, false)?;
         let (padded, vocab) = (self.hp.n_vocab_padded, self.hp.n_vocab);
         let logits = self.memory.logits_host.host(&self.graph).map_err(text)?;

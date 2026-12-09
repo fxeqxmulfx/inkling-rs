@@ -480,15 +480,16 @@ pub struct Memory {
     /// window's, 1s.
     taus: Mem<Buffer<f32>>,
     ones: Mem<Buffer<f32>>,
-    /// The queries and relative states clipped; of a token, the relative biases `[extent][24]`, the partials of each
-    /// query head of a kv head and their most scores and sums, `[chunks][8][128]` each, the nodes' first where they
-    /// hold positions of the token's, one each; and the attention's output, `[t][3072]`, and its projection, of a batch
-    /// after the 3 rows of its convolution's ring.
+    /// The queries and relative states clipped; of each token alone, the relative biases `[extent][24]`, the partials
+    /// of each query head of a kv head and their most scores and sums, `[partials][8][128]` each, the nodes' first
+    /// where they hold positions of the token's, one each; and the attention's output, `[t][3072]`, and its
+    /// projection, of a batch after the 3 rows of its convolution's ring.
     q: Mem<Buffer<f32>>,
     r: Mem<Buffer<f32>>,
     bias: Mem<Buffer<f32>>,
     acc: [Mem<Buffer<f32>>; GROUP],
     ml: Mem<Buffer<f32>>,
+    partials: usize,
     att: Mem<Buffer<f32>>,
     a: Mem<Buffer<f32>>,
     /// The experts' input, mixed and normed, the router's logits, the experts and their weights, `[t][8]`, and the
@@ -707,7 +708,7 @@ impl Memory {
         let ctx = ctx.min(holds);
         let (mut swa, mut fulls, mut rows_of, mut at, mut full) = (vec![], vec![], vec![], vec![], vec![]);
         // A window's ring has room for a batch's tokens after the window, and the partials of a token for those of the
-        // largest batch's.
+        // largest batch's, and of tokens each alone, for the chunks of a window before the ring's end and after it.
         let (window, mut chunks) = (ring(hp, batch), 1);
         for il in 0..slots {
             let (rows, most) = match swa_of(il) {
@@ -725,7 +726,7 @@ impl Memory {
                 }
             };
             rows_of.push(rows);
-            chunks = chunks.max(most.div_ceil(CHUNK) + 1);
+            chunks = chunks.max(most.div_ceil(CHUNK) + 1).max(2 * hp.n_swa.div_ceil(CHUNK));
         }
         let windows = || cuda.alloc::<u16>(swa.len() * window * KV).map(RefCell::new).map_err(text);
         let kv = Kv { windows: [windows()?, windows()?], fulls, rows: rows_of, at, full };
@@ -757,6 +758,7 @@ impl Memory {
             bias: f(g, ALONE * extent * HEADS)?,
             acc: [f(g, (nodes + chunks) * KV)?, f(g, (nodes + chunks) * KV)?, f(g, (nodes + chunks) * KV)?],
             ml: f(g, (nodes + chunks) * KV)?,
+            partials: nodes + chunks,
             att: gf(g)?,
             a: gf(g)?,
             ffn: gf(g)?,
@@ -955,9 +957,26 @@ impl Memory {
         self.batched(&mut Make { g, cuda }, hp, w, self.batch)
     }
 
+    /// Makes room in `g`, by `cuda`, for the partials of the attention of [`ALONE`] tokens each alone, where it has
+    /// none: it drops the calls of each page of the graph then.
+    pub fn alone(&mut self, g: &mut Graph<'static>, cuda: &Cuda) -> Result<()> {
+        let partials = ALONE * self.partials * KV;
+        if self.ml.len() >= partials {
+            return Ok(());
+        }
+        g.clear_pages();
+        let make = &mut Make { g, cuda };
+        for acc in &mut self.acc {
+            make.gpu(acc, partials)?;
+        }
+        make.gpu(&mut self.ml, partials)
+    }
+
     /// Makes room for a drafter's cycles in `g`, by `cuda`: of each ring, its history after each token of a step of
-    /// tokens each alone. It drops the calls of each page of the graph.
+    /// tokens each alone, and the partials of the tokens, as [`alone`](Memory::alone) makes it. It drops the calls of
+    /// each page of the graph.
     pub fn draft(&mut self, g: &mut Graph<'static>, cuda: &Cuda) -> Result<()> {
+        self.alone(g, cuda)?;
         g.clear_pages();
         let (lk, ln) = (self.rings_k.len(), self.rings_n.len());
         let make = &mut Make { g, cuda };
@@ -1169,8 +1188,9 @@ fn rows_product(
     Ok(k.prefill.gemm(g, &w, x, y, (at.len() / 4) as u32, (d.k / 2) as u32, tokens as u32)?)
 }
 
-/// The keys of a token at position `pos` of a cache of `cap` rows and a window of `window`: the launches of the
-/// partials, each its first row, count, distance and first chunk; and the chunks of all.
+/// The keys of a token at position `pos` of a cache of `cap` rows and a window of `window`: the runs of their rows, to
+/// the ring's end and past it, each its first row, count, distance and first chunk; and the chunks of all, as
+/// `partials` takes them.
 fn keys(pos: usize, cap: usize, window: usize) -> ([(usize, usize, usize, usize); 2], usize) {
     let total = (pos + 1).min(window).min(cap);
     let row = cap - 1 - pos % cap;
@@ -1178,6 +1198,14 @@ fn keys(pos: usize, cap: usize, window: usize) -> ([(usize, usize, usize, usize)
     let chunks = first.div_ceil(CHUNK);
     let second = (0, total - first, first, chunks);
     ([(row, first, 0, 0), second], chunks + second.1.div_ceil(CHUNK))
+}
+
+/// The chunks of the keys of `t` tokens each alone at positions `pos` on, of a cache of `cap` rows and a window of
+/// `window`, as `partials` takes them: the most of a token's before the ring's end, and after it.
+fn chunks(pos: usize, t: usize, cap: usize, window: usize) -> (usize, usize) {
+    (pos..pos + t)
+        .map(|p| keys(p, cap, window))
+        .fold((0, 0), |(before, after), ([_, wrapped], all)| (before.max(wrapped.3), after.max(all - wrapped.3)))
 }
 
 /// The runs of a batch's `tokens`, at positions `pos` on, whose rows of a cache of `cap` rows, `tokens` at least, go
@@ -1324,6 +1352,11 @@ impl Memory {
         let of_nodes = given.qkv.iter().chain(&given.wo).any(|p| !p.is_empty()) || !given.head.is_empty();
         if alone && tokens > 1 && (tokens > ALONE || of_nodes || m.far.is_some()) {
             return Err(format!("{tokens} tokens each alone; the engine takes {ALONE} at most, of the GPU's weights"));
+        }
+        if alone && m.ml.len() < tokens * m.partials * KV {
+            return Err(format!(
+                "{tokens} tokens each alone, of room for the partials of one: `Memory::alone` makes it"
+            ));
         }
         let hp = &given.hp;
         let (n, eps, t) = (hp.n_embd, hp.eps, tokens);
@@ -1802,58 +1835,52 @@ impl Memory {
         let scale = 1.0 / (HEAD as f32).sqrt();
         let first = |pos: &[u32]| pos.first().map_or(0, |&p| p as usize);
         if alone {
-            // The partials of the token's keys, and their merge, gated: of a slot of full attention whose positions
-            // before the token's window the nodes hold, theirs first. Of tokens each alone, each token's so, one after
-            // another, each of the keys up to its own.
-            let window = if swa { hp.n_swa } else { host.map_or(usize::MAX, |h| h.window(cap, usize::MAX)) };
+            // The partials of the tokens' keys, in one launch, and their merge, gated, in another: of a slot of full
+            // attention whose positions before the token's window the nodes hold, of a token, theirs first.
+            let window = if swa { hp.n_swa } else { host.map_or(usize::MAX, |h| h.window(cap, usize::MAX)) }.min(cap);
             let shift = move |pos: &[u32]| host.map_or(0, |h| if h.before(first(pos), cap) > 0 { h.nodes } else { 0 });
             if let (Some(far), Some(j)) = (&mut m.far, full) {
                 far.token(g, gpu, cpus, &given.cuda, &m.pos, &m.q, &m.qproj, sp.clone(), j, cap, scale);
             }
-            for i in 0..t {
-                let (k, kv) = (given.kernels.clone(), m.kv.clone());
-                let [a0, a1, a2] = &mut m.acc;
-                let (q, bias) = (m.q.part(i * nh..(i + 1) * nh), m.bias.part(i * eh..(i + 1) * eh));
-                let access = (
-                    (m.pos.part(..), q, bias),
-                    (m.qproj.part(of(i, &sp)), a0.part_mut(..), a1.part_mut(..), a2.part_mut(..), m.ml.part_mut(..)),
-                );
-                gpu.call(g, access, move |((pos, q, bias), (sink, mut a0, mut a1, mut a2, mut ml))| -> Done {
-                    let ([kc, vc], at) = kv.caches(il)?;
-                    let (kc, vc) = (kc.borrow(), vc.borrow());
-                    let (kc, vc) = (part(&kc, at.clone())?, part(&vc, at)?);
-                    let (launches, _) = keys(first(pos) + i, cap, window);
-                    for (row0, count, dist, chunk0) in launches {
-                        if count == 0 {
-                            continue;
-                        }
-                        let g = grid([1, KV_HEADS, count.div_ceil(CHUNK)], [32, 4, 1]);
-                        let at = [row0, count, dist, extent, shift(pos) + chunk0].map(|x| x as u32);
-                        let quads = (KV / 8) as u32;
-                        let (kc, vc) = (&kc, &vc);
-                        k.attention.partials(
-                            g, kc, vc, &q, &bias, &sink, &mut a0, &mut a1, &mut a2, &mut ml, quads, at[0], at[1],
-                            at[2], at[3], at[4], scale,
-                        )?;
-                    }
-                    Ok(())
-                });
-                if let Some(far) = &m.far.as_ref().filter(|_| full.is_some()) {
-                    let [a0, a1, a2] = &mut m.acc;
-                    far.merge(g, gpu, &given.cuda, &m.pos, [a0, a1, a2, &mut m.ml], cap);
+            let of_all = |p: &Range<usize>| p.start..(t - 1) * all + p.end;
+            let (k, kv, rows) = (given.kernels.clone(), m.kv.clone(), m.partials);
+            let [a0, a1, a2] = &mut m.acc;
+            let access = (
+                (m.pos.part(..), m.q.part(..t * nh), m.bias.part(..t * eh)),
+                (m.qproj.part(of_all(&sp)), a0.part_mut(..), a1.part_mut(..), a2.part_mut(..), m.ml.part_mut(..)),
+            );
+            gpu.call(g, access, move |((pos, q, bias), (sink, mut a0, mut a1, mut a2, mut ml))| -> Done {
+                let ([kc, vc], at) = kv.caches(il)?;
+                let (kc, vc) = (kc.borrow(), vc.borrow());
+                let (kc, vc) = (part(&kc, at.clone())?, part(&vc, at)?);
+                let ((split, wrapped), shift) = (chunks(first(pos), t, cap, window), shift(pos));
+                if shift + split + wrapped > rows {
+                    return Err(format!("{} chunks of partials, of room for {rows}", shift + split + wrapped).into());
                 }
-                let k = given.kernels.clone();
-                let [a0, a1, a2] = &m.acc;
-                let access = (
-                    (m.pos.part(..), a0.part(..), a1.part(..), a2.part(..)),
-                    (m.ml.part(..), m.qproj.part(of(i, &gp)), m.att.part_mut(i * nh..(i + 1) * nh)),
-                );
-                gpu.call(g, access, move |((pos, a0, a1, a2), (ml, gate, mut att))| -> Done {
-                    let chunks = shift(pos) + keys(first(pos) + i, cap, window).1;
-                    let g = grid([KV_HEADS, GROUP, 1], [16, 1, HEAD / 16]);
-                    Ok(k.attention.reduce(g, &a0, &a1, &a2, &ml, &gate, &mut att, chunks as u32)?)
-                });
+                let g = grid([t, KV_HEADS, split + wrapped], [32, 8, 1]);
+                let at = [first(pos), cap, window, extent, shift, split, all, rows].map(|x| x as u32);
+                let quads = (KV / 8) as u32;
+                Ok(k.attention.partials(
+                    g, &kc, &vc, &q, &bias, &sink, &mut a0, &mut a1, &mut a2, &mut ml, quads, at[0], at[1], at[2],
+                    at[3], at[4], at[5], scale, t32, at[6], at[7],
+                )?)
+            });
+            if let Some(far) = &m.far.as_ref().filter(|_| full.is_some()) {
+                let [a0, a1, a2] = &mut m.acc;
+                far.merge(g, gpu, &given.cuda, &m.pos, [a0, a1, a2, &mut m.ml], cap);
             }
+            let k = given.kernels.clone();
+            let [a0, a1, a2] = &m.acc;
+            let access = (
+                (m.pos.part(..), a0.part(..), a1.part(..), a2.part(..)),
+                (m.ml.part(..), m.qproj.part(of_all(&gp)), m.att.part_mut(..t * nh)),
+            );
+            gpu.call(g, access, move |((pos, a0, a1, a2), (ml, gate, mut att))| -> Done {
+                let (split, wrapped) = chunks(first(pos), t, cap, window);
+                let [chunks, rows, all] = [shift(pos) + split + wrapped, rows, all].map(|x| x as u32);
+                let g = grid([KV_HEADS, GROUP, t], [16, 1, HEAD / 16]);
+                Ok(k.attention.reduce(g, &a0, &a1, &a2, &ml, &gate, &mut att, chunks, rows, all)?)
+            });
         } else {
             // Each query head of each kv head's place, a launch of `flash`: of a slot of full attention whose positions
             // before the queries' windows the nodes hold, after the softmax of those, which it merges.
@@ -2731,7 +2758,7 @@ mod tests {
 
     #[test]
     fn the_keys_of_a_ring_are_its_rows_from_the_token_on() {
-        // A full cache: one launch.
+        // A full cache: one run.
         assert_eq!(keys(0, 1000, usize::MAX), ([(999, 1, 0, 0), (0, 0, 1, 1)], 1));
         assert_eq!(keys(300, 1000, usize::MAX), ([(699, 301, 0, 0), (0, 0, 301, 3)], 3));
         // A window of 5 in a ring of 5: position 7 is row 2, then rows 3 and 4, then 0 and 1.

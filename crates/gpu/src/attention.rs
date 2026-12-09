@@ -1,10 +1,9 @@
 //! The attention of a decode step, over K and V rows in f16: a kv head's 3 query heads score its keys by chunks of 128,
 //! each chunk's softmax partial goes to memory, and a second kernel merges the chunks of each head.
 //!
-//! The caches hold a position's row before the rows of the positions before it, so that the keys of a launch, rows
-//! `row0..row0 + count`, are at distances `dist..dist + count` from the query, both growing. A ring of the
-//! sliding-window layers' rows takes two launches where the window wraps. The chunks of a launch are `chunk0..` of the
-//! partials.
+//! The caches hold a position's row before the rows of the positions before it, so that a token's keys are at rows
+//! `row..` and distances `0..` from it, both growing, up to the ring's end, where its window wraps, and the rest at
+//! rows `0..`. One launch takes tokens each alone, which share the keys of the rows they read.
 
 #[kernite_macros::kernels]
 pub mod kernels {
@@ -27,18 +26,26 @@ pub mod kernels {
         add.rn.f32(keep, mine, got);
     }
 
-    /// The softmax partials of chunk `ctaid.z` of 128 keys, of kv head `ctaid.y` and its 3 query heads, by a block of 4
-    /// warps, `[32][4]`. Key `i < count` is row `row0 + i` of the caches `k` and `v`, of `quads` runs of 8 halves each,
-    /// at distance `dist + i` from the query. Head `h`'s score of it is `scale q[h] . k`, plus `bias[d][h]` where the
-    /// distance `d` is under `extent`, less `sink[h]`. The partial of query head `j` of the kv head goes to `acc_j`, the
-    /// chunk's `sum exp(s - m) v`, at row `(chunk0 + ctaid.z) * 8 + ctaid.y`; its most score `m` and sum `l = sum
-    /// exp(s - m)` of each of the 3 heads go to the first 6 floats of the same row of `ml`, the 3 `m` first.
+    /// The softmax partials of `tokens` tokens each alone, at positions `pos` on, of the caches `k` and `v` of `cap`
+    /// rows, of `quads` runs of 8 halves each: of token `ctaid.x`, of chunk `ctaid.z` of 128 keys, of kv head `ctaid.y`
+    /// and its 3 query heads, by a block of 8 warps, `[32][8]`. A token at `p` has `min(p + 1, window)` keys, `window`
+    /// not over `cap`, at distances `0..` from it: of the first `min(keys, p % cap + 1)`, at rows `cap - 1 - p % cap`
+    /// on, chunks `0..split`; of the rest, where the ring wraps, at rows `0..`, chunks `split..`. Head `h`'s score of a
+    /// key at distance `d` is `scale q[h] . k`, plus `bias[d][h]` where `d` is under `extent`, less `sink[h]`; a
+    /// token's `q` is `24 128` floats on in `q`, its bias `24 extent` in `bias`, and its sinks `sinks` in `sink`. The
+    /// partial of query head `j` of the kv head goes to `acc_j`, the chunk's `sum exp(s - m) v`, at row
+    /// `(rows token + shift + ctaid.z) 8 + ctaid.y`; its most score `m` and sum `l = sum exp(s - m)` of each of the 3
+    /// heads go to the first 6 floats of the same row of `ml`, the 3 `m` first. A chunk of no keys of its token has `m`
+    /// -inf and `l` 0, which `reduce` skips.
     ///
-    /// Warp `tid.y` has keys `32 tid.y..` of the chunk, and lane `tid.x` dimensions `4 tid.x..` of each, so that a
+    /// Warp `tid.y` has keys `16 tid.y..` of the chunk, and lane `tid.x` dimensions `4 tid.x..` of each, so that a
     /// warp's loads of a row are one run of 256 bytes, all made at once. Shuffles fold the lanes' parts of the scores,
-    /// each halving what a lane holds, until lane `l` has key `l`'s; the block's most scores, through shared memory,
-    /// give each key its 3 weights; each lane sums its 4 dimensions of its warp's keys, and the block adds the 4 warps'
-    /// sums out of shared memory. A key past the chunk's has scores -inf and values 0.
+    /// each halving what a lane holds, until lanes `l` and `l ^ 1` have key `l / 2`'s, which they add; the block's most
+    /// scores, through shared memory, give each key its 3 weights; each lane sums its 4 dimensions of its warp's keys,
+    /// and the block adds the 8 warps' sums out of shared memory. Of 16 keys a warp, a block's 8 warps keep their keys
+    /// in fewer registers, and one block of a token's chunk has twice as many warps hiding the loads' latency. A key
+    /// past the chunk's has scores -inf and values 0. The tokens' blocks of a chunk run together, so that the rows that
+    /// one reads the others read from L2.
     pub extern "ptx-kernel" fn partials(
         k: *const u16,
         v: *const u16,
@@ -50,75 +57,220 @@ pub mod kernels {
         acc_2: *mut f32,
         ml: *mut f32,
         quads: u32,
-        row0: u32,
-        count: u32,
-        dist: u32,
+        pos: u32,
+        cap: u32,
+        window: u32,
         extent: u32,
-        chunk0: u32,
+        shift: u32,
+        split: u32,
         scale: f32,
+        tokens: u32,
+        sinks: u32,
+        rows: u32,
     ) {
         // Each thread's warp's most scores, then its sums; each key's weights; each warp's sums of the values.
-        let most: shared<[f32; 512], 16>;
-        let sums: shared<[f32; 512], 16>;
-        let weights: shared<[f32; 512], 16>;
-        let (accs0, accs1, accs2): (shared<[f32; 512], 16>, shared<[f32; 512], 16>, shared<[f32; 512], 16>);
-        let (lane, w, g, c, e, first, kb, key, row): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let most: shared<[f32; 1024], 16>;
+        let sums: shared<[f32; 1024], 16>;
+        let weights: shared<[f32; 1024], 16>;
+        let (accs0, accs1, accs2): (shared<[f32; 1024], 16>, shared<[f32; 1024], 16>, shared<[f32; 1024], 16>);
+        let (lane, w, g, c, e, first, kb, key, row, token, p, mm, room, total, own, out): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
         let past: pred;
         let at: u64;
         mov.u32(lane, tid.x);
         mov.u32(w, tid.y);
         mov.u32(g, ctaid.y);
         mov.u32(c, ctaid.z);
+        mov.u32(token, ctaid.x);
         setp.ge.u32(past, g, 8);
         if past {
             ret();
         }
-        shl.b32(first, c, 7);
-        setp.ge.u32(past, first, count);
+        setp.ge.u32(past, token, tokens);
         if past {
             ret();
         }
-        mad.lo.u32(kb, w, 32, first);
+        setp.gt.u32(past, window, cap);
+        if past {
+            ret();
+        }
+        // The block's row of the partials.
+        add.u32(out, shift, c);
+        setp.ge.u32(past, out, rows);
+        if past {
+            ret();
+        }
+        mad.lo.u32(out, token, rows, out);
+        mad.lo.u32(out, out, 8, g);
+        let g3: u32;
+        mul.lo.u32(g3, g, 3);
+        // The token's position `p`, the rows from its own to the ring's end, `room`, its keys, `total`, and those of
+        // them in that room, `own`.
+        add.u32(p, pos, token);
+        rem.u32(mm, p, cap);
+        setp.ge.u32(past, mm, cap);
+        if past {
+            ret();
+        }
+        add.u32(room, mm, 1);
+        add.u32(total, p, 1);
+        min.u32(total, total, window);
+        setp.gt.u32(past, total, window);
+        if past {
+            ret();
+        }
+        min.u32(own, total, room);
+        setp.gt.u32(past, own, room);
+        if past {
+            ret();
+        }
+        setp.gt.u32(past, own, total);
+        if past {
+            ret();
+        }
         // The lane's 4 dimensions of the 3 heads' queries.
         let qs: [f32; 12];
         for h in 0..3 {
-            mad.lo.u32(e, g, 3, h as u32);
+            mad.lo.u32(e, token, 8, g);
+            mad.lo.u32(e, e, 3, h as u32);
             mad.lo.u32(e, e, 32, lane);
             mad.wide.u32(at, e, 16, q);
             ld.global.nc.v4.f32((qs[4 * h], qs[4 * h + 1], qs[4 * h + 2], qs[4 * h + 3]), [at]);
         }
-        // The rows of the warp's 32 keys, all loads at once: K and V, 4 halves each.
-        let (kh, vh): ([f16; 128], [f16; 128]);
-        for i in 0..32 {
-            let (valid, at_v): (pred, u64);
+        // The rows of the warp's 16 keys, all loads at once: K and V, 4 halves each; then of the lane's key, whether it
+        // is one, and its biases where it is near.
+        let (kh, vh): ([f16; 64], [f16; 64]);
+        let (valid, near): (pred, pred);
+        let bs: [f32; 3];
+        for h in 0..3 {
+            mov.f32(bs[h], 0.0);
+        }
+        for i in 0..16 {
+            for j in 0..4 {
+                mov.b16(kh[4 * i + j], 0);
+                mov.b16(vh[4 * i + j], 0);
+            }
+        }
+        setp.ge.u32(past, c, split);
+        if past {
+            bra(wrapped);
+        }
+        // Of the keys in the room: chunk `c`, at distance and row `row + key`.
+        shl.b32(first, c, 7);
+        setp.ge.u32(past, first, own);
+        if past {
+            bra(empty);
+        }
+        mad.lo.u32(kb, w, 16, first);
+        let top: u32;
+        sub.u32(top, cap, 1);
+        sub.u32(top, top, mm);
+        for i in 0..16 {
+            let (has, at_v): (pred, u64);
             add.u32(key, kb, i as u32);
-            setp.lt.u32(valid, key, count);
-            add.u32(row, row0, key);
+            setp.lt.u32(has, key, own);
+            add.u32(row, top, key);
             mul.lo.u32(e, row, quads);
             mad.lo.u32(e, g, 16, e);
             mad.lo.u32(e, e, 2, lane);
             mad.wide.u32(at, e, 8, k);
             mad.wide.u32(at_v, e, 8, v);
-            for j in 0..4 {
-                mov.b16(kh[4 * i + j], 0);
-                mov.b16(vh[4 * i + j], 0);
-            }
-            if valid {
+            if has {
                 ld.global.nc.v4.b16((kh[4 * i], kh[4 * i + 1], kh[4 * i + 2], kh[4 * i + 3]), [at]);
                 ld.global.nc.v4.b16((vh[4 * i], vh[4 * i + 1], vh[4 * i + 2], vh[4 * i + 3]), [at_v]);
             }
         }
+        // Whether the lane's key, `kb + lane / 2`, is one; and the biases of key `kb + lane`, where it is near.
+        let twice: u32;
+        mad.lo.u32(twice, kb, 2, lane);
+        mul.lo.u32(e, own, 2);
+        setp.lt.u32(valid, twice, e);
+        add.u32(key, kb, lane);
+        setp.lt.u32(near, key, extent);
+        for h in 0..3 {
+            mad.lo.u32(e, token, extent, key);
+            mad.lo.u32(e, e, 24, g3);
+            add.u32(e, e, h as u32);
+            mad.wide.u32(at, e, 4, bias);
+            if near {
+                ld.global.nc.f32(bs[h], [at]);
+            }
+        }
+        bra(found);
+        // Of the keys past the ring's end: chunk `c - split`, at row `key` and distance `room + key`.
+        label(wrapped);
+        sub.u32(first, c, split);
+        shl.b32(first, first, 7);
+        add.u32(e, room, first);
+        setp.ge.u32(past, e, total);
+        if past {
+            bra(empty);
+        }
+        mad.lo.u32(kb, w, 16, first);
+        for i in 0..16 {
+            let (has, at_v): (pred, u64);
+            add.u32(key, kb, i as u32);
+            add.u32(row, room, key);
+            setp.lt.u32(has, row, total);
+            mul.lo.u32(e, key, quads);
+            mad.lo.u32(e, g, 16, e);
+            mad.lo.u32(e, e, 2, lane);
+            mad.wide.u32(at, e, 8, k);
+            mad.wide.u32(at_v, e, 8, v);
+            if has {
+                ld.global.nc.v4.b16((kh[4 * i], kh[4 * i + 1], kh[4 * i + 2], kh[4 * i + 3]), [at]);
+                ld.global.nc.v4.b16((vh[4 * i], vh[4 * i + 1], vh[4 * i + 2], vh[4 * i + 3]), [at_v]);
+            }
+        }
+        add.u32(row, room, kb);
+        mad.lo.u32(twice, row, 2, lane);
+        mul.lo.u32(e, total, 2);
+        setp.lt.u32(valid, twice, e);
+        add.u32(row, row, lane);
+        setp.lt.u32(near, row, extent);
+        for h in 0..3 {
+            mad.lo.u32(e, token, extent, row);
+            mad.lo.u32(e, e, 24, g3);
+            add.u32(e, e, h as u32);
+            mad.wide.u32(at, e, 4, bias);
+            if near {
+                ld.global.nc.f32(bs[h], [at]);
+            }
+        }
+        label(found);
+        // Of each lane, the biases of its key, which lane `lane / 2` loaded.
+        let pair: u32;
+        shr.b32(pair, lane, 1);
+        for h in 0..3 {
+            shfl.sync.idx.b32(bs[h], bs[h], pair, 31, 0xffffffff);
+        }
         // The lanes' parts of each key's scores, folded as they come: key `j` in the order of `i` reversed in its
-        // bits, so that lane `l` ends with the scores of key `l`.
-        let ups: [pred; 5];
-        for b in 0..5 {
+        // bits, so that lanes `l` and `l ^ 1` end with the parts of key `l / 2` of 16 lanes each, which they add.
+        let ups: [pred; 4];
+        for b in 0..4 {
             let bit: u32;
             and.b32(bit, lane, 16 >> b);
             setp.ne.u32(ups[b], bit, 0);
         }
         let (t, l0, l1, l2, l3, l4): ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3]);
-        for i in 0..32 {
-            let j = (i % 2) * 16 + (i / 2 % 2) * 8 + (i / 4 % 2) * 4 + (i / 8 % 2) * 2 + i / 16;
+        for i in 0..16 {
+            let j = (i % 2) * 8 + (i / 2 % 2) * 4 + (i / 4 % 2) * 2 + i / 8;
             let kf: [f32; 4];
             for x in 0..4 {
                 cvt.f32.f16(kf[x], kh[4 * j + x]);
@@ -162,49 +314,31 @@ pub mod kernels {
                     mov.f32(t[h], l2[h]);
                 }
             }
-            if i % 16 == 7 {
+            if i == 7 {
                 for h in 0..3 {
                     mov.f32(l3[h], t[h]);
                 }
             }
-            if i % 16 == 15 {
-                for h in 0..3 {
-                    fold::<2>(l3[h], t[h], ups[3]);
-                    mov.f32(t[h], l3[h]);
-                }
-            }
             if i == 15 {
                 for h in 0..3 {
-                    mov.f32(l4[h], t[h]);
-                }
-            }
-            if i == 31 {
-                for h in 0..3 {
-                    fold::<1>(l4[h], t[h], ups[4]);
+                    let got: f32;
+                    fold::<2>(l3[h], t[h], ups[3]);
+                    shfl.sync.bfly.b32(got, l3[h], 1, 31, 0xffffffff);
+                    add.rn.f32(l4[h], l3[h], got);
                 }
             }
         }
         // The lane's key: its scores, scaled, less the sinks, with the relative bias where it is near.
         let s: [f32; 3];
-        let (valid, near): (pred, pred);
-        add.u32(key, kb, lane);
-        setp.lt.u32(valid, key, count);
-        add.u32(e, dist, key);
-        setp.lt.u32(near, e, extent);
         for h in 0..3 {
-            let (sk, b): (f32, f32);
+            let sk: f32;
             mul.rn.f32(s[h], l4[h], scale);
-            mad.lo.u32(row, g, 3, h as u32);
-            mad.wide.u32(at, row, 4, sink);
+            mad.lo.u32(e, token, sinks, g3);
+            add.u32(e, e, h as u32);
+            mad.wide.u32(at, e, 4, sink);
             ld.global.nc.f32(sk, [at]);
             sub.rn.f32(s[h], s[h], sk);
-            mad.lo.u32(row, e, 24, row);
-            mad.wide.u32(at, row, 4, bias);
-            mov.f32(b, 0.0);
-            if near {
-                ld.global.nc.f32(b, [at]);
-            }
-            add.rn.f32(s[h], s[h], b);
+            add.rn.f32(s[h], s[h], bs[h]);
             selp.f32(s[h], s[h], f32::NEG_INFINITY, valid);
         }
         // The warp's most scores, then the block's.
@@ -226,7 +360,7 @@ pub mod kernels {
         let size: u32;
         mov.u32(size, ntid.y);
         mov.u32(base, most);
-        for x in 1..4 {
+        for x in 1..8 {
             let (has, o): (pred, [f32; 4]);
             setp.lt.u32(has, x as u32, size);
             if has {
@@ -254,7 +388,7 @@ pub mod kernels {
         add.u32(base, base, mine);
         st.shared.v4.f32([base], (p[0], p[1], p[2], p[3]));
         bar.sync(0);
-        // The values, weighed: key `i` of the warp's at its lane's place.
+        // The values, weighed: key `i` of the warp's at its lanes' places, `2 i` and `2 i + 1`.
         let (l, acc): ([f32; 3], [f32; 12]);
         for h in 0..3 {
             mov.f32(l[h], 0.0);
@@ -266,9 +400,9 @@ pub mod kernels {
         mov.u32(ws, weights);
         shl.b32(e, w, 9);
         add.u32(ws, ws, e);
-        for i in 0..32 {
+        for i in 0..16 {
             let (pw, vf): ([f32; 4], [f32; 4]);
-            ld.shared.v4.f32((pw[0], pw[1], pw[2], pw[3]), [ws + 16 * i as u32]);
+            ld.shared.v4.f32((pw[0], pw[1], pw[2], pw[3]), [ws + 32 * i as u32]);
             for x in 0..4 {
                 cvt.f32.f16(vf[x], vh[4 * i + x]);
             }
@@ -296,7 +430,11 @@ pub mod kernels {
         add.u32(base, base, mine);
         st.shared.v4.f32([base], (l[0], l[1], l[2], l[2]));
         bar.sync(0);
-        // Dimension `32 tid.y + tid.x` of the block's sums.
+        // Dimension `32 tid.y + tid.x` of the block's sums, of the threads of the first 4 warps.
+        setp.ge.u32(past, w, 4);
+        if past {
+            ret();
+        }
         let (d, at_a, sum): (u32, [u32; 3], [f32; 3]);
         mad.lo.u32(d, w, 32, lane);
         mov.u32(at_a[0], accs0);
@@ -310,7 +448,7 @@ pub mod kernels {
             mov.f32(sum[h], 0.0);
             mov.f32(l[h], 0.0);
         }
-        for x in 0..4 {
+        for x in 0..8 {
             let (has, a, o): (pred, f32, [f32; 4]);
             setp.lt.u32(has, x as u32, size);
             if has {
@@ -330,13 +468,6 @@ pub mod kernels {
         if past {
             ret();
         }
-        setp.ge.u32(past, w, 4);
-        if past {
-            ret();
-        }
-        let out: u32;
-        add.u32(out, chunk0, c);
-        mad.lo.u32(out, out, 8, g);
         mad.lo.u32(e, out, 128, d);
         mad.wide.u32(at, e, 4, acc_0);
         st.global.f32([at], sum[0]);
@@ -364,12 +495,31 @@ pub mod kernels {
         }
         mad.wide.u32(at, e, 4, ml);
         st.global.f32([at], pick);
+        ret();
+        // A chunk of no keys of its token: of each head, m -inf and l 0.
+        label(empty);
+        let (none, gone): (u32, f32);
+        mad.lo.u32(none, w, 32, lane);
+        setp.ge.u32(past, none, 6);
+        if past {
+            ret();
+        }
+        mov.f32(gone, 0.0);
+        setp.lt.u32(past, none, 3);
+        if past {
+            mov.f32(gone, f32::NEG_INFINITY);
+        }
+        mad.lo.u32(e, out, 128, none);
+        mad.wide.u32(at, e, 4, ml);
+        st.global.f32([at], gone);
     }
 
-    /// Head `h = 3 ctaid.x + ctaid.y` of the attention: the partials of its `chunks` merged, the term of score 0 added,
-    /// and the output times the sigmoid of `gate`'s, into `out`. The partials of a kv head's query heads are `acc_0`,
-    /// `acc_1` and `acc_2`. A block is `[16][1][8]`, the grid `[8][3]`: a thread has dimension `d = 16 tid.z + tid.x`,
-    /// which goes to `1024 ctaid.y + 128 tid.z + 16 ctaid.x + tid.x` of `out`, the order of the dimensions that the
+    /// Head `h = 3 ctaid.x + ctaid.y` of the attention of token `ctaid.z` of tokens each alone: the partials of its
+    /// `chunks` merged, the term of score 0 added, and the output times the sigmoid of `gate`'s, into `out`. The
+    /// partials of a kv head's query heads are `acc_0`, `acc_1` and `acc_2`, a token's `rows` rows of each kv head on,
+    /// as [`partials`] writes them; a token's gates are `gates` floats on in `gate`, and its output `24 128` in `out`.
+    /// A block is `[16][1][8]`, the grid `[8][3][tokens]`: a thread has dimension `d = 16 tid.z + tid.x`, which goes to
+    /// `1024 ctaid.y + 128 tid.z + 16 ctaid.x + tid.x` of the token's `out`, the order of the dimensions that the
     /// output's projection takes, and that `flash` writes.
     pub extern "ptx-kernel" fn reduce(
         acc_0: *const f32,
@@ -379,12 +529,20 @@ pub mod kernels {
         gate: *const f32,
         out: *mut f32,
         chunks: u32,
+        rows: u32,
+        gates: u32,
     ) {
-        let (t, g, j, c, e, row, h): (u32, u32, u32, u32, u32, u32, u32);
+        let (t, g, j, c, e, row, h, token, base): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let (past, which): (pred, pred);
         let at: u64;
         mov.u32(g, ctaid.x);
         mov.u32(j, ctaid.y);
+        mov.u32(token, ctaid.z);
+        setp.gt.u32(past, chunks, rows);
+        if past {
+            ret();
+        }
+        mul.lo.u32(base, token, rows);
         setp.ge.u32(past, j, 3);
         if past {
             ret();
@@ -415,7 +573,8 @@ pub mod kernels {
         if past {
             bra(merged);
         }
-        mad.lo.u32(row, c, 8, g);
+        add.u32(row, base, c);
+        mad.lo.u32(row, row, 8, g);
         mad.lo.u32(e, row, 128, j);
         mad.wide.u32(at, e, 4, ml);
         ld.global.nc.f32(cm, [at]);
@@ -479,6 +638,7 @@ pub mod kernels {
         // The gate: times its sigmoid, 1 / (1 + exp(-x)).
         mad.lo.u32(h, g, 3, j);
         mad.lo.u32(e, h, 128, t);
+        mad.lo.u32(e, token, gates, e);
         mad.wide.u32(at, e, 4, gate);
         ld.global.nc.f32(x, [at]);
         mul.rn.f32(x, x, -1.442_695);
@@ -493,6 +653,7 @@ pub mod kernels {
         mad.lo.u32(e, t, 1024, e);
         mov.u32(t, tid.z);
         mad.lo.u32(e, t, 128, e);
+        mad.lo.u32(e, token, 3072, e);
         mad.wide.u32(at, e, 4, out);
         st.global.f32([at], a);
     }

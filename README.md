@@ -163,6 +163,10 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   run the others. The GPU sums the nodes' parts with its own. Of tokens each alone, the blocks of each token's expert
   of a block of rows run one after another, so that of an expert that tokens share, the first reads the rows from
   memory and the others from L2: of a cycle of 8 tokens, the NVFP4 experts take 98 us a layer where they took 150.
+  Their attention is one launch of the softmax partials of all their keys, a block of 8 warps of 16 keys each for a
+  chunk of 128 keys of a token's window, those before the ring's end and those after it apart, and one of their
+  merges: on this PC, of a cycle of 8 tokens, it takes 2.0 ms where a launch of each token's took 6.4, and of 2
+  tokens 1.0 ms where 1.3; of a step of one token, its partials take 539 us where they took 587.
 - Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
   model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
   the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and of
