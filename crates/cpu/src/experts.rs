@@ -13,6 +13,8 @@ use crate::{Format, order, position, situ};
 const PAIRS: usize = 32;
 /// Rows of down that a thread takes at once.
 const ROWS: usize = 16;
+/// The floats of a cache line.
+const LINE: usize = 16;
 /// The tokens of each class of a batch's groups, which a product takes at once.
 const CLASSES: [usize; 3] = [4, 2, 1];
 
@@ -181,6 +183,8 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
         let items = Items::new(experts.len() * width.div_ceil(PAIRS), Rows::new(act, width).by_tiles(1, PAIRS));
         launch(grid, |_| {
             let mut gu = [0.0; 2 * PAIRS];
+            let mut room = Vec::new();
+            let x = own(x, &mut room);
             for (_, mut tile) in &items {
                 let (rows, pairs) = (tile.rows(), tile.columns());
                 let (e, _) = experts[rows.start];
@@ -193,6 +197,8 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
         let items = Items::new(n.div_ceil(ROWS), Rows::new(out, n).by_tiles(1, ROWS));
         launch(grid, |_| {
             let mut h = [0.0; ROWS];
+            let mut room = Vec::new();
+            let act = own(act, &mut room);
             for (_, mut tile) in &items {
                 let rows = tile.columns();
                 let mut sum = [0.0; ROWS];
@@ -305,6 +311,19 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
             }
         })
     }
+}
+
+/// A thread's own copy of `values`, in `room`, from a cache line on. The threads of a launch that read the same
+/// values for each row, which the caller or other threads wrote last, had their loads of them cleared from the core
+/// again and again, as the lines went from one core to another: a token's down took 100 to 170 microseconds where it
+/// takes 20, as `act` lay.
+fn own<'r>(values: &[f32], room: &'r mut Vec<f32>) -> &'r [f32] {
+    room.clear();
+    room.reserve(values.len() + LINE);
+    let at = room.as_ptr().align_offset(4 * LINE).min(LINE);
+    room.resize(at, 0.0);
+    room.extend_from_slice(values);
+    &room[at..]
 }
 
 #[cfg(test)]
