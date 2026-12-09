@@ -8,8 +8,8 @@
 //! given; the GPU caches as many of each layer's experts as its memory holds, past `--reserve` MiB, `--slots` at most,
 //! and the nodes run the others. Where they are not given, the batch and the reserve follow the GPU's memory, and the
 //! context is `--ctx` or the longest whose caches the GPU's memory holds, the shorter. `--draft N` has the checkpoint's
-//! drafter guess N tokens at a time, which a greedy decoding checks in one step, the tokens the same. The sampling
-//! flags set the defaults; a request's own temperature, top_k, ... take precedence. OpenAI-compatible:
+//! drafter guess N tokens at a time, which a greedy decoding checks in one step, the tokens the same, while that pays.
+//! The sampling flags set the defaults; a request's own temperature, top_k, ... take precedence. OpenAI-compatible:
 //! /v1/chat/completions, /v1/completions, /v1/models, /health; /props as llama-server answers it, and with --ui the
 //! files of a browser UI at / (the llama.cpp chat UI: tools/fetch-ui.sh). --tools gives that UI's model the server's
 //! tools (/tools): it reads, searches and writes files and runs programs as the user the server runs as, for callers on

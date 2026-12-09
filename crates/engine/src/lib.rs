@@ -4,6 +4,7 @@
 mod draft;
 mod engine;
 mod experts;
+mod pace;
 mod shape;
 mod step;
 #[cfg(test)]

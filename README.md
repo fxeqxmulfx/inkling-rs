@@ -55,7 +55,8 @@ where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the ma
 a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 from 3 GiB, else 256); `--long N` the
 most of a prompt of more than 4 batches, with memory the cache of experts gives back until it ends (`--batch`'s where
 that is given, else 2048 from 12 GiB, 4096 from 3 GiB, a batch's under that); `--reserve MiB` the GPU's memory that the
-caches leave free (a 32nd of it, 64 to 512); `--slots N` the most experts of a layer the cache holds.
+caches leave free (a 32nd of it, 64 to 512); `--slots N` the most experts of a layer the cache holds; `--draft N` the
+guesses of each of the drafter's cycles, under 8 (0, none: below).
 
 ## API
 
@@ -160,6 +161,20 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   threads, so each writes its own outputs. The router runs on the GPU; the experts it picks that the GPU's cache holds
   run there, by a table of each layer's slots, and the routing is copied to page-locked memory, from which the nodes
   run the others. The GPU sums the nodes' parts with its own.
+- Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
+  model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
+  the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and the
+  drafter's N guesses after it, each alone, which gives each the logits that a step of it alone gives, bit for bit: the
+  sequence keeps the guesses up to the first that is not the most likely after the one before, and the most likely after
+  the last it keeps, so the tokens are greedy decoding's. The short convolutions' rings keep their states after each
+  token of such a step, so that the sequence goes back to the tokens kept, whose rows of the caches of K and V the next
+  steps write over; the drafter commits the step's taps of those, and guesses after the next, in the same graph. Its
+  head takes the rows of the 32768 tokens the model writes the most, the 6th of the vocabulary
+  (`crates/engine/src/guessed.bits`). The engine times its cycles and its steps of a token, and pauses the cycles while
+  their tokens come slower, twice as long each time. On this PC it decodes Rust code, past 2000 tokens of it, at 122 to
+  126 tokens a second with `--draft 2`, of 2.7 tokens a cycle, where plain steps decode 98; English prose at 89, of 1.8
+  tokens a cycle, where they decode 96: the drafter's 700 MB take 160 experts from the cache, which costs 4 tokens a
+  second of those 7, and the cycles that do not pay, which the pauses cut short, the other 3.
 - Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
   f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: on Blackwell,
   NVFP4's in FP4 with the block scales, the inputs as two terms of NVFP4, the second of what the first leaves, each
@@ -233,11 +248,14 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 
 `cargo test` runs the CPU's tests, and with a GPU the engine's: a checkpoint of the engine's shape made from a seed,
 whose logits the engine gives as the reference does, decoded and prefilled, with its experts on the GPU, on the nodes
-and on both, as its caches of full attention grow and shrink, and as the nodes hold the positions past their rings.
+and on both, as its caches of full attention grow and shrink, and as the nodes hold the positions past their rings;
+and of a drafter of its shape, whose cycles decode greedy decoding's tokens, and whose guesses on the GPU are the
+reference's.
 
 `ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--long N] [--slots N] [--nodes N]
-[--outputs N] [--qkv N] [--head N] [--ring N]` prefills a chat's question, or the first `--depth` tokens of a text, and
-decodes; it says the speed, and the share of the routing's experts that the GPU's cache held, every 32 tokens.
+[--outputs N] [--qkv N] [--head N] [--ring N] [--draft N]` prefills a chat's question, or the first `--depth` tokens of
+a text, and decodes; it says the speed, the share of the routing's experts that the GPU's cache held, every 32 tokens,
+and the drafter's cycles.
 `--ring N` makes each cache of full attention N rows at most, past which the nodes hold the positions, as on a smaller
 GPU. `tools/ab.sh` runs it on variants of the environment, interleaved.
 `tools/agentic-check.py [--url U] [--until 90000]` drives one long tool-using turn against a running server and checks

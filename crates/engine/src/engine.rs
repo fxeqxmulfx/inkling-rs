@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ik_cpu::Matrix;
 use ik_model::checkpoint::Checkpoint;
@@ -17,6 +18,7 @@ use kernite_graph_engine::{Near, Node, nodes};
 
 use crate::draft::{self, Drafter};
 use crate::experts::{self, Cached, Uses};
+use crate::pace::Pace;
 use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
 use crate::step::stream::{ROUND, Stream};
 use crate::step::{Given, Kernels, Memory, Saved, Want, full_rows, node_rows};
@@ -63,7 +65,8 @@ pub struct Options {
     pub ring: Option<usize>,
     /// The guesses of each cycle of the checkpoint's drafter, under [`ALONE`](shape::ALONE), which a step of a greedy
     /// decoding checks with the token before them, of the tokens that the GPU's weights make alone; none where 0. Its
-    /// context is the sequence's last 16384 positions at most.
+    /// context is the sequence's last 16384 positions at most. The engine times the cycles and the steps of a token,
+    /// and pauses the cycles while their tokens come slower than the steps'.
     pub draft: usize,
 }
 
@@ -125,8 +128,11 @@ pub struct Engine {
     unfed: usize,
     ahead: VecDeque<u32>,
     picks: Option<(u32, usize, Vec<u32>)>,
-    /// The drafter's cycles, and the tokens they kept.
+    /// The drafter's cycles, and the tokens they kept; and when they come, and whether the last step's graph was
+    /// written for it.
     cycles: (usize, usize),
+    pace: Pace,
+    wrote: bool,
 }
 
 /// The positions of the drafter's context at most, of a sequence's last: its layer of full attention's.
@@ -461,6 +467,8 @@ impl Engine {
             ahead: VecDeque::new(),
             picks: None,
             cycles: (0, 0),
+            pace: Pace::new(),
+            wrote: false,
         })
     }
 
@@ -505,6 +513,12 @@ impl Engine {
     /// The drafter's cycles since the engine was made, and the tokens they kept.
     pub fn cycles(&self) -> (usize, usize) {
         self.cycles
+    }
+
+    /// Has the drafter's cycles go on whatever they take.
+    #[cfg(test)]
+    pub(crate) fn unpaced(&mut self) {
+        self.pace = Pace::unweighed();
     }
 
     /// Of the experts the routing chose since the engine was made, how many, and how many the GPU's cache held.
@@ -640,7 +654,8 @@ impl Engine {
             self.fit(full_rows((pos + tokens.len()).max(rows + rows / 4), self.ctx).min(most))?;
         }
         let written = (tokens.len(), alone || tokens.len() == 1, cycle);
-        if self.written != Some(written) {
+        self.wrote = self.written != Some(written);
+        if self.wrote {
             self.graph.clear();
             self.written = None;
             let (g, given, cpus) = (&mut self.graph, &self.given, &self.cpus);
@@ -653,7 +668,9 @@ impl Engine {
         self.memory.want.host_mut(&self.graph).map_err(text)?[0] = want as u32;
         self.graph.run().map_err(text)?;
         self.tokens.extend_from_slice(tokens);
-        self.since += tokens.len();
+        if !cycle {
+            self.since += tokens.len();
+        }
         if self.since >= SWAP_EVERY {
             self.swap(SWAPS)?;
         }
@@ -692,6 +709,7 @@ impl Engine {
         let picks = self.memory.picks.host(&self.graph).map_err(text)?;
         let picks = picks.get(..guesses).ok_or("no guesses")?.to_vec();
         self.tokens.truncate(pos + kept);
+        self.since += kept;
         (self.cycled, self.unfed, self.picks) = (kept, kept - 1, Some((next, pos + kept, picks)));
         self.cycles = (self.cycles.0 + 1, self.cycles.1 + kept);
         self.ahead = best.iter().skip(1).copied().collect();
@@ -751,10 +769,23 @@ impl Decoder for Engine {
                 return self.ahead.pop_front().ok_or_else(|| "no token after the cycle's".into());
             }
             self.settle()?;
-            return self.cycle(token, guesses);
+            if self.pace.cycles() {
+                let pos = self.tokens.len();
+                let guessed = self.picks.as_ref().is_some_and(|(after, at, _)| (*after, *at) == (token, pos));
+                let started = Instant::now();
+                let next = self.cycle(token, guesses)?;
+                let took = started.elapsed();
+                if guessed {
+                    self.pace.cycled(self.cycled, (!self.wrote).then_some(took));
+                }
+                return Ok(next);
+            }
         }
+        let started = Instant::now();
         self.step(&[token], Want::Best, true, false)?;
         let best = self.memory.best_host.host(&self.graph).map_err(text)?;
+        let took = started.elapsed();
+        self.pace.stepped((!self.wrote).then_some(took));
         best.first().copied().ok_or_else(|| "no most likely token".into())
     }
 

@@ -500,6 +500,7 @@ mod tests {
         drop(d);
         let sequence = [&prompt[..], &want].concat();
         let mut d = Engine::load(&dir.0, &Options { draft: guesses, ..plain }).unwrap();
+        d.unpaced();
         d.feed(&prompt, &mut |_, _| {}).unwrap();
         let (mut got, mut cycle) = (vec![want[0]], 0);
         while got.len() <= count {
