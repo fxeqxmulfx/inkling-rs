@@ -28,8 +28,8 @@ pub mod kernels {
     /// each run of its rows once for all its tokens, and sums each token's products as a block of one token sums them,
     /// in the same order, so that they are the same whatever `T` is. Its sums, `(1 + P / 2) R T`, are 64 at most.
     #[instances(
-        (2, 0, 1), (8, 0, 1), (32, 0, 1), (2, 1, 1), (8, 1, 1), (32, 1, 1), (2, 2, 1), (8, 2, 1), (32, 2, 1),
-        (8, 0, 4), (8, 0, 8)
+        (2, 0, 1), (4, 0, 1), (8, 0, 1), (32, 0, 1), (2, 1, 1), (4, 1, 1), (8, 1, 1), (32, 1, 1), (2, 2, 1),
+        (8, 2, 1), (32, 2, 1), (8, 0, 4), (8, 0, 8)
     )]
     pub extern "ptx-kernel" fn gemv<const R: usize, const P: usize, const T: usize>(
         w: *const u32,
@@ -354,5 +354,104 @@ pub mod kernels {
         add.u32(round, round, 1);
         bra(each_token);
         label(done);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernite_cuda::{Cuda, Grid};
+
+    use super::kernels::Kernels;
+
+    /// The products of `gemv` are within the rounding of f32 of the matrix's times the input, normed or not, of each
+    /// count of rows a block; and a block of 4 or 8 tokens gives each token's, bit for bit, as a block of one, of a
+    /// count of tokens that is not a multiple of them, past whose products it writes nothing. It runs where a GPU is.
+    #[test]
+    fn a_block_of_tokens_sums_each_as_a_block_of_one() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernel is not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let mut s = 11u64;
+        let mut u = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        const BEYOND: f32 = 12345.0;
+        let (rows, eps) = (64, 1e-5);
+        for (cols, tokens) in [(2304usize, 11usize), (3072, 3), (9216, 5)] {
+            let halves: Vec<u16> = (0..rows * cols).map(|_| (u().to_bits() >> 16) as u16).collect();
+            let words: Vec<u32> = halves.chunks(2).map(|h| h[0] as u32 | (h[1] as u32) << 16).collect();
+            let x: Vec<f32> = (0..tokens * cols).map(|_| 4.0 * u()).collect();
+            let g: Vec<f32> = (0..cols).map(|_| 1.0 + u()).collect();
+            let (w, xg, gg) = (cuda.upload(&words).unwrap(), cuda.upload(&x).unwrap(), cuda.upload(&g).unwrap());
+            let threads = 32 * cols.div_ceil(256).clamp(1, 16);
+            let quads = (cols / 8) as u32;
+            let run = |r: usize, p: usize, t: usize| -> Vec<f32> {
+                let mut y = cuda.upload(&vec![BEYOND; (tokens + 1) * rows]).unwrap();
+                let grid = Grid {
+                    blocks: [tokens.div_ceil(t) as u32, (rows / r) as u32, 1],
+                    threads: [threads as u32, 1, 1],
+                    shared: 0,
+                };
+                let (rw, xs, n, one) = (rows as u32, tokens as u32 * quads, tokens as u32, u32::MAX);
+                macro_rules! go {
+                    ($r:literal, $p:literal, $t:literal) => {
+                        k.gemv::<$r, $p, $t>(
+                            grid, &w, &xg, &xg, &gg, &mut y, rw, quads, eps, 0, 0, xs, 0, 1, one, one, 0, quads, quads,
+                            quads, rw, n,
+                        )
+                    };
+                }
+                match (r, p, t) {
+                    (2, 0, 1) => go!(2, 0, 1),
+                    (4, 0, 1) => go!(4, 0, 1),
+                    (8, 0, 1) => go!(8, 0, 1),
+                    (32, 0, 1) => go!(32, 0, 1),
+                    (2, 1, 1) => go!(2, 1, 1),
+                    (4, 1, 1) => go!(4, 1, 1),
+                    (8, 1, 1) => go!(8, 1, 1),
+                    (32, 1, 1) => go!(32, 1, 1),
+                    (8, 0, 4) => go!(8, 0, 4),
+                    (8, 0, 8) => go!(8, 0, 8),
+                    _ => unreachable!(),
+                }
+                .unwrap();
+                y.read().unwrap()
+            };
+            for p in [0, 1] {
+                // Each token's products and the sum of the magnitudes of their terms, in f64.
+                let mut want = vec![(0.0f64, 0.0f64); tokens * rows];
+                for (i, row) in want.iter_mut().enumerate() {
+                    let (tok, r) = (i / rows, i % rows);
+                    let xt = &x[tok * cols..(tok + 1) * cols];
+                    let norm = if p == 1 {
+                        1.0 / (xt.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / cols as f64 + eps as f64).sqrt()
+                    } else {
+                        1.0
+                    };
+                    for (c, &v) in xt.iter().enumerate() {
+                        let wv = f32::from_bits((halves[r * cols + c] as u32) << 16) as f64;
+                        let term = wv * v as f64 * if p == 1 { g[c] as f64 * norm } else { 1.0 };
+                        *row = (row.0 + term, row.1 + term.abs());
+                    }
+                }
+                for r in [2, 4, 8, 32] {
+                    let got = run(r, p, 1);
+                    for (i, &(want, size)) in want.iter().enumerate() {
+                        let far = (got[i] as f64 - want).abs();
+                        assert!(far <= 1e-5 * size, "{rows}x{cols}, P {p}, R {r}: {} of {want}, at {i}", got[i]);
+                    }
+                    assert!(got[tokens * rows..].iter().all(|&v| v == BEYOND), "{rows}x{cols}, P {p}, R {r}");
+                }
+            }
+            let one = run(8, 0, 1);
+            for t in [4, 8].into_iter().filter(|&t| t < 8 || threads <= 384) {
+                assert_eq!(run(8, 0, t), one, "{rows}x{cols} of {tokens} tokens, {t} a block");
+            }
+        }
     }
 }

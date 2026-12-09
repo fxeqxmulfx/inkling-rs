@@ -214,8 +214,8 @@ fn gemv_normed(
     gemv_of::<1>(k, d, x, x, g, y, eps, tokens)
 }
 
-/// `y = d x` of `x` as `gemv` takes it of `P`, of `tokens`: of a block for each 2, 8 or 32 rows, as many as leave the
-/// GPU some 500 blocks at least, which keep more of its reads in flight, and of a warp for each 256 of `k`, 16 at
+/// `y = d x` of `x` as `gemv` takes it of `P`, of `tokens`: of a block for each 2, 4, 8 or 32 rows, as many as leave
+/// the GPU some 500 blocks at least, which keep more of its reads in flight, and of a warp for each 256 of `k`, 16 at
 /// most.
 #[allow(clippy::too_many_arguments)]
 fn gemv_of<const P: usize>(
@@ -261,6 +261,30 @@ fn gemv_of<const P: usize>(
         )?,
         4096.. => k.dense.gemv::<8, P, 1>(
             block(8),
+            w,
+            x,
+            x2,
+            g,
+            y,
+            rows,
+            quads,
+            eps,
+            0,
+            0,
+            xs,
+            xs2,
+            1,
+            ONE,
+            ONE,
+            0,
+            quads,
+            tx,
+            tx2,
+            ty,
+            tokens.count as u32,
+        )?,
+        2048.. => k.dense.gemv::<4, P, 1>(
+            block(4),
             w,
             x,
             x2,
