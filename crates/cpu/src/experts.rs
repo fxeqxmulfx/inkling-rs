@@ -9,8 +9,11 @@ use kernite_cpu::{Error, Grid, Items, Rows, launch};
 
 use crate::{Format, order, position, situ};
 
-/// Pairs of gate and up rows that a thread takes at once.
+/// Pairs of gate and up rows that a thread takes at once of a batch's group.
 const PAIRS: usize = 32;
+/// Pairs of gate and up rows that a thread takes at once of an expert of a token's: so few that the few experts of a
+/// token keep each of a node's threads busy to the end.
+const BLOCK: usize = 8;
 /// Rows of down that a thread takes at once.
 const ROWS: usize = 16;
 /// The floats of a cache line.
@@ -162,7 +165,7 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
     /// The node's part of a token's output from `experts`, each an expert's number and its weight: into `out`, the sum
     /// of each's weight times its down rows, of the node's pairs, times their activations of the token's input `x`, in
     /// the layouts' order. `act` is room for the activations, a node's pairs of each expert. It is two launches of
-    /// `grid`: of the gate and up rows and their activations, which a thread takes 32 pairs of one expert of at once,
+    /// `grid`: of the gate and up rows and their activations, which a thread takes 8 pairs of one expert of at once,
     /// and of down, which a thread takes 16 rows of, of all the experts, at once.
     pub fn step(
         &self,
@@ -180,9 +183,9 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
             experts.len()
         );
         let act = &mut act[..experts.len() * width];
-        let items = Items::new(experts.len() * width.div_ceil(PAIRS), Rows::new(act, width).by_tiles(1, PAIRS));
+        let items = Items::new(experts.len() * width.div_ceil(BLOCK), Rows::new(act, width).by_tiles(1, BLOCK));
         launch(grid, |_| {
-            let mut gu = [0.0; 2 * PAIRS];
+            let mut gu = [0.0; 2 * BLOCK];
             let mut room = Vec::new();
             let x = own(x, &mut room);
             for (_, mut tile) in &items {
