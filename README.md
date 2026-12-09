@@ -187,8 +187,8 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   commits the step's taps of those, and guesses after the next, in the same graph. Its head takes the rows of the 32768
   tokens the model writes the most, the 6th of the vocabulary (`crates/engine/src/guessed.bits`). The engine times its
   cycles and its steps of a token, and pauses the cycles while their tokens come slower, twice as long each time. On
-  this PC, past 2000 tokens of a prompt, it decodes Rust code with `--draft 7` at 171 to 190 tokens a second, of 3.6 to
-  4.4 tokens a cycle, and English prose at 115 to 119, of 2 tokens a cycle, where plain steps decode 96. A cycle of no
+  this PC, past 2000 tokens of a prompt, it decodes Rust code with `--draft 7` at 181 to 196 tokens a second, of 3.7 to
+  4.3 tokens a cycle, and English prose at 124, of 2.1 tokens a cycle, where plain steps decode 98.5. A cycle of no
   guess takes 14.6 ms where a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2 ms each;
   and its 700 MB take 160 experts from the cache.
 - Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
@@ -224,7 +224,12 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - The CPU's experts: each NUMA node holds, in its own memory, a range of each expert's pairs of gate and up rows, whole
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
   exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its
-  pairs of every expert of a token that the GPU does not, so the nodes' work is even, and their parts add up.
+  pairs of every expert of a token that the GPU does not, so the nodes' work is even, and their parts add up. Of a
+  token, a node's threads take 8 pairs of an expert at a time, and each reads its own copy of the token's input and
+  of the activations: loads of lines that another core wrote last were cleared from the cores again and again, and
+  took the step up to 7 times as long, by where the lines lay. A node computes one NVFP4 expert in 68 us, two of a
+  cycle's tokens in 148, and one MXFP8 expert in 105. A thread that waits for the next launch, or for the GPU, keeps
+  the CPU's vector multiply units on, which the CPU turns off after some hundreds of microseconds of none.
 - The caches of K and V, f16: of each sliding window, its 1024 rows and the 256 of a branch or a step's tokens past
   them, the more, the windows' all in one buffer of K and one of V, as the driver takes the GPU's memory in 2 MiB
   granules; of each slot of full attention, the sequence's rows in a multiple of 1024, which grow with it.
