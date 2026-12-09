@@ -7,6 +7,7 @@
 //! two stages in turn: the first two rounds' while the cache's experts are worked out, and each round's after while
 //! the GPU puts back and works out the round's before.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -21,7 +22,7 @@ use kernite_cuda::{Beside, Buffer, Cuda, Frozen, Grid, Part, Plain};
 use kernite_graph_engine::Near;
 
 use super::{Done, Kernels, Scales, Terms, grid, products};
-use crate::experts::{self, Cached, NONE};
+use crate::experts::{self, Bank, Cached, NONE};
 use crate::shape::EXPERTS;
 use crate::{Result, text};
 
@@ -94,6 +95,13 @@ type Frozen8 = Rc<Frozen<Arc<Experts<Near<u8>>>, u8>>;
 /// The copies of a round's experts, of each matrix of each node, `[m * nodes + p]`, to a stage that they hold.
 type Copies = Vec<Beside<Buffer<u8>, Frozen8>>;
 
+/// Swaps of a layer's cache, `(out, e)` each, a round's at most, and the copies of their experts `e` to a stage.
+struct Swaps {
+    layer: usize,
+    swaps: Vec<(usize, usize)>,
+    copies: Copies,
+}
+
 /// What the GPU streams the experts with.
 pub struct Stream {
     /// Each layer's experts at each node, of gate and up and of down, frozen once the nodes have them.
@@ -108,6 +116,10 @@ pub struct Stream {
     /// whose rounds they are, and how many rounds of them are queued.
     copying: VecDeque<Copies>,
     queued: (usize, Vec<usize>, usize),
+    /// The swaps of the caches whose experts no copy holds yet, of a layer and a round's at most each, in order; and
+    /// those whose experts are copied to a stage, which [`land`](Stream::land) puts in their slots.
+    waiting: VecDeque<(usize, Vec<(usize, usize)>)>,
+    swapping: VecDeque<Swaps>,
     /// How many experts it has streamed.
     pub streamed: usize,
     /// The slots of a round's experts, of gate and up and of down, as a bank of either format has them: the codes,
@@ -154,6 +166,8 @@ impl Stream {
             round,
             copying: VecDeque::new(),
             queued: (0, vec![], 0),
+            waiting: VecDeque::new(),
+            swapping: VecDeque::new(),
             streamed: 0,
             codes: [alloc(cuda, codes[0])?, alloc(cuda, codes[1])?],
             halves: [alloc(cuda, each(0, Nvfp4, 1) / 2)?, alloc(cuda, each(1, Nvfp4, 1) / 2)?],
@@ -196,6 +210,93 @@ impl Stream {
             self.cost.expert[f].store(micros.to_bits(), Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Starts the swaps of each layer's cache, `swaps[i]` `(out, e)` each: the GPU copies each expert `e` from the
+    /// nodes beside the runs, a round of a layer's at a time, into the stages that no copy holds, and
+    /// [`land`](Stream::land) puts them in the slots of the experts `out`. A swap that takes the host's reads of the
+    /// checkpoint and a wait for the copies between two runs kept the GPU waiting 80 ms after a prompt, where it put 81
+    /// experts in the cache, and 12 to 24 ms after each 32 tokens of the next 100.
+    pub fn swap(&mut self, cuda: &Cuda, swaps: &[Vec<(usize, usize)>]) -> Done {
+        for (layer, swaps) in swaps.iter().enumerate() {
+            for round in swaps.chunks(self.round) {
+                self.waiting.push_back((layer, round.to_vec()));
+            }
+        }
+        self.copy_swaps(cuda)
+    }
+
+    /// Starts the copies of the swaps waiting, as many rounds as there are stages that no copy holds.
+    fn copy_swaps(&mut self, cuda: &Cuda) -> Done {
+        while !self.waiting.is_empty() {
+            let Some(stage) = self.stages.pop() else { break };
+            let (layer, swaps) = self.waiting.pop_front().ok_or("no swaps waiting")?;
+            let frozen = self.frozen.get(layer).ok_or("a layer past the frozen experts")?;
+            let nodes = frozen.len();
+            let mut copies = Vec::with_capacity(stage.len());
+            for (mp, to) in stage.into_iter().enumerate() {
+                let from = &frozen.get(mp % nodes).ok_or("a node past the frozen experts")?[mp / nodes];
+                let each = from.len() / EXPERTS;
+                let pieces: Vec<_> =
+                    swaps.iter().enumerate().map(|(z, &(_, e))| (z * each, e * each..(e + 1) * each)).collect();
+                copies.push(cuda.copy_beside(to, Rc::clone(from), &pieces)?);
+            }
+            self.swapping.push_back(Swaps { layer, swaps, copies });
+        }
+        Ok(())
+    }
+
+    /// Puts in their slots of the caches, `cached`, the experts of the swaps whose copies have ended, or with `all` of
+    /// every swap started, as the GPU puts back the experts it streams, in the kernels' order: the runs before see the
+    /// experts that the slots held, and those after the experts swapped in, as the tables and the nodes then say.
+    pub fn land(&mut self, (cuda, k, hp): (&Cuda, &Kernels, &Hp), cached: &[RefCell<Cached>], all: bool) -> Done {
+        let (n, nff) = (hp.n_embd, hp.n_ff_exp);
+        loop {
+            let Some(front) = self.swapping.front() else { return Ok(()) };
+            let mut ended = true;
+            for copy in &front.copies {
+                ended = ended && copy.done()?;
+            }
+            if !(all || ended) {
+                return Ok(());
+            }
+            let Swaps { layer, swaps, copies } = self.swapping.pop_front().ok_or("no swaps copied")?;
+            let mut stage = Vec::with_capacity(copies.len());
+            for copy in copies {
+                stage.push(copy.join()?.0);
+            }
+            let frozen = self.frozen.get(layer).ok_or("a layer past the frozen experts")?;
+            let nodes = frozen.len();
+            let mut c = cached.get(layer).ok_or("a layer past the caches")?.borrow_mut();
+            let (format, slot_each) = (c.format, c.each(hp));
+            for (z, &(out, e)) in swaps.iter().enumerate() {
+                let place = c.place(out, e)?;
+                let slot = place.0;
+                for (mp, laid) in stage.iter().enumerate() {
+                    let (p, m) = (mp % nodes, mp / nodes);
+                    let pairs = experts::pairs(nff, p, nodes);
+                    let each = frozen.get(p).ok_or("a node past the frozen experts")?[m].len() / EXPERTS;
+                    let per = [n / 64, nff / 64][m];
+                    let (groups, rows, base) = match m {
+                        0 => (per, 2 * pairs.len(), 2 * pairs.start * per),
+                        _ => (pairs.len() / 64, n, pairs.start / 64),
+                    };
+                    let g = grid([groups.div_ceil(32), rows, 1], [32, 1, 1]);
+                    let laid = laid.part(z * each..(z + 1) * each).ok_or("a stage past")?;
+                    let p = [per, groups, rows, shape(hp, m).0 * per, base, each, 1].map(|x| x as u32);
+                    let [words, scales] = slot_each[m];
+                    let (words, scales) = (slot * words..(slot + 1) * words, slot * scales..(slot + 1) * scales);
+                    let bank = if m == 0 { &mut c.gate_up } else { &mut c.down };
+                    put(k, format, m, g, &laid, bank, (words, scales), p)?;
+                }
+                c.put_in((out, e), place);
+            }
+            let held = c.held.all();
+            c.table.write(&held).map_err(text)?;
+            drop(c);
+            self.stages.push(stage);
+            self.copy_swaps(cuda)?;
+        }
     }
 
     /// Starts the copies of the experts of `order` of layer `ip`, whose rounds [`run`](Stream::run) works out: those of
@@ -335,6 +436,41 @@ fn unlay(
         (Nvfp4, _) => ex.unlay_nvfp4::<0>(g, laid, codes, halves, per, count, rows, slot, base, each, many)?,
         (Mxfp8, 0) => ex.unlay_mxfp8::<1>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
         (Mxfp8, _) => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
+    }
+    Ok(())
+}
+
+/// Puts back an expert's matrix `m` from `laid` into a slot of `bank`, its codes `words` and its scales `scales`, as
+/// [`unlay`] does a round's.
+#[allow(clippy::too_many_arguments)]
+fn put(
+    k: &Kernels,
+    format: Format,
+    m: usize,
+    g: Grid,
+    laid: &Part<&Buffer<u8>>,
+    bank: &mut Bank,
+    (words, scales): (std::ops::Range<usize>, std::ops::Range<usize>),
+    p: [u32; 7],
+) -> Done {
+    let ([per, count, rows, slot, base, each, many], ex) = (p, &k.experts);
+    let past = "a slot past the bank";
+    match (bank, format, m) {
+        (Bank::Nvfp4(codes, halves), Nvfp4, _) => {
+            let (codes, halves) = (&mut codes.part_mut(words).ok_or(past)?, &mut halves.part_mut(scales).ok_or(past)?);
+            match m {
+                0 => ex.unlay_nvfp4::<1>(g, laid, codes, halves, per, count, rows, slot, base, each, many)?,
+                _ => ex.unlay_nvfp4::<0>(g, laid, codes, halves, per, count, rows, slot, base, each, many)?,
+            }
+        }
+        (Bank::Mxfp8(codes, bytes), Mxfp8, _) => {
+            let (codes, bytes) = (&mut codes.part_mut(words).ok_or(past)?, &mut bytes.part_mut(scales).ok_or(past)?);
+            match m {
+                0 => ex.unlay_mxfp8::<1>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
+                _ => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
+            }
+        }
+        _ => return Err("a bank of another format".into()),
     }
     Ok(())
 }

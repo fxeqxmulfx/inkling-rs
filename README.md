@@ -188,7 +188,7 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   tokens the model writes the most, the 6th of the vocabulary (`crates/engine/src/guessed.bits`). The engine times its
   cycles and its steps of a token, and pauses the cycles while their tokens come slower, twice as long each time. On
   this PC, past 2000 tokens of a prompt, it decodes Rust code with `--draft 7` at 181 to 196 tokens a second, of 3.7 to
-  4.3 tokens a cycle, and English prose at 124, of 2.1 tokens a cycle, where plain steps decode 98.5. A cycle of no
+  4.3 tokens a cycle, and English prose at 133, of 2.1 tokens a cycle, where plain steps decode 100. A cycle of no
   guess takes 14.6 ms where a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2 ms each;
   and its 700 MB take 160 experts from the cache.
 - Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
@@ -245,8 +245,11 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   granules. The context is at most the sequence whose caches of K and V that memory holds with no expert in it: the
   cache gives slots back as a sequence grows, and takes them again when a shorter one starts. The first node counts
   how often the routing chooses each expert, and every 32 tokens the engine puts the most used experts the cache does
-  not hold, read from the checkpoint, in the slots of the least used it holds: where the first were used half again as
-  often, up to 4 a layer. The counts are halved every 4096 tokens.
+  not hold in the slots of the least used it holds: where the first were used half again as often, up to 4 a layer.
+  The counts are halved every 4096 tokens. Where the GPU streams experts, it copies them from the nodes beside the
+  steps, 4 of a layer at a time, and puts each in its slot between two steps once it is there, where the host read them
+  from the checkpoint between two steps and the GPU waited: 80 ms after a prompt, which put 81 experts in the cache,
+  and 12 to 24 ms after each 32 tokens of the next 100.
 - The caches of K and V hold f16, as the reference code keeps them in BF16: the f32 values the kernels compute,
   rounded once. A position's row comes before the rows of the positions before it, so a token's keys are one run of
   rows. A sliding window's caches are rings of its 1024 positions and of a batch's or a branch's, 256 at least. A

@@ -169,7 +169,7 @@ impl Cached {
     }
 
     /// The codes and scales of a slot of gate_up and of down, as the banks hold them.
-    fn each(&self, hp: &Hp) -> [[usize; 2]; 2] {
+    pub fn each(&self, hp: &Hp) -> [[usize; 2]; 2] {
         each(hp, self.format)
     }
 
@@ -207,6 +207,24 @@ impl Cached {
     /// [`swaps`] chooses them.
     pub fn swaps(&self, uses: &[u32; EXPERTS], most: usize) -> Vec<(usize, usize)> {
         swaps(&self.order[..self.slots], &self.order[self.slots..], uses, most)
+    }
+
+    /// Of a swap of expert `out`, which the cache holds, for `e`, which it does not: the slot of `out`, which `e`
+    /// takes, and the place of `e` in the order.
+    pub fn place(&self, out: usize, e: usize) -> Result<(usize, usize)> {
+        let slot = self.held.get(out) as usize;
+        let at = self.order.iter().position(|&x| x == e);
+        at.filter(|&at| at >= self.slots && slot < self.slots).map(|at| (slot, at)).ok_or_else(|| {
+            format!("expert {e} put in the place of {out}: the cache holds the first, or not the second")
+        })
+    }
+
+    /// Has expert `e` hold `slot`, of `out`, as [`place`](Cached::place) gives them, once its bytes are there: the
+    /// expert of a slot is the one at its place in the order. The table on the GPU is as it was.
+    pub fn put_in(&mut self, (out, e): (usize, usize), (slot, at): (usize, usize)) {
+        self.order.swap(slot, at);
+        self.held.set(out, NONE);
+        self.held.set(e, slot as u32);
     }
 
     /// Puts the experts that it does not hold in the order of their `uses`, the most used first, which
@@ -431,25 +449,15 @@ pub fn swap(
     for (i, (c, swaps)) in cached.iter().zip(swaps).enumerate() {
         let c = c.borrow();
         for &(out, e) in swaps {
-            let slot = c.held.get(out) as usize;
-            let at = c.order.iter().position(|&x| x == e);
-            let Some(at) = at.filter(|&at| at >= c.slots && slot < c.slots) else {
-                return Err(format!(
-                    "expert {e} put in the place of {out}: the cache holds the first, or not the second"
-                ));
-            };
-            slots.push((i, out, e, slot, at));
+            slots.push((i, out, e, c.place(out, e)?));
         }
     }
     let mut held: Vec<_> = cached.iter().map(RefCell::borrow_mut).collect();
-    load(cuda, ck, hp, &mut held, &slots.iter().map(|&(i, _, e, slot, _)| (i, e, slot)).collect::<Vec<_>>(), stage)?;
+    let coming: Vec<_> = slots.iter().map(|&(i, _, e, (slot, _))| (i, e, slot)).collect();
+    load(cuda, ck, hp, &mut held, &coming, stage)?;
     drop(held);
-    for (i, out, e, slot, at) in slots {
-        let mut c = cached.get(i).ok_or("a layer past the caches")?.borrow_mut();
-        // The expert of a slot is the one at its place in the order.
-        c.order.swap(slot, at);
-        c.held.set(out, NONE);
-        c.held.set(e, slot as u32);
+    for (i, out, e, place) in slots {
+        cached.get(i).ok_or("a layer past the caches")?.borrow_mut().put_in((out, e), place);
     }
     for (c, swaps) in cached.iter().zip(swaps) {
         if !swaps.is_empty() {

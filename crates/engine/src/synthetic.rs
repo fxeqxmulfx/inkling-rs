@@ -942,8 +942,9 @@ mod tests {
     }
 
     /// The experts that the routing chooses come into the cache, which holds others at first, in rounds as tokens are
-    /// decoded, read from the checkpoint into the slots of those it does not choose: the logits are the reference's
-    /// all the while. The router of each layer chooses the same experts for every token. It runs where a GPU is.
+    /// decoded, copied from the nodes beside the steps into the slots of those it does not choose: the logits are the
+    /// reference's all the while. The router of each layer chooses the same experts for every token. It runs where a
+    /// GPU is.
     #[test]
     fn the_experts_chosen_come_into_the_cache_and_the_logits_stay_the_references() {
         if kernite_cuda::Cuda::new().is_err() {

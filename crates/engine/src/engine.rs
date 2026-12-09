@@ -518,9 +518,12 @@ impl Engine {
         })
     }
 
-    /// Puts in each layer's cache the most used experts that it does not hold, read from the checkpoint, in the slots
-    /// of the least used it holds, as [`Cached::swaps`] chooses them, `most` at most.
+    /// Puts in each layer's cache the most used experts that it does not hold in the slots of the least used it holds,
+    /// as [`Cached::swaps`] chooses them, `most` at most, once the swaps before are done: where the GPU streams
+    /// experts, it copies them from the nodes beside the runs, and [`land`](Engine::land) puts them in the slots; else
+    /// the host reads them from the checkpoint now.
     fn swap(&mut self, most: usize) -> Result<()> {
+        self.land(true)?;
         let uses = &self.given.uses;
         let swaps: Vec<_> =
             self.given.cached.iter().enumerate().map(|(i, c)| c.borrow().swaps(&uses.of(i), most)).collect();
@@ -531,6 +534,9 @@ impl Engine {
         if swaps.iter().all(Vec::is_empty) {
             return Ok(());
         }
+        if let Some(stream) = &self.given.stream {
+            return stream.borrow_mut().swap(&self.given.cuda, &swaps).map_err(text);
+        }
         // Between runs, so that the graph's calls, which read the caches as they run, are as they were.
         let (cuda, hp, ck) = (&self.given.cuda, &self.hp, &self.ck);
         experts::swap(cuda, ck, hp, &self.given.cached, &swaps, &mut self.stage)?;
@@ -539,6 +545,18 @@ impl Engine {
             kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ()).map_err(text)?;
         }
         Ok(())
+    }
+
+    /// Puts in the caches' slots the experts of the swaps that the GPU has copied, or with `all` of each swap begun,
+    /// between runs.
+    fn land(&mut self, all: bool) -> Result<()> {
+        match &self.given.stream {
+            Some(stream) => {
+                let given = (&self.given.cuda, &*self.given.kernels, &self.hp);
+                stream.borrow_mut().land(given, &self.given.cached, all).map_err(text)
+            }
+            None => Ok(()),
+        }
     }
 
     /// The experts that the GPU's cache holds, of all the layers.
@@ -601,6 +619,7 @@ impl Engine {
     /// cache of experts as many slots as the GPU's memory then holds: fewer where the caches take more, and more,
     /// read again from the checkpoint, where they take less.
     fn fit(&mut self, rows: usize) -> Result<()> {
+        self.land(true)?;
         self.graph.clear_pages();
         self.batched = None;
         let (cuda, hp, old) = (self.given.cuda.clone(), &self.hp, self.memory.rows().unwrap_or(rows));
@@ -674,6 +693,7 @@ impl Engine {
         if b == old {
             return Ok(());
         }
+        self.land(true)?;
         self.graph.clear_pages();
         self.batched = None;
         let (cuda, hp, w) = (self.given.cuda.clone(), &self.hp, &self.given.weights);
@@ -716,6 +736,10 @@ impl Engine {
             self.rebatch(REST)?;
         }
         let batch = (!alone).then_some((t, cycle));
+        // A batch's step may stream experts, in the stages that swaps take.
+        if !alone {
+            self.land(true)?;
+        }
         let written = self.graph.turn(batch.map_or(page(t, cycle), |_| BATCHES)) && (alone || self.batched == batch);
         self.wrote = !written;
         if self.wrote {
@@ -732,6 +756,7 @@ impl Engine {
         self.memory.pos.host_mut(&self.graph).map_err(text)?[0] = pos as u32;
         self.memory.want.host_mut(&self.graph).map_err(text)?[0] = want as u32;
         self.graph.run().map_err(text)?;
+        self.land(false)?;
         self.tokens.extend_from_slice(tokens);
         if !cycle {
             self.since += tokens.len();
