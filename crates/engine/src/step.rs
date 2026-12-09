@@ -215,9 +215,7 @@ fn gemv_normed(
     gemv_of::<1>(k, d, x, x, g, y, eps, tokens)
 }
 
-/// `y = d x` of `x` as `gemv` takes it of `P`, of `tokens`: of a block for each 2, 4, 8 or 32 rows, as many as leave
-/// the GPU some 500 blocks at least, which keep more of its reads in flight, and of a warp for each 256 of `k`, 16 at
-/// most. A block takes as many of several tokens as [`per_block`] says, and reads its rows once for them.
+/// `y = d x` of `x` as `gemv` takes it of `P`, of `tokens`, of [`tokens_product`].
 #[allow(clippy::too_many_arguments)]
 fn gemv_of<const P: usize>(
     k: &Kernels,
@@ -229,50 +227,63 @@ fn gemv_of<const P: usize>(
     e: f32,
     tokens: Tokens,
 ) -> Done {
-    let (rs, q) = (d.rows as u32, (d.k / 8 / P.max(1)) as u32);
-    let (w, [tx, tx2, ty], n, o) = (&d.w, tokens.params(), tokens.count as u32, ONE);
+    let ([tx, tx2, _], q) = (tokens.params(), (d.k / 8 / P.max(1)) as u32);
     // The runs of the tokens before the last and of the last.
     let before = tokens.count.saturating_sub(1) as u32;
     let (xs, xs2) = (before * tx + q, if P == 2 { before * tx2 + q } else { 0 });
-    let r = match d.rows {
-        8192.. => 32,
-        4096.. => 8,
-        2048.. => 4,
-        _ => 2,
-    };
-    let threads = 32 * d.k.div_ceil(256).clamp(1, 16);
-    let t = per_block(r, P, threads, tokens.count);
-    let b = grid([tokens.count.div_ceil(t), d.rows.div_ceil(r), 1], [threads, 1, 1]);
-    let kd = &k.dense;
-    match (r, t) {
-        (32, 2) => kd.gemv::<32, 1, 2>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
-        (32, _) => kd.gemv::<32, P, 1>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
-        (8, _) => kd.gemv::<8, P, 1>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
-        (4, 2) => kd.gemv::<4, 0, 2>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
-        (4, _) => kd.gemv::<4, P, 1>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
-        _ => kd.gemv::<2, P, 1>(b, w, x, x2, g, y, rs, q, e, 0, 0, xs, xs2, 1, o, o, 0, q, tx, tx2, ty, n)?,
-    }
-    Ok(())
-}
-
-/// The tokens a block of `gemv` of `r` rows of `P` and of `threads` takes of `count` tokens each alone: of 4 at least,
-/// 2 of normed inputs in blocks of 32 rows, whose 64 sums leave a thread registers enough for 384 threads at most, and
-/// of plain inputs in blocks of 4; else 1. A block of 2 reads its rows once for both, where each token's own blocks
-/// read them again from the L2 cache: on this PC, of 8 tokens, the projections of a token take 84 us where they took
-/// 98, and the attention's output 41 where 51; but of 3 tokens at most, the fewer blocks keep fewer reads in flight.
-fn per_block(r: usize, p: usize, threads: usize, count: usize) -> usize {
-    match (r, p, count) {
-        (32, 1, 4..) if threads <= 384 => 2,
-        (4, 0, 4..) => 2,
-        _ => 1,
-    }
+    tokens_product::<P>(k, d, (x, x2, g), y, e, [0, xs, xs2, ONE, ONE, 0, q], tokens)
 }
 
 /// The `second` and `third` of `gemv` that leave all rows to one input.
 const ONE: u32 = u32::MAX;
 
+/// The rows from which on a matrix's products are `gemv_mma`'s, of a block for each 16 rows and 8 tokens, on the
+/// tensor cores, which takes 8 tokens as fast as one; of fewer, whose blocks are too few to keep the GPU's reads in
+/// flight, `gemv`'s, of a block for each 2 rows and token, which takes one token in less time: on this PC, of 128 rows
+/// of 2304, 2.3 us where `gemv_mma` takes 3.9, of 1536 rows 9.9 us where it takes 10.4, and of 8 tokens 33.5 where it
+/// takes 10.4. Which a matrix's are does not hang on the count of tokens, so that each token's products are the same,
+/// bit for bit, of any count.
+pub(crate) const MMA_ROWS: usize = 256;
+
+/// The warps of a block of `gemv_mma` of `k` columns: 8 of 4608 at most, else 16, as many as keep the GPU's reads in
+/// flight, each round of 64 columns of a warp's. Of 8608 rows of 2304, in the engine, 8 take 52.7 us where 4 took 54.5.
+pub(crate) fn mma_warps(k: usize) -> usize {
+    if k <= 4608 { 8 } else { 16 }
+}
+
+/// `y = d x` of the tokens, of `gemv_mma` of a matrix of [`MMA_ROWS`] rows or more, of [`mma_warps`], else of `gemv`:
+/// of `x`, `x2` and `g` as they take them of `P`, and of `[zx, xs, xs2, second, third, zg, gs]`, which `second` and
+/// `third`, where they are not [`ONE`], are multiples of 16 of.
+#[allow(clippy::too_many_arguments)]
+fn tokens_product<const P: usize>(
+    k: &Kernels,
+    d: &Dense,
+    (x, x2, g): (&impl Reads<f32>, &impl Reads<f32>, &impl Reads<f32>),
+    y: &mut impl Writes<f32>,
+    e: f32,
+    [zx, xs, xs2, s2, s3, zg, gs]: [u32; 7],
+    tokens: Tokens,
+) -> Done {
+    let (w, kd, rs, q) = (&d.w, &k.dense, d.rows as u32, (d.k / 8 / P.max(1)) as u32);
+    let ([tx, tx2, ty], n) = (tokens.params(), tokens.count as u32);
+    if [s2, s3].iter().any(|&end| end != ONE && end % 16 != 0) {
+        return Err(format!("inputs from rows {s2} and {s3} on, which are not multiples of 16").into());
+    }
+    if d.rows < MMA_ROWS {
+        let b = grid([tokens.count, d.rows.div_ceil(2), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
+        kd.gemv::<2, P>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n)?;
+        return Ok(());
+    }
+    let b = grid([d.rows.div_ceil(16), tokens.count.div_ceil(8), 1], [4, 8, mma_warps(d.k)]);
+    match mma_warps(d.k) {
+        8 => kd.gemv_mma::<8, P>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
+        _ => kd.gemv_mma::<16, P>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
+    }
+    Ok(())
+}
+
 /// `y = d x` of the three inputs of each of `tokens`, each normed by its rms, `eps` and its weights: rows `ends[0]..` of
-/// `d` take the second input and the second weights, and `ends[1]..` the third, multiples of `R`. `x` has a token's
+/// `d` take the second input and the second weights, and `ends[1]..` the third, multiples of 16. `x` has a token's
 /// inputs and `g` the weights one after another, `apart` floats on, or one only, where `apart` is 0.
 #[allow(clippy::too_many_arguments)]
 fn gemv_three(
@@ -288,28 +299,9 @@ fn gemv_three(
     eps: f32,
     tokens: Tokens,
 ) -> Done {
-    let (rs, q, [tx, tx2, ty], n) = (d.rows as u32, (d.k / 8) as u32, tokens.params(), tokens.count as u32);
-    let r = match d.rows {
-        8192.. => 32,
-        4096.. => 8,
-        _ => 2,
-    };
-    if ends.iter().any(|e| e % r != 0) {
-        return Err(format!("inputs from rows {ends:?} on, in blocks of {r} rows").into());
-    }
     let [second, third, xs, gs] = [ends[0], ends[1], xs / 8, gs / 8].map(|x| x as u32);
     let [zx, zg] = apart.map(|a| (a / 8) as u32);
-    let threads = 32 * d.k.div_ceil(256).clamp(1, 16);
-    let t = per_block(r, 1, threads, tokens.count);
-    let b = grid([tokens.count.div_ceil(t), d.rows.div_ceil(r), 1], [threads, 1, 1]);
-    let (kd, w, (s2, s3), e) = (&k.dense, &d.w, (second, third), eps);
-    match (r, t) {
-        (32, 2) => kd.gemv::<32, 1, 2>(b, w, x, x, g, y, rs, q, e, zx, 0, xs, 0, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
-        (32, _) => kd.gemv::<32, 1, 1>(b, w, x, x, g, y, rs, q, e, zx, 0, xs, 0, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
-        (8, _) => kd.gemv::<8, 1, 1>(b, w, x, x, g, y, rs, q, e, zx, 0, xs, 0, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
-        _ => kd.gemv::<2, 1, 1>(b, w, x, x, g, y, rs, q, e, zx, 0, xs, 0, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
-    }
-    Ok(())
+    tokens_product::<1>(k, d, (x, x, g), y, eps, [zx, xs, 0, second, third, zg, gs], tokens)
 }
 
 /// The rows of a full-attention slot's caches for a sequence of `len` tokens, of `ctx` at most: the sequence's, and the
@@ -2602,7 +2594,7 @@ impl Memory {
                 let block = grid([t, GATES / 2, count], [32 * (2 * n).div_ceil(256).min(16), 1, 1]);
                 let [rows, zx, zx2, xs, xs2] = [GATES, step * tn / 8, tn / 8, ins * tn / 8, count * tn / 8];
                 let [rows, zx, zx2, xs, xs2, products] = [rows, zx, zx2, xs, xs2, count].map(|x| x as u32);
-                Ok(k.dense.gemv::<2, 2, 1>(
+                Ok(k.dense.gemv::<2, 2>(
                     block,
                     &down,
                     &x,

@@ -14,7 +14,7 @@ use ik_model::reference::Mat;
 use ik_model::{DraftHp, DraftWeights};
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part};
 
-use crate::step::Kernels;
+use crate::step::{Kernels, MMA_ROWS, mma_warps};
 use crate::{Result, text};
 
 /// Of Inkling-2's vocabulary, padded, a bit of each token, the `t % 8`th of byte `t / 8`: those of the 32768 the most
@@ -177,9 +177,10 @@ fn each(n: usize, tokens: usize) -> Grid {
 /// The product of tokens, as `gemv` makes it: `y = w x` of `tokens` along x, their inputs `tx` floats apart in `x` and
 /// their products `ty` apart in `y`, of which no row past `ty` is written; of `products` along z, of `rows` rows each,
 /// `zx` floats apart in `x` and `zg` in `g`. Of `P = 1`, each input is normed by its rms with `eps` and times `g`
-/// first; of `P = 0`, `g` is not read. Of 8 tokens or more, not normed, a block takes 8 rows of 8 tokens, or of 4
-/// where it has more than 384 threads, whose sums the registers then do not hold, and reads its rows once for all:
-/// of fewer, the blocks of each token read them at once, which the GPU's cache keeps.
+/// first; of `P = 0`, `g` is not read. Of 3 tokens or more, of [`MMA_ROWS`] rows or more, it is `gemv_mma`'s, which
+/// takes 8 tokens as fast as one; else `gemv`'s, of a block for each 2, 8 or 32 rows and token, which takes one in less
+/// time. A token's products are then not those of it alone, bit for bit, as the model's are, nor need they be: what
+/// the drafter guesses, the model checks.
 #[allow(clippy::too_many_arguments)]
 fn gemv<const P: usize>(
     k: &Kernels,
@@ -193,38 +194,40 @@ fn gemv<const P: usize>(
 ) -> Result<()> {
     let quads = (cols / 8) as u32;
     let xs = ((products - 1) * zx + (tokens - 1) * tx + cols) / 8;
-    let threads = 32 * cols.div_ceil(256).clamp(1, 16);
-    let (r, t) = match (tokens, rows) {
-        (8.., _) if P == 0 => (8, if threads > 384 { 4 } else { 8 }),
-        (_, 8192..) => (32, 1),
-        (_, 4096..) => (8, 1),
-        _ => (2, 1),
+    let r = match rows {
+        8192.. => 32,
+        4096.. => 8,
+        _ => 2,
     };
     if !rows.is_multiple_of(r) || !cols.is_multiple_of(8) {
         return Err(format!("a product of {rows} rows of {cols}, which `gemv` does not take"));
     }
-    let grid = Grid {
-        blocks: [tokens.div_ceil(t) as u32, (rows / r) as u32, products as u32],
-        threads: [threads as u32, 1, 1],
-        shared: 0,
-    };
     let (zx, tx, xs, r32, ty) = ((zx / 8) as u32, (tx / 8) as u32, xs as u32, rows as u32, ty as u32);
     let (zg, gs, p, one) = ((zg / 8) as u32, (((products - 1) * zg + cols) / 8) as u32, products as u32, u32::MAX);
     let (d, n) = (&k.dense, tokens as u32);
-    match (r, t) {
-        (32, _) => {
-            d.gemv::<32, P, 1>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n)
+    if tokens >= 3 && rows >= MMA_ROWS {
+        let blocks = [rows.div_ceil(16), tokens.div_ceil(8), products].map(|n| n as u32);
+        let grid = Grid { blocks, threads: [4, 8, mma_warps(cols) as u32], shared: 0 };
+        return match mma_warps(cols) {
+            8 => d.gemv_mma::<8, P>(
+                grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n,
+            ),
+            _ => d.gemv_mma::<16, P>(
+                grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n,
+            ),
         }
-        (8, 8) => {
-            d.gemv::<8, 0, 8>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n)
-        }
-        (8, 4) => {
-            d.gemv::<8, 0, 4>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n)
-        }
-        (8, _) => {
-            d.gemv::<8, P, 1>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n)
-        }
-        _ => d.gemv::<2, P, 1>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
+        .map_err(text);
+    }
+    let threads = 32 * cols.div_ceil(256).clamp(1, 16);
+    let grid = Grid {
+        blocks: [tokens as u32, (rows / r) as u32, products as u32],
+        threads: [threads as u32, 1, 1],
+        shared: 0,
+    };
+    match r {
+        32 => d.gemv::<32, P>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
+        8 => d.gemv::<8, P>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
+        _ => d.gemv::<2, P>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
     }
     .map_err(text)
 }

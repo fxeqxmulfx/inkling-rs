@@ -157,16 +157,22 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   pairs, an E4M3 scale per 16 values and a factor per expert) and MXFP8 experts (E4M3 values, a UE8M0 scale per 32).
   Activations are f32; the engine adds no quantization but one: on Blackwell, the inputs of a prompt's experts on the
   GPU, as two terms of NVFP4, each value to about 8 bits.
-- Decode: the dense products are GEMVs whose threads each sum a part of a row and scatter it to the row's other
-  threads, so each writes its own outputs. The router runs on the GPU; the experts it picks that the GPU's cache holds
-  run there, by a table of each layer's slots, and the routing is copied to page-locked memory, from which the nodes
-  run the others. The GPU sums the nodes' parts with its own. Of tokens each alone, the blocks of each token's expert
-  of a block of rows run one after another, so that of an expert that tokens share, the first reads the rows from
-  memory and the others from L2: of a cycle of 8 tokens, the NVFP4 experts take 98 us a layer where they took 150.
-  Their attention is one launch of the softmax partials of all their keys, a block of 8 warps of 16 keys each for a
-  chunk of 128 keys of a token's window, those before the ring's end and those after it apart, and one of their
-  merges: on this PC, of a cycle of 8 tokens, it takes 2.0 ms where a launch of each token's took 6.4, and of 2
-  tokens 1.0 ms where 1.3; of a step of one token, its partials take 539 us where they took 587.
+- Decode: the dense products of a matrix of 256 rows or more run on the tensor cores, `mma` of BF16 by tiles of 16 rows
+  and 8 tokens: each f32 input is three BF16 terms, the nearest and the nearest of what each leaves, whose sum it is,
+  and a token is a column of the tiles, whose products are the same whatever the other columns are, so that each token's
+  sums are the same, bit for bit, of any count of tokens. They read the rows once for 8 tokens: on this PC, of 8608 rows
+  of 2304, 8 tokens take 50 us where the GEMVs below took 95, and one 52.7 in the engine where they took 50.4. The
+  router's and the controllers', of 128 and 64 rows, which would leave the tensor cores too few blocks, are GEMVs whose
+  threads each sum a part of a row and scatter it to the row's other threads, so each writes its own outputs: of 128
+  rows of 2304, 2.3 us where the tensor cores take 3.9. The router runs on the GPU; the experts it picks that the GPU's
+  cache holds run there, by a table of each layer's slots, and the routing is copied to page-locked memory, from which
+  the nodes run the others. The GPU sums the nodes' parts with its own. Of tokens each alone, the blocks of each token's
+  expert of a block of rows run one after another, so that of an expert that tokens share, the first reads the rows from
+  memory and the others from L2: of a cycle of 8 tokens, the NVFP4 experts take 98 us a layer where they took 150. Their
+  attention is one launch of the softmax partials of all their keys, a block of 8 warps of 16 keys each for a chunk of
+  128 keys of a token's window, those before the ring's end and those after it apart, and one of their merges: on this
+  PC, of a cycle of 8 tokens, it takes 2.0 ms where a launch of each token's took 6.4, and of 2 tokens 1.0 ms where 1.3;
+  of a step of one token, its partials take 539 us where they took 587.
 - Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
   model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
   the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and of
@@ -174,19 +180,17 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   gives, bit for bit: the sequence keeps the guesses up to the first that is not the most likely after the one before,
   and the most likely after the last it keeps, so the tokens are greedy decoding's. Of its N guesses, the step checks
   the first ones while the product of their probabilities by the drafter's softmax is 0.9 at least, one at least: the
-  sequence keeps 95% of the guesses it is 0.95 sure of, and fewer than 40% of those under 0.6, where each token more
-  of a step takes some 4.4 ms. The graph keeps a page of calls of each count of tokens, so that a step of another count
-  than the last writes none. The short convolutions' rings keep their states after each
-  token of such a step, so that the sequence goes back to the tokens kept, whose rows of the caches of K and V the next
-  steps write over; the drafter commits the step's taps of those, and guesses after the next, in the same graph. Its
-  head takes the rows of the 32768 tokens the model writes the most, the 6th of the vocabulary
-  (`crates/engine/src/guessed.bits`). The engine times its cycles and its steps of a token, and pauses the cycles while
-  their tokens come slower, twice as long each time. On this PC it decodes Rust code, past 2000 tokens of it, at 135
-  to 136 tokens a second with `--draft 4` to `7`, of 3.3 to 3.7 tokens a cycle, where cycles of 2 guesses each decode
-  125 and plain steps 98; English prose at 106 with `--draft 4`, of 2 tokens a cycle, where plain steps decode 99, and
-  at 94 with `--draft 6`, whose cycles, mostly of a guess, the pauses cut short. A cycle of no guess takes 14.6 ms where
-  a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2 ms each; and its 700 MB take 160
-  experts from the cache.
+  sequence keeps 95% of the guesses it is 0.95 sure of, and fewer than 40% of those under 0.6, where each token more of
+  a step takes some 4.4 ms. The graph keeps a page of calls of each count of tokens, so that a step of another count
+  than the last writes none. The short convolutions' rings keep their states after each token of such a step, so that
+  the sequence goes back to the tokens kept, whose rows of the caches of K and V the next steps write over; the drafter
+  commits the step's taps of those, and guesses after the next, in the same graph. Its head takes the rows of the 32768
+  tokens the model writes the most, the 6th of the vocabulary (`crates/engine/src/guessed.bits`). The engine times its
+  cycles and its steps of a token, and pauses the cycles while their tokens come slower, twice as long each time. On
+  this PC, past 2000 tokens of a prompt, it decodes Rust code with `--draft 7` at 171 to 190 tokens a second, of 3.6 to
+  4.4 tokens a cycle, and English prose at 115 to 119, of 2 tokens a cycle, where plain steps decode 96. A cycle of no
+  guess takes 14.6 ms where a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2 ms each;
+  and its 700 MB take 160 experts from the cache.
 - Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
   f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: on Blackwell,
   NVFP4's in FP4 with the block scales, the inputs as two terms of NVFP4, the second of what the first leaves, each
