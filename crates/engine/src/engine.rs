@@ -117,6 +117,8 @@ pub struct Engine {
     /// The tokens since the cache of experts last took the most used, and how many times it has.
     since: usize,
     rounds: usize,
+    /// The tokens of the steps of tokens each alone since the last step of a batch.
+    decoded: usize,
     /// Where the experts coming into the cache are read to.
     stage: experts::Stage,
     /// The CPU of the thread that runs the graph, where it has one of its own.
@@ -208,6 +210,16 @@ fn take(
 
 /// The tokens after which the cache of experts takes the most used that it does not hold.
 const SWAP_EVERY: usize = 32;
+
+/// The tokens of a decoding's steps after which its steps take [`REST`] tokens at most, and give the memory of the
+/// batch's to the cache of experts, until a prompt's steps take it back. On this PC, the cache then holds some 90
+/// experts more, of which plain steps decode 2.2% faster and a drafter's cycles 5.5%; giving the memory and reading
+/// the experts, and writing the graph's pages again, take some 100 ms, which a drafter's decoding of 256 tokens more
+/// gives back: of 1024 tokens, it decodes 4.6% faster, and plain steps as fast.
+pub(crate) const SETTLE: usize = 256;
+
+/// The most tokens of a decoding's steps past [`SETTLE`]: a cycle's, [`ALONE`](shape::ALONE), in the least batch.
+pub(crate) const REST: usize = 16;
 
 /// The experts of a layer that the cache takes then at most: a round's reads and copies, of each layer at once, take
 /// some milliseconds, and a cache that starts cold holds most of what is used within some hundreds of tokens.
@@ -493,6 +505,7 @@ impl Engine {
             saved,
             since,
             rounds,
+            decoded: 0,
             stage,
             spare,
             cycled: 0,
@@ -547,6 +560,12 @@ impl Engine {
     /// The drafter's cycles since the engine was made, and the tokens they kept.
     pub fn cycles(&self) -> (usize, usize) {
         self.cycles
+    }
+
+    /// The most tokens of the steps that the memory is made for now.
+    #[cfg(test)]
+    pub(crate) fn steps_batch(&self) -> usize {
+        self.memory.batch()
     }
 
     /// Has the drafter's cycles go on whatever they take.
@@ -689,6 +708,10 @@ impl Engine {
             self.fit(full_rows((pos + tokens.len()).max(rows + rows / 4), self.ctx).min(most))?;
         }
         let (t, alone) = (tokens.len(), alone || tokens.len() == 1);
+        self.decoded = if alone { self.decoded + t } else { 0 };
+        if self.decoded > SETTLE && self.memory.batch() > REST && self.memory.ring().is_none() {
+            self.rebatch(REST)?;
+        }
         let batch = (!alone).then_some((t, cycle));
         let written = self.graph.turn(batch.map_or(page(t, cycle), |_| BATCHES)) && (alone || self.batched == batch);
         self.wrote = !written;
@@ -858,10 +881,12 @@ impl Decoder for Engine {
     }
 
     /// The tokens, in steps of a batch's most at once, the last one's logits: of more than [`LONG`] batches, in steps
-    /// of more, as [`long`](Engine::long) says, with memory that the cache of experts gives back until they end.
+    /// of more, as [`long`](Engine::long) says, with memory that the cache of experts gives back until they end. Tokens
+    /// that the steps' batch holds now, of a decoding's past [`SETTLE`] too, are its steps'.
     fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
         self.settle()?;
-        let batch = self.long(tokens.len())?;
+        let now = self.memory.batch();
+        let batch = if tokens.len() <= now { now } else { self.long(tokens.len())? };
         self.rebatch(batch)?;
         let mut stepped = Ok(());
         for (k, step) in tokens.chunks(batch).enumerate() {
@@ -872,7 +897,7 @@ impl Decoder for Engine {
             }
             progress(self.tokens.len());
         }
-        let back = self.rebatch(self.batch);
+        let back = if batch == now { Ok(()) } else { self.rebatch(self.batch) };
         stepped.and(back)?;
         // The cache takes as many experts as it would have after the steps of a batch's tokens.
         if batch > self.batch {

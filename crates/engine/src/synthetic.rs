@@ -460,6 +460,7 @@ mod tests {
     use ik_model::sampler::argmax;
 
     use super::*;
+    use crate::engine::{REST, SETTLE};
     use crate::shape::{self, USED};
     use crate::{Engine, Options, experts};
 
@@ -679,6 +680,68 @@ mod tests {
             }
             assert_eq!(d.tokens(), decoded);
         }
+    }
+
+    /// A decoding past [`SETTLE`] tokens has its steps take [`REST`] at most, and gives the memory of its batch's to
+    /// the cache of experts, which the next prompt's steps take back: the logits are the reference's all the while, as
+    /// close as [`PROMPT`] says, and a drafter's cycles decode the tokens of greedy decoding across both. It runs where
+    /// a GPU is.
+    #[test]
+    fn a_long_decoding_gives_its_batch_to_the_cache_and_a_prompt_takes_it_back() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(11);
+        let dir = Scratch::new("settle");
+        s.write(&dir.0).unwrap();
+        s.write_draft(&dir.0, &draft_hp(&s.hp), 5).unwrap();
+        let count = SETTLE + 44;
+        let prompt: Vec<u32> = (0..40).map(|i| (i * 7 % 50) as u32).collect();
+        let decoded: Vec<u32> = (0..count).map(|i| (i * 11 % 50) as u32).collect();
+        let more: Vec<u32> = (0..30).map(|i| (i * 13 % 50) as u32).collect();
+        let sequence = [&prompt[..], &decoded, &more].concat();
+        // The logits of the prompt and of each token decoded; then of the prompt after them, and of some tokens after
+        // it; and of the engine, the batch of its steps after each.
+        let first = |d: &mut dyn Decoder| -> Vec<Vec<f32>> {
+            let mut logits = vec![d.feed(&prompt, &mut |_, _| {}).unwrap().0];
+            logits.extend(decoded.iter().map(|&t| d.decode(t).unwrap()));
+            logits
+        };
+        let then = |d: &mut dyn Decoder| -> Vec<Vec<f32>> {
+            let mut logits = vec![d.feed(&sequence, &mut |_, _| {}).unwrap().0];
+            logits.extend(more.iter().take(3).map(|&t| d.decode(t).unwrap()));
+            logits
+        };
+        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 512);
+        let want = [first(&mut reference), then(&mut reference)].concat();
+        let options = Options { ctx: 512, nodes: Some(1), batch: Some(64), ..Options::default() };
+        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        let mut got = first(&mut engine);
+        let rested = engine.steps_batch();
+        got.extend(then(&mut engine));
+        assert_eq!((rested, engine.steps_batch()), (REST, 64));
+        drop(engine);
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            let (worst, most) = apart(got, want);
+            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
+        }
+        // Greedy decoding across both, of plain steps and of a drafter's cycles.
+        let greedy = |options: &Options| {
+            let mut d = Engine::load(&dir.0, options).unwrap();
+            d.unpaced();
+            let mut tokens = vec![argmax(&d.feed(&prompt, &mut |_, _| {}).unwrap().0)];
+            while tokens.len() <= count {
+                tokens.push(d.decode_greedy(*tokens.last().unwrap()).unwrap());
+            }
+            let after = [&prompt[..], &tokens[..count], &more].concat();
+            tokens.push(argmax(&d.feed(&after, &mut |_, _| {}).unwrap().0));
+            for _ in 0..8 {
+                tokens.push(d.decode_greedy(*tokens.last().unwrap()).unwrap());
+            }
+            tokens
+        };
+        assert_eq!(greedy(&Options { draft: 3, ..options }), greedy(&options));
     }
 
     /// The caches of full attention grow as a sequence does, past their first granule, with its rows where they were,
