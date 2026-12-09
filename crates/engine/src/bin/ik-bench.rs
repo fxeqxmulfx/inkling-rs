@@ -1,9 +1,11 @@
 //! Prefill and decode speed: `ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N]
-//! [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N] [--draft N]`. The prompt is a chat's
-//! question, or the first `--depth` tokens of `--text`; the engine prefills it, then decodes `n_gen` tokens (128), the
-//! most likely each time, with the drafter's `--draft` guesses where given, and says the speed and the share of the
-//! routing's experts that the GPU's cache held every 32 tokens. Its last line, `decode: .. = X t/s`, is what
-//! `tools/ab.sh` reads.
+//! [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N] [--draft N] [--alone N]`. The prompt is a
+//! chat's question, or the first `--depth` tokens of `--text`; the engine prefills it, then decodes `n_gen` tokens
+//! (128), the most likely each time, with the drafter's `--draft` guesses where given, and says the speed and the share
+//! of the routing's experts that the GPU's cache held every 32 tokens. With `--alone N`, it steps instead the text's
+//! `n_gen` tokens after the prompt, `N` at a time, each alone, as a drafter's cycle checks its guesses: the same work
+//! of each build, where greedy decoding writes other tokens as its sums change, and a drafter keeps other guesses. Its
+//! last line, `decode: .. = X t/s`, is what `tools/ab.sh` reads.
 
 use std::path::Path;
 use std::time::Instant;
@@ -24,7 +26,7 @@ fn rate((chosen0, held0): (u64, u64), (chosen, held): (u64, u64)) -> f64 {
 fn main() -> Result<(), String> {
     let a: Vec<String> = std::env::args().collect();
     let usage = "usage: ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--long N] \
-                 [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N] [--draft N]";
+                 [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N] [--draft N] [--alone N]";
     let dir = Path::new(a.get(1).ok_or(usage)?);
     let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1));
     let num = |k: &str| flag(k).map(|v| v.parse::<usize>().map_err(|_| format!("{k} {v}: not a number"))).transpose();
@@ -35,6 +37,7 @@ fn main() -> Result<(), String> {
         Some(file) => tok.encode(&std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?, false),
         None => tok.encode(QUESTION, true),
     };
+    let text = prompt.clone();
     prompt.truncate(num("--depth")?.unwrap_or(usize::MAX));
     let d = Options::default();
     let ctx = num("--ctx")?.unwrap_or((prompt.len() + n_gen + 1024).max(d.ctx));
@@ -51,6 +54,24 @@ fn main() -> Result<(), String> {
     let dt = t1.elapsed().as_secs_f64();
     let (n, hits) = (prompt.len(), e.hits());
     eprintln!("prefill: {n} tokens in {dt:.2}s = {:.1} t/s; the cache held {:.1}%", n as f64 / dt, rate((0, 0), hits));
+    if let Some(t) = num("--alone")? {
+        let after = text.get(n..(n + n_gen).min(text.len())).ok_or("no tokens of the text after the prompt")?;
+        let (t2, mut lap, mut at, mut since) = (Instant::now(), Instant::now(), hits, 0);
+        for (i, tokens) in after.chunks_exact(t.max(1)).enumerate() {
+            e.alone(tokens)?;
+            since += tokens.len();
+            if since >= 128 {
+                let (now, tps) = (e.hits(), since as f64 / lap.elapsed().as_secs_f64());
+                let done = (i + 1) * tokens.len();
+                eprintln!("  {done:5} tokens: {tps:.2} t/s (last {since}), the cache held {:.1}%", rate(at, now));
+                (lap, at, since) = (Instant::now(), now, 0);
+            }
+        }
+        let (dt, n) = (t2.elapsed().as_secs_f64(), after.len() / t.max(1) * t.max(1));
+        let held = rate(hits, e.hits());
+        eprintln!("decode: {n} tokens in {dt:.2}s = {:.2} t/s; the cache held {held:.1}%", n as f64 / dt);
+        return Ok(());
+    }
     let (t2, mut lap, mut at, mut out) = (Instant::now(), Instant::now(), hits, vec![]);
     let mut next = argmax(&logits);
     for i in 0..n_gen {
