@@ -210,20 +210,29 @@ impl Cached {
     }
 
     /// Of a swap of expert `out`, which the cache holds, for `e`, which it does not: the slot of `out`, which `e`
-    /// takes, and the place of `e` in the order.
-    pub fn place(&self, out: usize, e: usize) -> Result<(usize, usize)> {
-        let slot = self.held.get(out) as usize;
-        let at = self.order.iter().position(|&x| x == e);
-        at.filter(|&at| at >= self.slots && slot < self.slots).map(|at| (slot, at)).ok_or_else(|| {
-            format!("expert {e} put in the place of {out}: the cache holds the first, or not the second")
-        })
+    /// takes, and the place of `e` in the order. With no `out`, the slot is that of the place of `e`, which the cache
+    /// has, as [`grow`] gives it, and does not fill.
+    pub fn place(&self, out: Option<usize>, e: usize) -> Result<(usize, usize)> {
+        let at = self.order.iter().position(|&x| x == e).ok_or("an expert past the order")?;
+        match out {
+            Some(out) if at >= self.slots && (self.held.get(out) as usize) < self.slots => {
+                Ok((self.held.get(out) as usize, at))
+            }
+            None if at < self.slots && self.held.get(e) == NONE => Ok((at, at)),
+            Some(out) => {
+                Err(format!("expert {e} put in the place of {out}: the cache holds the first, or not the second"))
+            }
+            None => Err(format!("expert {e} put in its slot: the cache has none for it, or holds it")),
+        }
     }
 
-    /// Has expert `e` hold `slot`, of `out`, as [`place`](Cached::place) gives them, once its bytes are there: the
-    /// expert of a slot is the one at its place in the order. The table on the GPU is as it was.
-    pub fn put_in(&mut self, (out, e): (usize, usize), (slot, at): (usize, usize)) {
+    /// Has expert `e` hold `slot`, of `out` if there is one, as [`place`](Cached::place) gives them, once its bytes
+    /// are there: the expert of a slot is the one at its place in the order. The table on the GPU is as it was.
+    pub fn put_in(&mut self, (out, e): (Option<usize>, usize), (slot, at): (usize, usize)) {
         self.order.swap(slot, at);
-        self.held.set(out, NONE);
+        if let Some(out) = out {
+            self.held.set(out, NONE);
+        }
         self.held.set(e, slot as u32);
     }
 
@@ -400,34 +409,45 @@ fn load<C: std::ops::DerefMut<Target = Cached>>(
 }
 
 /// Has each layer's cache of `cached` take as many slots as `slots` gives it, given the cache, once those before it
-/// have taken theirs: the experts of its order that it did not hold, which [`load`] reads into `stage` as swaps do.
+/// have taken theirs, for the experts of its order that it did not hold: which it gives, `(layer, e, slot)` each, and
+/// which the cache holds once [`fill_grown`] puts them in their slots, or a stream does.
 pub fn grow(
-    cuda: &Cuda,
-    ck: &Checkpoint,
     hp: &Hp,
     cached: &mut [&mut Cached],
-    stage: &mut Stage,
     slots: &mut dyn FnMut(usize, &Cached) -> Result<usize>,
-) -> Result<()> {
-    let (mut coming, mut was) = (vec![], vec![]);
+) -> Result<Vec<(usize, usize, usize)>> {
+    let mut coming = vec![];
     for (i, c) in cached.iter_mut().enumerate() {
         let slots = slots(i, c)?.min(EXPERTS);
-        was.push(c.slots);
         if slots > c.slots {
             let [gu, d] = c.each(hp);
             c.gate_up.resize(slots, gu)?;
             c.down.resize(slots, d)?;
             coming.extend((c.slots..slots).filter_map(|slot| Some((i, *c.order.get(slot)?, slot))));
+            c.slots = slots;
         }
     }
-    load(cuda, ck, hp, cached, &coming, stage)?;
-    for &(i, e, slot) in &coming {
-        let c = cached.get_mut(i).ok_or("a layer past the caches")?;
-        c.held.set(e, slot as u32);
-        c.slots = c.slots.max(slot + 1);
+    Ok(coming)
+}
+
+/// Puts in the slots of the caches the experts `coming` that [`grow`] gives, as [`load`] reads them into `stage` as
+/// swaps do.
+pub fn fill_grown(
+    cuda: &Cuda,
+    ck: &Checkpoint,
+    hp: &Hp,
+    cached: &mut [&mut Cached],
+    coming: &[(usize, usize, usize)],
+    stage: &mut Stage,
+) -> Result<()> {
+    load(cuda, ck, hp, cached, coming, stage)?;
+    let mut filled = vec![false; cached.len()];
+    for &(i, e, slot) in coming {
+        cached.get_mut(i).ok_or("a layer past the caches")?.held.set(e, slot as u32);
+        filled[i] = true;
     }
-    for (c, was) in cached.iter_mut().zip(was) {
-        if c.slots > was {
+    for (c, filled) in cached.iter_mut().zip(filled) {
+        if filled {
             c.table.write(&c.held.all()).map_err(text)?;
         }
     }
@@ -449,7 +469,7 @@ pub fn swap(
     for (i, (c, swaps)) in cached.iter().zip(swaps).enumerate() {
         let c = c.borrow();
         for &(out, e) in swaps {
-            slots.push((i, out, e, c.place(out, e)?));
+            slots.push((i, out, e, c.place(Some(out), e)?));
         }
     }
     let mut held: Vec<_> = cached.iter().map(RefCell::borrow_mut).collect();
@@ -457,7 +477,7 @@ pub fn swap(
     load(cuda, ck, hp, &mut held, &coming, stage)?;
     drop(held);
     for (i, out, e, place) in slots {
-        cached.get(i).ok_or("a layer past the caches")?.borrow_mut().put_in((out, e), place);
+        cached.get(i).ok_or("a layer past the caches")?.borrow_mut().put_in((Some(out), e), place);
     }
     for (c, swaps) in cached.iter().zip(swaps) {
         if !swaps.is_empty() {

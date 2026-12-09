@@ -95,10 +95,14 @@ type Frozen8 = Rc<Frozen<Arc<Experts<Near<u8>>>, u8>>;
 /// The copies of a round's experts, of each matrix of each node, `[m * nodes + p]`, to a stage that they hold.
 type Copies = Vec<Beside<Buffer<u8>, Frozen8>>;
 
-/// Swaps of a layer's cache, `(out, e)` each, a round's at most, and the copies of their experts `e` to a stage.
+/// A swap of a layer's cache, `(out, e)`: expert `e` takes the slot of `out`, or with no `out` its slot of the cache's
+/// that it does not fill.
+type Swap = (Option<usize>, usize);
+
+/// Swaps of a layer's cache, a round's at most, and the copies of their experts `e` to a stage.
 struct Swaps {
     layer: usize,
-    swaps: Vec<(usize, usize)>,
+    swaps: Vec<Swap>,
     copies: Copies,
 }
 
@@ -118,7 +122,7 @@ pub struct Stream {
     queued: (usize, Vec<usize>, usize),
     /// The swaps of the caches whose experts no copy holds yet, of a layer and a round's at most each, in order; and
     /// those whose experts are copied to a stage, which [`land`](Stream::land) puts in their slots.
-    waiting: VecDeque<(usize, Vec<(usize, usize)>)>,
+    waiting: VecDeque<(usize, Vec<Swap>)>,
     swapping: VecDeque<Swaps>,
     /// How many experts it has streamed.
     pub streamed: usize,
@@ -220,7 +224,20 @@ impl Stream {
     pub fn swap(&mut self, cuda: &Cuda, swaps: &[Vec<(usize, usize)>]) -> Done {
         for (layer, swaps) in swaps.iter().enumerate() {
             for round in swaps.chunks(self.round) {
-                self.waiting.push_back((layer, round.to_vec()));
+                self.waiting.push_back((layer, round.iter().map(|&(out, e)| (Some(out), e)).collect()));
+            }
+        }
+        self.copy_swaps(cuda)
+    }
+
+    /// Starts to fill the slots that the caches have and do not fill, with the experts `coming` that
+    /// [`grow`](experts::grow) gives, `(layer, e, slot)` each, as [`swap`](Stream::swap) does swaps. The host read
+    /// them from the checkpoint and the GPU waited 74 ms, where a decoding's steps gave the cache the memory of a
+    /// batch's and it took 90 experts more.
+    pub fn fill(&mut self, cuda: &Cuda, coming: &[(usize, usize, usize)]) -> Done {
+        for layer in coming.chunk_by(|a, b| a.0 == b.0) {
+            for round in layer.chunks(self.round) {
+                self.waiting.push_back((round[0].0, round.iter().map(|&(_, e, _)| (None, e)).collect()));
             }
         }
         self.copy_swaps(cuda)

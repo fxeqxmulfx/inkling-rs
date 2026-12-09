@@ -749,7 +749,9 @@ mod tests {
     /// from the checkpoint: the logits are the reference's all the while, as close as [`PROMPT`] says. The cache of
     /// experts holds all the experts at first, and leaves free less than the growth takes, so that the growth takes
     /// some of its slots: the experts are wide, so that the sequence that the memory holds without them is long enough
-    /// to grow past twice its first rows. It runs where a GPU is.
+    /// to grow past twice its first rows. Then the memory holds half of them at first: the GPU streams the others and
+    /// copies those that the cache takes back from the nodes, and the caches of full attention are rings, past which
+    /// the nodes hold the positions. It runs where a GPU is.
     #[test]
     fn the_caches_grow_with_the_sequence_and_give_back_what_a_shorter_one_does_not_need() {
         let Ok(cuda) = kernite_cuda::Cuda::new() else {
@@ -781,18 +783,20 @@ mod tests {
         let left = Engine::load(&dir.0, &options(Some(0), 0)).map(|_engine| free()).unwrap();
         let all = Engine::load(&dir.0, &options(None, 0)).map(|engine| (left - free(), engine.slots())).unwrap();
         assert_eq!(all.1, s.hp.n_phys * s.hp.n_expert);
-        let mut engine = Engine::load(&dir.0, &options(None, left - all.0 - (8 << 20))).unwrap();
-        let at_load = engine.slots();
-        let mut got = vec![engine.feed(&prompt, &mut |_, _| {}).unwrap().0];
-        let grown = engine.slots();
-        got.push(engine.decode(9).unwrap());
-        got.push(engine.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
-        let (shorter, _) = (engine.slots(), drop(engine));
-        let says = format!("expert slots: {at_load} at load, {grown} as the caches grew, {shorter} after");
-        assert!(at_load == all.1 && grown < at_load && shorter > grown, "{says}");
-        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (worst, most) = apart(got, want);
-            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart; {says}");
+        for (reserve, holds_all) in [(left - all.0 - (8 << 20), true), (left - all.0 / 2, false)] {
+            let mut engine = Engine::load(&dir.0, &options(None, reserve)).unwrap();
+            let at_load = engine.slots();
+            let mut got = vec![engine.feed(&prompt, &mut |_, _| {}).unwrap().0];
+            let grown = engine.slots();
+            got.push(engine.decode(9).unwrap());
+            got.push(engine.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
+            let (shorter, _) = (engine.slots(), drop(engine));
+            let says = format!("expert slots: {at_load} at load, {grown} as the caches grew, {shorter} after");
+            assert!((at_load == all.1) == holds_all && grown < at_load && shorter > grown, "{says}");
+            for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+                let (worst, most) = apart(got, want);
+                assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart; {says}");
+            }
         }
     }
 

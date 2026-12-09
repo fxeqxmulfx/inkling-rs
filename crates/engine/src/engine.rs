@@ -195,17 +195,21 @@ fn take(
     cuda: &Cuda,
     (hp, ck): (&Hp, &Checkpoint),
     cached: &mut [&mut Cached],
-    (uses, stage): (&Uses, &mut experts::Stage),
+    (uses, stage, stream): (&Uses, &mut experts::Stage, Option<&RefCell<Stream>>),
     (reserve, most): (usize, usize),
 ) -> Result<()> {
     let (granule, layers) = (cuda.granule().map_err(text)?, cached.len());
     for (i, c) in cached.iter_mut().enumerate() {
         c.prefer(&uses.of(i));
     }
-    experts::grow(cuda, ck, hp, cached, stage, &mut |i, c| {
+    let coming = experts::grow(hp, cached, &mut |i, c| {
         let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve) / (layers - i);
         Ok(c.fits(hp, free, granule).min(most))
-    })
+    })?;
+    match stream {
+        Some(stream) => stream.borrow_mut().fill(cuda, &coming).map_err(text),
+        None => experts::fill_grown(cuda, ck, hp, cached, &coming, stage),
+    }
 }
 
 /// The tokens after which the cache of experts takes the most used that it does not hold.
@@ -214,8 +218,9 @@ const SWAP_EVERY: usize = 32;
 /// The tokens of a decoding's steps after which its steps take [`REST`] tokens at most, and give the memory of the
 /// batch's to the cache of experts, until a prompt's steps take it back. On this PC, the cache then holds some 90
 /// experts more, of which plain steps decode 2.2% faster and a drafter's cycles 5.5%; giving the memory and reading
-/// the experts, and writing the graph's pages again, take some 100 ms, which a drafter's decoding of 256 tokens more
-/// gives back: of 1024 tokens, it decodes 4.6% faster, and plain steps as fast.
+/// the experts, and writing the graph's pages again, took some 100 ms, which a drafter's decoding of 256 tokens more
+/// gave back: of 1024 tokens, it decoded 4.6% faster, and plain steps as fast. The GPU now copies the experts from the
+/// nodes beside the steps, where it streams them.
 pub(crate) const SETTLE: usize = 256;
 
 /// The most tokens of a decoding's steps past [`SETTLE`]: a cycle's, [`ALONE`](shape::ALONE), in the least batch.
@@ -559,7 +564,8 @@ impl Engine {
         }
     }
 
-    /// The experts that the GPU's cache holds, of all the layers.
+    /// The slots of the GPU's cache of experts, of all the layers: of the experts that it holds, and of those that the
+    /// GPU copies to it.
     pub fn slots(&self) -> usize {
         self.given.cached.iter().map(|c| c.borrow().slots).sum()
     }
@@ -617,7 +623,7 @@ impl Engine {
 
     /// Makes the caches of full attention `rows` rows each, with the sequence's positions where they were, and the
     /// cache of experts as many slots as the GPU's memory then holds: fewer where the caches take more, and more,
-    /// read again from the checkpoint, where they take less.
+    /// read again from the checkpoint or copied from the nodes, where they take less.
     fn fit(&mut self, rows: usize) -> Result<()> {
         self.land(true)?;
         self.graph.clear_pages();
@@ -630,7 +636,7 @@ impl Engine {
         }
         self.memory.resize(&cuda, rows, self.tokens.len())?;
         if rows < old {
-            let given = (&*self.given.uses, &mut self.stage);
+            let given = (&*self.given.uses, &mut self.stage, self.given.stream.as_deref());
             take(&cuda, (hp, &self.ck), &mut cached, given, (self.reserve, self.most))?;
         }
         Ok(())
@@ -706,7 +712,7 @@ impl Engine {
         }
         self.memory.rebatch(&mut self.graph, &cuda, hp, w, b, self.tokens.len())?;
         if b < old {
-            let given = (&*self.given.uses, &mut self.stage);
+            let given = (&*self.given.uses, &mut self.stage, self.given.stream.as_deref());
             take(&cuda, (hp, &self.ck), &mut cached, given, (self.reserve, self.most))?;
         }
         Ok(())

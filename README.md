@@ -217,10 +217,12 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   (1326), and the tokens after decode as fast; held to 7000 MiB free, an 8K one at 1300 (656), and to 3500 MiB, at 474
   (462).
 - Long decodings: past 256 tokens decoded after a prompt, the steps take 16 tokens at most, and the cache takes the
-  memory of the batch's, read as the long prompt's end reads them, until a prompt of more tokens takes it back. On this
-  PC, the cache holds some 90 experts more, the GPU's 98.6% of the routing's experts where it held 97.9% with the
-  drafter; giving the memory and reading the experts, and writing the graph's pages again, take some 100 ms, and of
-  1024 tokens decoded with `--draft 7`, Rust code decodes at 167 t/s where it did at 160, and plain steps as fast.
+  memory of the batch's, read as the long prompt's end reads them, or where the GPU streams experts copied from the
+  nodes beside the steps as swaps are, until a prompt of more tokens takes it back. On this PC, the cache holds some 90
+  experts more, the GPU's 98.6% of the routing's experts where it held 97.9% with the drafter; giving the memory and
+  reading the experts, and writing the graph's pages again, took some 100 ms, of which the reads, 74 ms, are now
+  copies beside the steps: of 1024 tokens decoded with `--draft 7`, English prose decodes at 170.6 t/s where it did at
+  169.5, and plain steps at 101.4 where they did at 100.7.
 - The CPU's experts: each NUMA node holds, in its own memory, a range of each expert's pairs of gate and up rows, whole
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
   exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its
