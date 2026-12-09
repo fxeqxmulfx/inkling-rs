@@ -188,7 +188,7 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   tokens the model writes the most, the 6th of the vocabulary (`crates/engine/src/guessed.bits`). The engine times its
   cycles and its steps of a token, and pauses the cycles while their tokens come slower, twice as long each time. On
   this PC, past 2000 tokens of a prompt, it decodes Rust code with `--draft 7` at 181 to 196 tokens a second, of 3.7 to
-  4.3 tokens a cycle, and English prose at 133, of 2.1 tokens a cycle, where plain steps decode 100. A cycle of no
+  4.3 tokens a cycle, and English prose at 136, of 2.1 tokens a cycle, where plain steps decode 102. A cycle of no
   guess takes 14.6 ms where a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2 ms each;
   and its 700 MB take 160 experts from the cache.
 - Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
@@ -243,9 +243,17 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   output, or the output normed, in page-locked memory: of a token each node its rows, of a batch its tokens. The GPU
   takes their products back.
 - The GPU's cache of experts holds the checkpoint's bytes of each expert, in slots of each layer, of the GPU's free
-  memory past `--reserve` each layer as much as each after it of what those before leave, counted in the driver's
-  granules. The context is at most the sequence whose caches of K and V that memory holds with no expert in it: the
-  cache gives slots back as a sequence grows, and takes them again when a shorter one starts. The first node counts
+  memory past `--reserve`, counted in the driver's granules: each slot in turn to the layer whose next expert the
+  routing chooses the most, of either format, as a slot spares the nodes reading its expert's bytes at each use and
+  the GPU reads them instead, both in time of its bytes; a layer that a token visits three times counts each visit.
+  Before the routing has chosen any, the uses are those of Inkling-2's routing of text of many kinds, the sources of
+  the drafter's guessed tokens (`crates/engine/src/uses.bin`), and each layer takes its most used experts first; after,
+  those that the first node counts. Where each layer took as many bytes, of 1024 tokens of Rust code stepped 4 at a
+  time, each alone, the steps run 4.6% faster, 8 at a time 7.0%, English prose 4 at a time 2.6%, and single tokens
+  0.9%; with 7000 MiB free, as of an 8 GB GPU, single tokens 3.1% and 4 at a time 10%, of 794 experts in the cache
+  where it held 752. The context is at most the sequence whose caches of K and V that memory holds with no expert in
+  it: the cache gives slots back as a sequence grows, of the layers whose experts are the least used first, and takes
+  them again when a shorter one starts. The first node counts
   how often the routing chooses each expert, and every 32 tokens the engine puts the most used experts the cache does
   not hold in the slots of the least used it holds: where the first were used half again as often, up to 4 a layer.
   The counts are halved every 4096 tokens. Where the GPU streams experts, it copies them from the nodes beside the

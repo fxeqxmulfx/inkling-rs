@@ -172,25 +172,27 @@ fn checked(sure: &[f32]) -> usize {
         .max(1)
 }
 
-/// Gives back the least used experts of each layer's cache of `cached`, of `hp`, as many bytes of each, until the
-/// GPU of `cuda` has `need` bytes free.
-fn give(cuda: &Cuda, hp: &Hp, cached: &mut [&mut Cached], need: usize) -> Result<()> {
+/// Gives back slots of the caches of `cached`, of `hp`, of the layers whose experts are the least used by `uses`
+/// first, as [`experts::fewer`] chooses them, until the GPU of `cuda` has `need` bytes free.
+fn give(cuda: &Cuda, hp: &Hp, cached: &mut [&mut Cached], uses: &Uses, need: usize) -> Result<()> {
+    let granule = cuda.granule().map_err(text)?;
     loop {
         let free = cuda.memory().map_err(text)?.0;
         if free >= need || cached.iter().all(|c| c.slots == 0) {
             return Ok(());
         }
-        let each = (need - free).div_ceil(cached.len());
-        for c in cached.iter_mut() {
-            let fewer = each.div_ceil(c.slot_bytes(hp)).max(1);
-            c.shrink(hp, c.slots.saturating_sub(fewer))?;
+        let shared: Vec<&Cached> = cached.iter().map(|c| &**c).collect();
+        let slots = experts::fewer(&shared, hp, &uses.all(), need - free, granule);
+        for (c, slots) in cached.iter_mut().zip(slots) {
+            c.shrink(hp, slots)?;
         }
     }
 }
 
-/// Has each layer's cache of `cached` take as many experts as the memory of the GPU of `cuda` past `reserve` holds,
-/// `most` at most, each layer as much as each after it of what those before leave: those of the most `uses` first,
-/// read from the checkpoint `ck` through `stage`.
+/// Has the caches of `cached` take as many slots as the memory of the GPU of `cuda` past `reserve` holds, `most` a
+/// layer at most, the slots of the experts the most used by `uses` first, as [`experts::more`] chooses them, each
+/// layer's of the experts of the most uses that it does not hold: read from the checkpoint `ck` through `stage`, or
+/// copied by the `stream` from the nodes.
 fn take(
     cuda: &Cuda,
     (hp, ck): (&Hp, &Checkpoint),
@@ -198,14 +200,14 @@ fn take(
     (uses, stage, stream): (&Uses, &mut experts::Stage, Option<&RefCell<Stream>>),
     (reserve, most): (usize, usize),
 ) -> Result<()> {
-    let (granule, layers) = (cuda.granule().map_err(text)?, cached.len());
+    let granule = cuda.granule().map_err(text)?;
     for (i, c) in cached.iter_mut().enumerate() {
         c.prefer(&uses.of(i));
     }
-    let coming = experts::grow(hp, cached, &mut |i, c| {
-        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve) / (layers - i);
-        Ok(c.fits(hp, free, granule).min(most))
-    })?;
+    let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+    let shared: Vec<&Cached> = cached.iter().map(|c| &**c).collect();
+    let slots = experts::more(&shared, hp, &uses.all(), free, granule, most);
+    let coming = experts::grow(hp, cached, &slots)?;
     match stream {
         Some(stream) => stream.borrow_mut().fill(cuda, &coming).map_err(text),
         None => experts::fill_grown(cuda, ck, hp, cached, &coming, stage),
@@ -343,13 +345,16 @@ impl Engine {
                 Some((Rc::new(drafter), guesses))
             }
         };
-        // The caches of experts, which hold none yet; then the longest sequence whose caches of full attention the
-        // memory left holds, of which the cache of experts takes what the sequence does not yet, and gives it back as
-        // the sequence grows: each layer as much as each after it, of what those before leave.
-        let mut cached = vec![];
-        for i in 0..hp.n_phys {
+        // The caches of experts, which hold none yet, each of its experts in the order of their uses of the prior; then
+        // the longest sequence whose caches of full attention the memory left holds, of which the cache of experts
+        // takes what the sequence does not yet, and gives it back as the sequence grows, as `experts::more` and
+        // `experts::fewer` choose the slots, by the prior's uses and then by the routing's.
+        let (prior, mut cached) = (experts::prior(hp.n_phys), vec![]);
+        for (i, prior) in prior.iter().enumerate() {
             let (format, factors) = experts::kind(&ck, &hp, i)?;
-            cached.push(Cached::new(&cuda, &hp, format, &factors, (0..EXPERTS).collect())?);
+            let mut cache = Cached::new(&cuda, &hp, format, &factors, (0..EXPERTS).collect())?;
+            cache.prefer(prior);
+            cached.push(cache);
         }
         // The attention's projections and the vocabulary head: the GPU holds as much of them as leaves room for the
         // caches of K and V of `KEPT_CTX` tokens, or of the context where it is shorter, the nodes the others. A token
@@ -458,11 +463,11 @@ impl Engine {
         if ctx < options.ctx.min(batch) {
             return Err(format!("the GPU's memory left holds the caches of a sequence of {ctx} tokens, under a batch"));
         }
-        for (i, cache) in cached.iter_mut().enumerate() {
+        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+        let slots = experts::more(&cached.iter().collect::<Vec<_>>(), &hp, &prior, free, granule, most);
+        for (i, (cache, &slots)) in cached.iter_mut().zip(&slots).enumerate() {
             let layer = experts::read(&ck, &hp, i)?;
-            let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
-            let slots = cache.fits(&hp, free / (hp.n_phys - i), granule);
-            cache.grow(&hp, slots.min(most), &mut |e, m, codes, scales| layer.fill(e, m, codes, scales))?;
+            cache.grow(&hp, slots, &mut |e, m, codes, scales| layer.fill(e, m, codes, scales))?;
             at_nodes.push(experts::at_nodes(&hp, &layer, &nodes, stream.as_ref().map(|_| &cuda))?);
         }
         if let Some(stream) = &mut stream {
@@ -635,7 +640,7 @@ impl Engine {
         let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
         let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
         if rows > old {
-            give(&cuda, hp, &mut cached, self.memory.growth(rows) + self.reserve)?;
+            give(&cuda, hp, &mut cached, &self.given.uses, self.memory.growth(rows) + self.reserve)?;
         }
         self.memory.resize(&cuda, rows, self.tokens.len())?;
         if rows < old {
@@ -711,7 +716,7 @@ impl Engine {
         if b > old {
             let granule = cuda.granule().map_err(text)?;
             let more = self.memory.bytes(hp, w, b, granule)?.saturating_sub(self.memory.bytes(hp, w, old, granule)?);
-            give(&cuda, hp, &mut cached, more + self.reserve)?;
+            give(&cuda, hp, &mut cached, &self.given.uses, more + self.reserve)?;
         }
         self.memory.rebatch(&mut self.graph, &cuda, hp, w, b, self.tokens.len())?;
         if b < old {

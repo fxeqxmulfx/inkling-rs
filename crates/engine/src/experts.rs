@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -156,16 +157,11 @@ impl Cached {
         slot_bytes(hp, self.format)
     }
 
-    /// The most slots, [`EXPERTS`] at most and as many as it has at least, whose banks take at most `bytes` of the
-    /// GPU's memory more than its own do: whole granules, of `granule` bytes, of which those it has may have room.
-    pub fn fits(&self, hp: &Hp, bytes: usize, granule: usize) -> usize {
+    /// The bytes of the GPU's memory that the banks of `slots` slots take: whole granules, of `granule` bytes.
+    fn mapped(&self, hp: &Hp, slots: usize, granule: usize) -> usize {
         let ([gu, d], scale) = (self.each(hp), if self.format == Format::Nvfp4 { 2 } else { 1 });
-        let mapped = |slots: usize| -> usize {
-            let buffers = [(gu[0], 4), (gu[1], scale), (d[0], 4), (d[1], scale)];
-            buffers.iter().map(|&(each, size)| (slots * each * size).next_multiple_of(granule)).sum()
-        };
-        let now = mapped(self.slots);
-        (self.slots..=EXPERTS).take_while(|&s| mapped(s) <= now + bytes).last().unwrap_or(self.slots)
+        let buffers = [(gu[0], 4), (gu[1], scale), (d[0], 4), (d[1], scale)];
+        buffers.iter().map(|&(each, size)| (slots * each * size).next_multiple_of(granule)).sum()
     }
 
     /// The codes and scales of a slot of gate_up and of down, as the banks hold them.
@@ -408,17 +404,13 @@ fn load<C: std::ops::DerefMut<Target = Cached>>(
     Ok(())
 }
 
-/// Has each layer's cache of `cached` take as many slots as `slots` gives it, given the cache, once those before it
-/// have taken theirs, for the experts of its order that it did not hold: which it gives, `(layer, e, slot)` each, and
-/// which the cache holds once [`fill_grown`] puts them in their slots, or a stream does.
-pub fn grow(
-    hp: &Hp,
-    cached: &mut [&mut Cached],
-    slots: &mut dyn FnMut(usize, &Cached) -> Result<usize>,
-) -> Result<Vec<(usize, usize, usize)>> {
+/// Has each layer's cache of `cached` take `slots[i]` slots, where it has fewer, for the experts of its order that it
+/// did not hold: which it gives, `(layer, e, slot)` each, and which the cache holds once [`fill_grown`] puts them in
+/// their slots, or a stream does.
+pub fn grow(hp: &Hp, cached: &mut [&mut Cached], slots: &[usize]) -> Result<Vec<(usize, usize, usize)>> {
     let mut coming = vec![];
-    for (i, c) in cached.iter_mut().enumerate() {
-        let slots = slots(i, c)?.min(EXPERTS);
+    for (i, (c, &slots)) in cached.iter_mut().zip(slots).enumerate() {
+        let slots = slots.min(EXPERTS);
         if slots > c.slots {
             let [gu, d] = c.each(hp);
             c.gate_up.resize(slots, gu)?;
@@ -428,6 +420,76 @@ pub fn grow(
         }
     }
     Ok(coming)
+}
+
+/// The slots of each layer's cache of `cached`, of `hp`, as many as it has at least and `most` at most, whose banks
+/// take at most `bytes` of the GPU's memory more than theirs do, in granules of `granule` bytes: each slot in turn to
+/// the layer whose next expert the routing chose the most, by `uses` of each layer's, the experts of each in the order
+/// of their uses, or of as many, to the layer whose banks take the fewest bytes, so that with no uses each takes as
+/// many bytes. A
+/// slot spares the nodes the time of reading its expert's bytes at each use, and the GPU takes the time of reading
+/// them instead, both by its bytes: so a slot is worth the uses of its expert by each byte that it takes, of either
+/// format. A layer that a token visits three times counts its uses of each visit.
+pub fn more(
+    cached: &[&Cached],
+    hp: &Hp,
+    uses: &[[u32; EXPERTS]],
+    bytes: usize,
+    granule: usize,
+    most: usize,
+) -> Vec<usize> {
+    let (ranked, most) = (ranked(uses), most.min(EXPERTS));
+    let mut slots: Vec<usize> = cached.iter().map(|c| c.slots).collect();
+    let next = |i: usize, s: usize| {
+        let mapped = cached.get(i).map_or(0, |c| c.mapped(hp, s, granule));
+        (ranked.get(i).and_then(|u| u.get(s)).copied().unwrap_or(0), Reverse(mapped), Reverse(i))
+    };
+    let mut heap: BinaryHeap<_> = (0..cached.len()).filter(|&i| slots[i] < most).map(|i| next(i, slots[i])).collect();
+    let mut left = bytes;
+    while let Some((_, _, Reverse(i))) = heap.pop() {
+        let (Some(c), Some(s)) = (cached.get(i), slots.get_mut(i)) else { continue };
+        let cost = c.mapped(hp, *s + 1, granule) - c.mapped(hp, *s, granule);
+        if cost <= left {
+            (left, *s) = (left - cost, *s + 1);
+            if *s < most {
+                heap.push(next(i, *s));
+            }
+        }
+    }
+    slots
+}
+
+/// The slots of each layer's cache of `cached`, of `hp`, as many as it has at most, whose banks take at least `bytes`
+/// of the GPU's memory fewer than theirs do, or none: as [`more`] gives slots, the other way, each slot in turn of the
+/// layer whose last expert the routing chose the least, or of as many, of the layer whose banks take the most bytes.
+pub fn fewer(cached: &[&Cached], hp: &Hp, uses: &[[u32; EXPERTS]], bytes: usize, granule: usize) -> Vec<usize> {
+    let ranked = ranked(uses);
+    let mut slots: Vec<usize> = cached.iter().map(|c| c.slots).collect();
+    let last = |i: usize, s: usize| {
+        let mapped = cached.get(i).map_or(0, |c| c.mapped(hp, s, granule));
+        (Reverse(ranked.get(i).and_then(|u| u.get(s - 1)).copied().unwrap_or(0)), mapped, i)
+    };
+    let mut heap: BinaryHeap<_> = (0..cached.len()).filter(|&i| slots[i] > 0).map(|i| last(i, slots[i])).collect();
+    let mut freed = 0;
+    while freed < bytes {
+        let Some((_, _, i)) = heap.pop() else { break };
+        let (Some(c), Some(s)) = (cached.get(i), slots.get_mut(i)) else { continue };
+        (freed, *s) = (freed + c.mapped(hp, *s, granule) - c.mapped(hp, *s - 1, granule), *s - 1);
+        if *s > 0 {
+            heap.push(last(i, *s));
+        }
+    }
+    slots
+}
+
+/// The `uses` of each layer's experts, the most first.
+fn ranked(uses: &[[u32; EXPERTS]]) -> Vec<[u32; EXPERTS]> {
+    let rank = |&uses: &[u32; EXPERTS]| {
+        let mut ranked = uses;
+        ranked.sort_unstable_by(|a, b| b.cmp(a));
+        ranked
+    };
+    uses.iter().map(rank).collect()
 }
 
 /// Puts in the slots of the caches the experts `coming` that [`grow`] gives, as [`load`] reads them into `stage` as
@@ -599,6 +661,23 @@ pub struct Uses {
     held: AtomicU64,
 }
 
+/// Of Inkling-2, how often its routing chooses each expert of each layer, of 1024 tokens of text of many kinds,
+/// `[24][128]` little-endian u16: of each source, its share of each expert's uses, of the sources of the drafter's
+/// guessed tokens and as much of each, 8 runs of 2048 tokens of each read as prompts. A layer that a token visits three
+/// times counts the uses of each visit.
+const PRIOR: &[u8] = include_bytes!("uses.bin");
+
+/// The uses of each expert of `layers` layers that the caches are made for before the routing has chosen any: of
+/// Inkling-2's, those of [`PRIOR`], and of another model's, none.
+pub fn prior(layers: usize) -> Vec<[u32; EXPERTS]> {
+    let prior = |i: usize, e: usize| {
+        let at = 2 * (i * EXPERTS + e);
+        let bytes = PRIOR.get(at..at + 2).filter(|_| PRIOR.len() == 2 * layers * EXPERTS);
+        bytes.map_or(0, |b| u32::from(u16::from_le_bytes([b[0], b[1]])))
+    };
+    (0..layers).map(|i| std::array::from_fn(|e| prior(i, e))).collect()
+}
+
 impl Uses {
     /// No use of the experts of `layers` layers.
     pub fn new(layers: usize) -> Uses {
@@ -617,6 +696,11 @@ impl Uses {
         }
         self.chosen.fetch_add(ids.len() as u64, Ordering::Relaxed);
         self.held.fetch_add(hits, Ordering::Relaxed);
+    }
+
+    /// How often each expert of each layer was chosen.
+    pub fn all(&self) -> Vec<[u32; EXPERTS]> {
+        (0..self.counts.len()).map(|ip| self.of(ip)).collect()
     }
 
     /// How often each expert of layer `ip` was chosen.
@@ -722,5 +806,52 @@ mod tests {
         assert_eq!(swaps(&held, &others, &few, 8), []);
         assert_eq!(swaps(&[], &others, &uses, 8), []);
         assert_eq!(swaps(&held, &[], &uses, 8), []);
+    }
+
+    /// Of three layers' caches of Inkling-2's experts, two of NVFP4 and one of MXFP8: with no uses, each takes as many
+    /// bytes; else the slots go to the most used experts first, of either format, and are given back from the least
+    /// used. It runs where a GPU is, which makes the caches.
+    #[test]
+    fn the_slots_go_to_the_most_used_experts_of_any_layer() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: no caches are made");
+            return;
+        };
+        let hp = Hp { n_embd: 2304, n_ff_exp: 1152, ..crate::synthetic::hp() };
+        let granule = cuda.granule().unwrap();
+        let factors = [vec![1.0; 2 * hp.n_ff_exp], vec![1.0; hp.n_embd]];
+        let make = |format| Cached::new(&cuda, &hp, format, &factors, (0..EXPERTS).collect()).unwrap();
+        let mut caches = [make(Format::Nvfp4), make(Format::Nvfp4), make(Format::Mxfp8)];
+        let bytes = |caches: &[Cached], slots: &[usize]| -> Vec<usize> {
+            caches.iter().zip(slots).map(|(c, &s)| c.mapped(&hp, s, granule)).collect()
+        };
+        let budget = 300 << 20;
+        let shared: Vec<&Cached> = caches.iter().collect();
+        let slots = more(&shared, &hp, &[[0; EXPERTS]; 3], budget, granule, EXPERTS);
+        let taken = bytes(&caches, &slots);
+        let apart = taken.iter().max().unwrap() - taken.iter().min().unwrap();
+        assert!(apart <= slot_bytes(&hp, Format::Mxfp8) + 4 * granule, "{slots:?} take {taken:?}");
+        assert!(taken.iter().sum::<usize>() <= budget);
+        // The MXFP8 layer's first 10 experts are used the most, then the NVFP4 layers' experts, and its others least.
+        let mut uses = [[2; EXPERTS], [2; EXPERTS], [1; EXPERTS]];
+        uses[2][..10].fill(100);
+        let slots = more(&shared, &hp, &uses, budget, granule, EXPERTS);
+        assert_eq!(slots[2], 10, "{slots:?}");
+        assert!(slots[0].abs_diff(slots[1]) <= 1 && slots[0] > 10, "{slots:?}");
+        assert!(bytes(&caches, &slots).iter().sum::<usize>() <= budget);
+        // A layer gives back first the slots of the experts used the least: of the second layer, whose are used less
+        // than the first's, and less than the last 10 of the MXFP8 layer's.
+        let mut uses = [[5; EXPERTS], [3; EXPERTS], [1; EXPERTS]];
+        uses[2][..10].fill(100);
+        for (c, s) in caches.iter_mut().zip([20, 20, 10]) {
+            c.slots = s;
+        }
+        let shared: Vec<&Cached> = caches.iter().collect();
+        let freed = 5 * slot_bytes(&hp, Format::Nvfp4);
+        let slots = fewer(&shared, &hp, &uses, freed, granule);
+        assert!(slots[0] == 20 && slots[1] < 20 && slots[2] == 10, "{slots:?}");
+        let (was, now) = (bytes(&caches, &[20, 20, 10]), bytes(&caches, &slots));
+        assert!(was.iter().sum::<usize>() - now.iter().sum::<usize>() >= freed, "{slots:?}");
+        assert_eq!(fewer(&shared, &hp, &uses, usize::MAX, granule), [0, 0, 0]);
     }
 }
