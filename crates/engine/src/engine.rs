@@ -15,7 +15,7 @@ use kernite_cuda::Cuda;
 use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
 use kernite_graph_engine::{Near, Node, nodes};
 
-use crate::draft::Drafter;
+use crate::draft::{self, Drafter};
 use crate::experts::{self, Cached, Uses};
 use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
 use crate::step::stream::{ROUND, Stream};
@@ -281,7 +281,8 @@ impl Engine {
                 let dck =
                     Checkpoint::open_draft(dir)?.ok_or("a drafter of a checkpoint whose own file is not there")?;
                 let dw = DraftWeights::read(&dck, &dhp, hp.n_vocab_padded)?;
-                let drafter = Drafter::new(&cuda, &dhp, &dw, options.ctx.min(DRAFT_CTX))?;
+                let tokens = draft::guessed(hp.n_vocab, hp.n_vocab_padded);
+                let drafter = Drafter::new(&cuda, &dhp, &dw, options.ctx.min(DRAFT_CTX), &tokens)?;
                 memory.draft(&mut graph, &cuda)?;
                 memory.tap(&mut graph, &cuda, &hp, &weights, &dhp.targets)?;
                 Some((Rc::new(drafter), guesses))

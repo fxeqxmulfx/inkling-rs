@@ -918,4 +918,135 @@ pub mod kernels {
         mad.wide.u32(at, i, 4, hidden);
         st.global.f32([at], x);
     }
+
+    /// The logits of `count` tokens of the vocabulary head: of `r < count`, the dot product of row `tokens[r]` of `w`,
+    /// `quads` runs of 8 BF16 values a row as words, two values each, the first in the low half, and `x`, `quads` runs
+    /// of 8 floats, into `y[r]`; of a token not below `rows`, minus infinity. A warp a token, `ctaid.x ntid.y + tid.y`:
+    /// lane `tid.x` sums its runs, the `tid.x`th and every 32nd after, 4 at once, which the lanes add up by shuffles,
+    /// and the first lane writes the sum. Blocks of `[32, .]` threads.
+    #[allow(clippy::too_many_arguments)]
+    pub extern "ptx-kernel" fn head(
+        w: *const u32,
+        tokens: *const u32,
+        x: *const f32,
+        y: *mut f32,
+        count: u32,
+        rows: u32,
+        quads: u32,
+    ) {
+        let (lane, r, token, q, e, run): (u32, u32, u32, u32, u32, u32);
+        let (past, out): (pred, pred);
+        let has: [pred; 4];
+        let sums: [f32; 4];
+        let (at, at_x): (u64, u64);
+        mov.u32(lane, tid.x);
+        mov.u32(r, ctaid.x);
+        mov.u32(e, ntid.y);
+        mov.u32(q, tid.y);
+        mad.lo.u32(r, r, e, q);
+        for j in 0..4 {
+            mov.f32(sums[j], 0.0);
+        }
+        // A warp past the tokens, or of a token past the rows, sums none.
+        setp.ge.u32(out, r, count);
+        if out {
+            bra(summed);
+        }
+        mad.wide.u32(at, r, 4, tokens);
+        ld.global.nc.u32(token, [at]);
+        setp.ge.u32(out, token, rows);
+        if out {
+            bra(summed);
+        }
+        mov.u32(q, lane);
+        label(top);
+        setp.ge.u32(past, q, quads);
+        if past {
+            bra(summed);
+        }
+        let wv: [u32; 16];
+        let xv: [f32; 32];
+        for j in 0..4 {
+            add.u32(e, q, 32 * j as u32);
+            setp.lt.u32(has[j], e, quads);
+            mad.lo.u32(run, token, quads, e);
+            mad.wide.u32(at, run, 16, w);
+            mad.wide.u32(at_x, e, 32, x);
+            for i in 0..4 {
+                mov.u32(wv[4 * j + i], 0);
+            }
+            for i in 0..8 {
+                mov.f32(xv[8 * j + i], 0.0);
+            }
+            if has[j] {
+                ld.global.nc.v4.u32((wv[4 * j], wv[4 * j + 1], wv[4 * j + 2], wv[4 * j + 3]), [at]);
+                ld.global.nc.v4.f32((xv[8 * j], xv[8 * j + 1], xv[8 * j + 2], xv[8 * j + 3]), [at_x]);
+                ld.global.nc.v4.f32((xv[8 * j + 4], xv[8 * j + 5], xv[8 * j + 6], xv[8 * j + 7]), [at_x + 16]);
+            }
+        }
+        for j in 0..4 {
+            for i in 0..4 {
+                let (lo, hi): (f32, f32);
+                let b: u32;
+                shl.b32(b, wv[4 * j + i], 16);
+                mov.b32(lo, b);
+                and.b32(b, wv[4 * j + i], 0xffff0000);
+                mov.b32(hi, b);
+                fma.rn.f32(sums[j], lo, xv[8 * j + 2 * i], sums[j]);
+                fma.rn.f32(sums[j], hi, xv[8 * j + 2 * i + 1], sums[j]);
+            }
+        }
+        add.u32(q, q, 128);
+        bra(top);
+        label(summed);
+        let (sum, got): (f32, f32);
+        add.rn.f32(sum, sums[0], sums[1]);
+        add.rn.f32(got, sums[2], sums[3]);
+        add.rn.f32(sum, sum, got);
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(got, sum, half, 31, 0xffffffff);
+            add.rn.f32(sum, sum, got);
+        }
+        setp.ge.u32(past, lane, 1);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, r, count);
+        if past {
+            ret();
+        }
+        if out {
+            mov.f32(sum, f32::NEG_INFINITY);
+        }
+        mad.wide.u32(at, r, 4, y);
+        st.global.f32([at], sum);
+    }
+
+    /// The token of a guess, `picks[at]`, an index of the `count` of `tokens`: the token there, which an index not
+    /// below `count` leaves as it is. A thread.
+    pub extern "ptx-kernel" fn pick(tokens: *const u32, picks: *mut u32, count: u32, at: u32) {
+        let (t, i, token): (u32, u32, u32);
+        let past: pred;
+        let a: u64;
+        mov.u32(t, tid.x);
+        setp.ge.u32(past, t, 1);
+        if past {
+            ret();
+        }
+        mov.u32(t, ctaid.x);
+        setp.ge.u32(past, t, 1);
+        if past {
+            ret();
+        }
+        mad.wide.u32(a, at, 4, picks);
+        ld.global.u32(i, [a]);
+        setp.ge.u32(past, i, count);
+        if past {
+            ret();
+        }
+        let b: u64;
+        mad.wide.u32(b, i, 4, tokens);
+        ld.global.nc.u32(token, [b]);
+        st.global.u32([a], token);
+    }
 }

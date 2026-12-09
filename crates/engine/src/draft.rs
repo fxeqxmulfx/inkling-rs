@@ -1,8 +1,8 @@
 //! The drafter on the GPU: DSpark's, which `ik_model::draft` has in plain Rust, by the kernels of [`ik_gpu::draft`]
 //! and the dense products of `gemv`. Its context, of each position the model has run, is each layer's key and value,
 //! f16 in caches of its own, and the head's mix of the last; a block's guesses come of the layers' attention over it,
-//! and of the head's steps, a token after another, each the index of the greatest of the first logits of the model's
-//! vocabulary head.
+//! and of the head's steps, a token after another, each that of the greatest logit of the model's vocabulary head of
+//! the tokens a guess may be.
 //!
 //! The calls at the GPU borrow the drafter's memory as they run, which only they reach: the GPU runs its calls in the
 //! order they are written.
@@ -16,6 +16,24 @@ use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Par
 
 use crate::step::Kernels;
 use crate::{Result, text};
+
+/// Of Inkling-2's vocabulary, padded, a bit of each token, the `t % 8`th of byte `t / 8`: those of the 32768 the most
+/// frequent in text of the model's, of each the sum of its shares of the tokens of each source. The sources: the
+/// model's greedy answers to 250 prompts of many kinds and 12 languages, and code, its documentation and manual pages,
+/// and, as a quarter as much, other languages' messages and manual pages. They are of almost all the tokens the model
+/// writes: of its answers to other prompts, 9 of 10 at least.
+const GUESSED: &[u8] = include_bytes!("guessed.bits");
+
+/// The tokens that a drafter's guesses of a model of `vocab` tokens, `padded` with those of none, are: of Inkling-2's
+/// vocabulary, those of [`GUESSED`]; of another, all.
+pub fn guessed(vocab: usize, padded: usize) -> Vec<u32> {
+    let all = (0..vocab as u32).collect();
+    if padded != 8 * GUESSED.len() {
+        return all;
+    }
+    let of = |t: &u32| GUESSED.get(*t as usize / 8).is_some_and(|b| b >> (t % 8) & 1 == 1);
+    all.into_iter().filter(of).collect()
+}
 
 /// The values of a query or key head, which the drafter's kernels take: 128.
 const DIM: usize = 128;
@@ -85,6 +103,9 @@ struct Weights {
     hidden_out_b: Buffer<f32>,
     w1: Buffer<u32>,
     vocab: usize,
+    /// The tokens a guess may be, `[count]`.
+    tokens: Buffer<u32>,
+    count: usize,
     rnn: Buffer<u32>,
     rnn_b: Buffer<f32>,
     /// Of value `i` of a head's first half, the turn of a position, `theta^(-2i / 128)`.
@@ -216,13 +237,16 @@ fn runs(pos: usize, count: usize, cap: usize) -> Vec<(usize, usize, usize)> {
 }
 
 impl Drafter {
-    /// The drafter of `hp` and `dw` on the GPU of `cuda`, for sequences of `ctx` tokens at most, of a model whose
-    /// first `head` rows of its vocabulary head its guesses take.
-    pub fn new(cuda: &Cuda, hp: &DraftHp, dw: &DraftWeights, ctx: usize) -> Result<Drafter> {
+    /// The drafter of `hp` and `dw` on the GPU of `cuda`, for sequences of `ctx` tokens at most, whose guesses are of
+    /// `tokens`, those of the most likely in the model's text, which the fewer, the faster the guesses.
+    pub fn new(cuda: &Cuda, hp: &DraftHp, dw: &DraftWeights, ctx: usize, tokens: &[u32]) -> Result<Drafter> {
         let (n, nh, kv, ff, rank, b) = (hp.n_embd, hp.n_head * hp.head_dim, hp.kv_dim(), hp.n_ff, hp.rank, hp.block);
         if hp.head_dim != DIM || hp.n_head != GROUP * hp.n_head_kv || !n.is_multiple_of(8) || rank % 16 != 0 || rank > n
         {
             return Err(format!("a drafter of a shape that the GPU's kernels do not take: {hp:?}"));
+        }
+        if tokens.is_empty() {
+            return Err("a drafter of no tokens to guess".into());
         }
         let up = |x: &[f32]| cuda.upload(x).map_err(text);
         let layers = dw
@@ -269,6 +293,8 @@ impl Drafter {
             hidden_out_b: up(&dw.hidden_out_b)?,
             w1: cuda.upload(&words(&dw.w1)).map_err(text)?,
             vocab: dw.w1.rows,
+            tokens: cuda.upload(tokens).map_err(text)?,
+            count: tokens.len(),
             rnn: matrix(cuda, &[&Mat::new(3 * rank, 4 * n, rnn)])?,
             rnn_b: up(&dw.rnn_b)?,
             inv: up(&inv)?,
@@ -306,7 +332,7 @@ impl Drafter {
             latent: f(rank)?,
             hout: f(n)?,
             hidden: f(n)?,
-            logits: f(dw.w1.rows)?,
+            logits: f(tokens.len().next_multiple_of(4))?,
             picks: cuda.alloc::<u32>(b).map_err(text)?,
             mixes: f((layers + 1) * PIECE * n)?,
             normed: f(((layers + 1) * PIECE + 1) * n)?,
@@ -393,9 +419,9 @@ impl Drafter {
     }
 
     /// Guesses `guesses` tokens after `anchor`, the token at position `pos` after those committed, whose embedding
-    /// is `embedded` `[n]`, into `out`: each the greatest of the first `head_rows` logits of the vocabulary head
-    /// `head`, BF16 `[.][n]` as words, the first of them. The model's first state of a token is its embedding normed,
-    /// by `tok_norm` and `eps`. The launches of a call at the GPU of a graph's.
+    /// is `embedded` `[n]`, into `out`: each the token of the greatest logit of the vocabulary head `head`, BF16
+    /// `[head_rows][n]` as words, of those of its tokens, a token past the rows of none. The model's first state of a
+    /// token is its embedding normed, by `tok_norm` and `eps`. The launches of a call at the GPU of a graph's.
     #[allow(clippy::too_many_arguments)]
     pub fn guess(
         &self,
@@ -415,8 +441,8 @@ impl Drafter {
         let (n, nh, kv, ff, rank, b) = (hp.n_embd, hp.n_head * hp.head_dim, hp.kv_dim(), hp.n_ff, hp.rank, hp.block);
         let (kvh, heps, n32, b32) = (hp.n_head_kv, hp.eps, n as u32, b as u32);
         let qkv = nh + 2 * kv;
-        if guesses == 0 || guesses >= b || head_rows % 32 != 0 || head_rows > s.logits.len() {
-            return Err(format!("{guesses} guesses of a block of {b}, of {head_rows} rows of the head"));
+        if guesses == 0 || guesses >= b {
+            return Err(format!("{guesses} guesses of a block of {b}"));
         }
         part_mut(&mut s.picks, 0..1)?.write(&[anchor]).map_err(text)?;
         // The block's rows: the token's first state, and the mask.
@@ -503,11 +529,13 @@ impl Drafter {
             k.draft.markov(each(rank, 1), &s.raw, &w.rnn_b, &mut s.state, &mut s.latent, rank32).map_err(text)?;
             gemv::<0>(k, &w.hidden_out, (n, rank), &s.latent, (&s.latent, 0.0, 0), &mut s.hout, (1, 0, n), (1, 0))?;
             k.draft.hidden(each(n, 1), &s.states, &s.hout, &w.hidden_out_b, &mut s.hidden, g32, n32).map_err(text)?;
-            let logits = &mut part_mut(&mut s.logits, 0..head_rows)?;
-            gemv::<0>(k, head, (head_rows, n), &s.hidden, (&s.hidden, 0.0, 0), logits, (1, 0, head_rows), (1, 0))?;
+            let (count, rows, quads) = (w.count as u32, head_rows as u32, (n / 8) as u32);
+            let grid = Grid { blocks: [w.count.div_ceil(8) as u32, 1, 1], threads: [32, 8, 1], shared: 0 };
+            k.draft.head(grid, head, &w.tokens, &s.hidden, &mut s.logits, count, rows, quads).map_err(text)?;
             let best = &mut part_mut(&mut s.picks, guess..guess + 1)?;
-            let quads = (head_rows / 4) as u32;
-            k.vector.argmax(one, &part(&s.logits, 0..head_rows)?, quads, head_rows as u32, best).map_err(text)?;
+            k.vector.argmax(one, &s.logits, w.count.div_ceil(4) as u32, count, best).map_err(text)?;
+            let single = Grid { blocks: [1, 1, 1], threads: [1, 1, 1], shared: 0 };
+            k.draft.pick(single, &w.tokens, &mut s.picks, count, g32).map_err(text)?;
         }
         cuda.copy(out, &part(&s.picks, 1..1 + guesses)?).map_err(text)?;
         Ok(())
@@ -546,6 +574,16 @@ mod tests {
         m.w.iter_mut().for_each(|x| *x = f32::from_bits(u32::from(bf16(*x)) << 16));
     }
 
+    /// Of Inkling-2's vocabulary, the guesses are of the table's tokens, those below its size unpadded, in order; of
+    /// another, of all its tokens.
+    #[test]
+    fn the_guesses_are_of_the_tables_tokens() {
+        let tokens = super::guessed(200058, 201024);
+        assert!(tokens.len() > 32000 && tokens.len() <= 32768, "{} tokens", tokens.len());
+        assert!(tokens.is_sorted() && tokens.iter().all(|&t| t < 200058));
+        assert_eq!(super::guessed(50, 64), (0..50).collect::<Vec<u32>>());
+    }
+
     /// The GPU's guesses of a context committed in pieces and as a step's tokens, of a ring that wraps, are the
     /// reference's: each the token whose logit the reference gives is the greatest, but for what the caches' halves
     /// change. It runs where a GPU is.
@@ -574,7 +612,9 @@ mod tests {
         round(&mut head);
         let (embedded, tok_norm) = (r.floats(n, 1.0), r.floats(n, 0.25).iter().map(|x| 1.0 + x).collect::<Vec<_>>());
         let k = Kernels::load(&cuda).unwrap();
-        let gpu = Drafter::new(&cuda, &hp, &dw, 256).unwrap();
+        // Guesses of two tokens of each three, and of one past the head's rows, which none is.
+        let tokens: Vec<u32> = (0..vocab as u32).filter(|t| t % 3 != 1).chain([vocab as u32]).collect();
+        let gpu = Drafter::new(&cuda, &hp, &dw, 256, &tokens).unwrap();
         let mut reference = Draft::new(hp.clone(), &dw);
         let targets = hp.targets.len();
         // A prompt's 70 positions in a step, then a step of 3.
@@ -597,9 +637,11 @@ mod tests {
         gpu.guess(&k, &cuda, (&norm, 1e-6), &e, (&head_gpu, vocab), token, &mut out, pos, guesses).unwrap();
         let picks = out.read().unwrap();
         let x = rms_norm(&embedded, Some(&tok_norm), 1e-6);
-        let (want, logits) = reference.guesses(pos, &x, token, &head, vocab, Some(&picks)).unwrap();
+        let (want, logits) =
+            reference.guesses(pos, &x, token, &head, &tokens[..tokens.len() - 1], Some(&picks)).unwrap();
         for (g, (l, &pick)) in logits.iter().zip(&picks).enumerate() {
-            let most = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(pick % 3 != 1 && (pick as usize) < vocab, "guess {g}: {pick}, not of the tokens");
+            let most = tokens.iter().filter_map(|&t| l.get(t as usize)).copied().fold(f32::NEG_INFINITY, f32::max);
             let spread = (l.iter().map(|x| x * x).sum::<f32>() / l.len() as f32).sqrt();
             assert!(
                 l[pick as usize] >= most - 0.01 * spread,

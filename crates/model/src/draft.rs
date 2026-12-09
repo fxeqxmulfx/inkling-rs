@@ -14,8 +14,8 @@
 //!   Each adds onto the rows. The rows normed are the block's states.
 //! - The head: a guess of each row after the first, in turn. A recurrence of a state of `rank`, of the row's state,
 //!   the last position's mix, the state before and the guess before's row of `markov_w1`, gives a latent, whose
-//!   projection added to the row's state gives the logits by the model's vocabulary head. The guess is the first of
-//!   their greatest.
+//!   projection added to the row's state gives the logits by the model's vocabulary head. The guess is the token of
+//!   the first of their greatest of those a guess may be.
 
 use serde_json::Value;
 
@@ -358,26 +358,27 @@ impl<'w> Draft<'w> {
     }
 
     /// The guesses of the tokens after `token`, the model's pick at position `p`, of the context of the positions
-    /// committed before it, whose first state is `x`: `block - 1` of them, each the first of the greatest of its first
-    /// `vocab` logits by the vocabulary head `head`.
-    pub fn guess(&self, p: usize, x: &[f32], token: u32, head: &Mat, vocab: usize) -> Result<Vec<u32>, String> {
-        Ok(self.guesses(p, x, token, head, vocab, None)?.0)
+    /// committed before it, whose first state is `x`: `block - 1` of them, each the token of the first of the greatest
+    /// of its logits by the vocabulary head `head` of `tokens`, those a guess may be.
+    pub fn guess(&self, p: usize, x: &[f32], token: u32, head: &Mat, tokens: &[u32]) -> Result<Vec<u32>, String> {
+        Ok(self.guesses(p, x, token, head, tokens, None)?.0)
     }
 
-    /// The guesses as [`guess`](Draft::guess) gives them, and the logits of each: of `picks`, the logits of each
-    /// guess after those picks, the token before each guess the pick before it.
+    /// The guesses as [`guess`](Draft::guess) gives them, and the logits of each, of all the head's rows: of `picks`,
+    /// the logits of each guess after those picks, the token before each guess the pick before it.
     pub fn guesses(
         &self,
         p: usize,
         x: &[f32],
         token: u32,
         head: &Mat,
-        vocab: usize,
+        tokens: &[u32],
         picks: Option<&[u32]>,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let (hp, w) = (&self.hp, self.w);
         let (n, dim, rank) = (hp.n_embd, hp.head_dim, hp.rank);
-        if p > self.len() || token as usize >= w.w1.rows || vocab > head.rows || vocab == 0 {
+        let past = |&t: &u32| t as usize >= head.rows || t as usize >= w.w1.rows;
+        if p > self.len() || token as usize >= w.w1.rows || tokens.is_empty() || tokens.iter().any(past) {
             return Err(format!("guesses after token {token} at {p}, of {} positions", self.len()));
         }
         let mut rows: Vec<Vec<f32>> = (0..hp.block).map(|r| if r == 0 { x.to_vec() } else { w.mask.clone() }).collect();
@@ -427,10 +428,11 @@ impl<'w> Draft<'w> {
             let out = w.hidden_out.times(&latent);
             let hidden: Vec<f32> = (0..n).map(|i| h[i] + out[i] + w.hidden_out_b[i]).collect();
             let logits = products(head, &[&hidden]).remove(0);
-            let best = logits[..vocab].iter().enumerate().fold(0, |b, (i, &l)| if l > logits[b] { i } else { b });
-            guesses.push(best as u32);
-            before = picks.and_then(|p| p.get(g).copied()).unwrap_or(best as u32);
-            all.push(logits[..vocab].to_vec());
+            let logit = |t: u32| logits[t as usize];
+            let best = tokens.iter().copied().reduce(|b, t| if logit(t) > logit(b) { t } else { b }).unwrap_or(0);
+            guesses.push(best);
+            before = picks.and_then(|p| p.get(g).copied()).unwrap_or(best);
+            all.push(logits);
         }
         Ok((guesses, all))
     }
@@ -466,6 +468,7 @@ mod tests {
     fn a_commit_drops_the_positions_after_it() {
         let hp = DraftHp::small(&Hp::small());
         let (vocab, w) = (50, DraftWeights::random(&hp, 50, 3));
+        let all: Vec<u32> = (0..vocab as u32).collect();
         let head = Mat::new(vocab, 32, crate::reference::Numbers::new(4).floats(vocab * 32, 0.5));
         let mut r = crate::reference::Numbers::new(5);
         let taps: Vec<Vec<Vec<f32>>> = (0..12).map(|_| (0..3).map(|_| r.floats(32, 1.0)).collect()).collect();
@@ -474,19 +477,19 @@ mod tests {
         for (pos, t) in taps.iter().enumerate().take(9) {
             d.commit(pos, &t.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
         }
-        let want = d.guess(9, &x, 7, &head, vocab).unwrap();
+        let want = d.guess(9, &x, 7, &head, &all).unwrap();
         assert_eq!(want.len(), hp.block - 1);
         for (pos, t) in taps.iter().enumerate().skip(9) {
             d.commit(pos, &t.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
         }
         assert_eq!(d.len(), 12);
         // Of the context before the block alone, whatever comes after it.
-        assert_eq!(d.guess(9, &x, 7, &head, vocab).unwrap(), want);
-        assert_ne!(d.guess(12, &x, 7, &head, vocab).unwrap(), want);
+        assert_eq!(d.guess(9, &x, 7, &head, &all).unwrap(), want);
+        assert_ne!(d.guess(12, &x, 7, &head, &all).unwrap(), want);
         let t = &taps[8];
         d.commit(8, &t.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
-        assert_eq!((d.len(), d.guess(9, &x, 7, &head, vocab).unwrap()), (9, want));
+        assert_eq!((d.len(), d.guess(9, &x, 7, &head, &all).unwrap()), (9, want));
         assert!(d.commit(10, &taps[0].iter().map(Vec::as_slice).collect::<Vec<_>>()).is_err());
-        assert!(d.guess(10, &x, 7, &head, vocab).is_err());
+        assert!(d.guess(10, &x, 7, &head, &all).is_err());
     }
 }
