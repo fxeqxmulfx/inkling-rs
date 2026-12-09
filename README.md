@@ -160,7 +160,9 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - Decode: the dense products are GEMVs whose threads each sum a part of a row and scatter it to the row's other
   threads, so each writes its own outputs. The router runs on the GPU; the experts it picks that the GPU's cache holds
   run there, by a table of each layer's slots, and the routing is copied to page-locked memory, from which the nodes
-  run the others. The GPU sums the nodes' parts with its own.
+  run the others. The GPU sums the nodes' parts with its own. Of tokens each alone, the blocks of each token's expert
+  of a block of rows run one after another, so that of an expert that tokens share, the first reads the rows from
+  memory and the others from L2: of a cycle of 8 tokens, the NVFP4 experts take 98 us a layer where they took 150.
 - Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
   model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
   the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and of

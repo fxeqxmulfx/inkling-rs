@@ -2288,7 +2288,7 @@ impl Memory {
             gpu.call(g, access, move |(ids, (x, xw), mut act)| -> Done {
                 let c = e[ip].borrow();
                 let (rows, blocks) = (2 * nff, 2 * nff / EXPERT_ROWS);
-                let g = |threads| grid([t, 1, USED * blocks], threads);
+                let g = |threads| grid([t, USED, blocks], threads);
                 let [rows, k32, slots, blocks, outs] = [rows, n / 32, c.slots, blocks, nff].map(|x| x as u32);
                 // A token's input is `n` floats on: in runs of 4 of `xw`, of 32 of `x`.
                 let [runs4, runs32] = [n / 4, n / 32].map(|x| x as u32);
@@ -2338,7 +2338,7 @@ impl Memory {
             gpu.call(g, access, move |(ids, act, mut y)| -> Done {
                 let c = e[ip].borrow();
                 let blocks = n / EXPERT_ROWS;
-                let g = |threads| grid([t, 1, USED * blocks], threads);
+                let g = |threads| grid([t, USED, blocks], threads);
                 let [rows, k32, slots, blocks, outs] = [n, nff / 32, c.slots, blocks, n].map(|x| x as u32);
                 // A token's input is its 8 experts' activations, in runs of 32.
                 let runs = (USED * nff / 32) as u32;

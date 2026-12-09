@@ -385,11 +385,12 @@ pub mod kernels {
     /// `UP` its gate and up rows, interleaved, into the SITU of each pair, else its rows: into row `k` of `y` `[8][.]`.
     /// With `UP` the input is in the order of [`route`]'s `x_w`, so that the 8 lanes that read 4 floats each of 8 runs
     /// at once read 128 bytes in a row.
-    /// `factors` `[128]` are the layer's experts' factors. A block is `[8][4][warps]` and the grid `[tokens][1][8 blocks]`:
-    /// block `ctaid.z` is block `ctaid.z - k blocks` of expert `k`'s, and a warp has 8 rows. Row `k` of `y` is the
-    /// `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1. Token `ctaid.x` has its
-    /// 8 experts 8 on in `ids`, its input `tx` runs of 4 floats on in `x` with `UP` and of 32 else, and its `y` `8 outs`
-    /// floats on, each as one token's.
+    /// `factors` `[128]` are the layer's experts' factors. A block is `[8][4][warps]` and the grid `[tokens][8][blocks]`:
+    /// block `(t, k, b)` is block `b` of token `t`'s expert `k`, so that the tokens' blocks of a block of rows run
+    /// together, and of an expert that two tokens have, the second reads the rows from L2. A warp has 8 rows. Row `k`
+    /// of `y` is the `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1. Token
+    /// `t` has its 8 experts 8 on in `ids`, its input `tx` runs of 4 floats on in `x` with `UP` and of 32 else, and its
+    /// `y` `8 outs` floats on, each as one token's.
     ///
     /// A thread loads the codes and scales of 3 runs before it uses any, and only the bytes of its own rows, past L1,
     /// which keeps the input. With `UP`, thread `(x, y)` has rows `2y` and `2y + 1`, the gate and up rows of the warp's
@@ -438,38 +439,21 @@ pub mod kernels {
         mov.u32(grp, tid.y);
         let token: u32;
         mov.u32(token, ctaid.x);
-        mov.u32(warp, ctaid.z);
+        // The expert k of the block, and the block b of its.
+        mov.u32(k, ctaid.y);
+        mov.u32(b, ctaid.z);
+        setp.ge.u32(past, k, 8);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, b, blocks);
+        if past {
+            ret();
+        }
         mov.u32(size, ntid.z);
         mov.u32(e, tid.z);
+        mad.lo.u32(warp, k, blocks, b);
         mad.lo.u32(warp, warp, size, e);
-        // The expert k of the block, and the block b of its.
-        mov.u32(b, ctaid.z);
-        mov.u32(k, 0);
-        label(splitting);
-        setp.lt.u32(past, b, blocks);
-        if past {
-            bra(split);
-        }
-        setp.ge.u32(past, k, 8);
-        if past {
-            bra(split);
-        }
-        sub.u32(b, b, blocks);
-        add.u32(k, k, 1);
-        bra(splitting);
-        label(split);
-        setp.ge.u32(past, k, 8);
-        if past {
-            ret();
-        }
-        // b is ctaid.z - k blocks: that it is not below 0 is a fact the bounds of its rows take.
-        let (taken, z): (u32, u32);
-        mul.lo.u32(taken, k, blocks);
-        mov.u32(z, ctaid.z);
-        setp.gt.u32(past, taken, z);
-        if past {
-            ret();
-        }
         mad.lo.u32(base, b, size, e);
         shl.b32(base, base, 3);
         let acc: [f32; 2];
@@ -735,10 +719,10 @@ pub mod kernels {
     /// where `table` gives it a slot below `slots`, times its input, the `runs` runs of 32 floats at run `k * xstride`
     /// of `x`, each the run of 32 codes of a scale's; with `UP` its gate and up rows, interleaved, into the SITU of
     /// each pair, else its rows: into row `k` of `y` `[8][.]`. `factors` `[128]` are the layer's experts' factors. A
-    /// block is `[16][2][warps]` and the grid `[tokens][1][8 blocks]`: block `ctaid.z` is block `ctaid.z - k blocks` of
-    /// expert `k`'s, and a warp has 8 rows, which the 16 threads along x share. Row `k` of `y` is the `outs` of the
-    /// expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1. Token `ctaid.x` has its 8 experts 8
-    /// on in `ids`, its input `tx` runs of 32 floats on in `x`, and its `y` `8 outs` floats on, each as one token's.
+    /// block is `[16][2][warps]` and the grid `[tokens][8][blocks]`: block `(t, k, b)` is block `b` of token `t`'s
+    /// expert `k`, and a warp has 8 rows, which the 16 threads along x share. Row `k` of `y` is the `outs` of the
+    /// expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1. Token `t` has its 8 experts 8 on in
+    /// `ids`, its input `tx` runs of 32 floats on in `x`, and its `y` `8 outs` floats on, each as one token's.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn mxfp8<const UP: usize>(
         codes: *const u32,
@@ -780,38 +764,21 @@ pub mod kernels {
         mov.u32(grp, tid.y);
         let token: u32;
         mov.u32(token, ctaid.x);
-        mov.u32(warp, ctaid.z);
+        // The expert k of the block, and the block b of its.
+        mov.u32(k, ctaid.y);
+        mov.u32(b, ctaid.z);
+        setp.ge.u32(past, k, 8);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, b, blocks);
+        if past {
+            ret();
+        }
         mov.u32(size, ntid.z);
         mov.u32(e, tid.z);
+        mad.lo.u32(warp, k, blocks, b);
         mad.lo.u32(warp, warp, size, e);
-        // The expert k of the block, and the block b of its.
-        mov.u32(b, ctaid.z);
-        mov.u32(k, 0);
-        label(splitting);
-        setp.lt.u32(past, b, blocks);
-        if past {
-            bra(split);
-        }
-        setp.ge.u32(past, k, 8);
-        if past {
-            bra(split);
-        }
-        sub.u32(b, b, blocks);
-        add.u32(k, k, 1);
-        bra(splitting);
-        label(split);
-        setp.ge.u32(past, k, 8);
-        if past {
-            ret();
-        }
-        // b is ctaid.z - k blocks: that it is not below 0 is a fact the bounds of its rows take.
-        let (taken, z): (u32, u32);
-        mul.lo.u32(taken, k, blocks);
-        mov.u32(z, ctaid.z);
-        setp.gt.u32(past, taken, z);
-        if past {
-            ret();
-        }
         mad.lo.u32(base, b, size, e);
         shl.b32(base, base, 3);
         let acc: [f32; 4];
