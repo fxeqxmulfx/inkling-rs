@@ -504,15 +504,17 @@ mod tests {
         d.feed(&prompt, &mut |_, _| {}).unwrap();
         let (mut got, mut cycle) = (vec![want[0]], 0);
         while got.len() <= count {
-            // Of each cycle, the drafter's guesses, all the model's, or all but one.
-            if let Some((at, picks)) = d.guesses() {
-                for (j, pick) in picks.iter_mut().enumerate() {
+            // Of each cycle, the drafter's guesses, all the model's, or all but one; of which it checks all, or the
+            // first alone, of which the drafter is sure and of the others not.
+            if let Some((at, picks, sure)) = d.guesses() {
+                for (j, (pick, sure)) in picks.iter_mut().zip(sure).enumerate() {
                     let right = *sequence.get(at + 1 + j).unwrap_or(&0);
                     *pick = match cycle % 3 {
                         0 => *pick,
                         2 if j == cycle / 3 % guesses => (right + 1) % 50,
                         _ => right,
                     };
+                    *sure = if cycle / 3 % 2 == 1 && j > 0 { 0.5 } else { 1.0 };
                 }
                 cycle += 1;
             }

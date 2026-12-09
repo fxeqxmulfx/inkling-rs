@@ -56,7 +56,7 @@ a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 f
 most of a prompt of more than 4 batches, with memory the cache of experts gives back until it ends (`--batch`'s where
 that is given, else 2048 from 12 GiB, 4096 from 3 GiB, a batch's under that); `--reserve MiB` the GPU's memory that the
 caches leave free (a 32nd of it, 64 to 512); `--slots N` the most experts of a layer the cache holds; `--draft N` the
-guesses of each of the drafter's cycles, under 8 (0, none: below).
+guesses the drafter makes each cycle, under 8, of which a cycle checks those it is sure of (0, none: below).
 
 ## API
 
@@ -163,18 +163,24 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   run the others. The GPU sums the nodes' parts with its own.
 - Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
   model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
-  the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and the
-  drafter's N guesses after it, each alone, which gives each the logits that a step of it alone gives, bit for bit: the
-  sequence keeps the guesses up to the first that is not the most likely after the one before, and the most likely after
-  the last it keeps, so the tokens are greedy decoding's. The short convolutions' rings keep their states after each
+  the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and of
+  the drafter's guesses after it that it is sure of, each alone, which gives each the logits that a step of it alone
+  gives, bit for bit: the sequence keeps the guesses up to the first that is not the most likely after the one before,
+  and the most likely after the last it keeps, so the tokens are greedy decoding's. Of its N guesses, the step checks
+  the first ones while the product of their probabilities by the drafter's softmax is 0.9 at least, one at least: the
+  sequence keeps 95% of the guesses it is 0.95 sure of, and fewer than 40% of those under 0.6, where each token more
+  of a step takes some 4.4 ms. The graph keeps a page of calls of each count of tokens, so that a step of another count
+  than the last writes none. The short convolutions' rings keep their states after each
   token of such a step, so that the sequence goes back to the tokens kept, whose rows of the caches of K and V the next
   steps write over; the drafter commits the step's taps of those, and guesses after the next, in the same graph. Its
   head takes the rows of the 32768 tokens the model writes the most, the 6th of the vocabulary
   (`crates/engine/src/guessed.bits`). The engine times its cycles and its steps of a token, and pauses the cycles while
-  their tokens come slower, twice as long each time. On this PC it decodes Rust code, past 2000 tokens of it, at 122 to
-  126 tokens a second with `--draft 2`, of 2.7 tokens a cycle, where plain steps decode 98; English prose at 89, of 1.8
-  tokens a cycle, where they decode 96: the drafter's 700 MB take 160 experts from the cache, which costs 4 tokens a
-  second of those 7, and the cycles that do not pay, which the pauses cut short, the other 3.
+  their tokens come slower, twice as long each time. On this PC it decodes Rust code, past 2000 tokens of it, at 135
+  to 136 tokens a second with `--draft 4` to `7`, of 3.3 to 3.7 tokens a cycle, where cycles of 2 guesses each decode
+  125 and plain steps 98; English prose at 106 with `--draft 4`, of 2 tokens a cycle, where plain steps decode 99, and
+  at 94 with `--draft 6`, whose cycles, mostly of a guess, the pauses cut short. A cycle of no guess takes 14.6 ms where
+  a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2 ms each; and its 700 MB take 160
+  experts from the cache.
 - Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
   f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: on Blackwell,
   NVFP4's in FP4 with the block scales, the inputs as two terms of NVFP4, the second of what the first leaves, each

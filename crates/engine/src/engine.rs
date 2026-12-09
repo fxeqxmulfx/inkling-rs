@@ -63,10 +63,11 @@ pub struct Options {
     /// token's last positions, the nodes holding all of them; where none, as many as the GPU's memory holds, where
     /// that is less than `ctx`'s.
     pub ring: Option<usize>,
-    /// The guesses of each cycle of the checkpoint's drafter, under [`ALONE`](shape::ALONE), which a step of a greedy
-    /// decoding checks with the token before them, of the tokens that the GPU's weights make alone; none where 0. Its
-    /// context is the sequence's last 16384 positions at most. The engine times the cycles and the steps of a token,
-    /// and pauses the cycles while their tokens come slower than the steps'.
+    /// The guesses of each cycle of the checkpoint's drafter, under [`ALONE`](shape::ALONE), of which a step of a
+    /// greedy decoding checks those it is sure enough of, the first ones while the product of their probabilities by
+    /// its softmax is 0.9 at least, with the token before them, of the tokens that the GPU's weights make alone; none
+    /// where 0. Its context is the sequence's last 16384 positions at most. The engine times the cycles and the steps
+    /// of a token, and pauses the cycles while their tokens come slower than the steps'.
     pub draft: usize,
 }
 
@@ -106,9 +107,8 @@ pub struct Engine {
     given: Given,
     gpu: QueuePlace<Gpu>,
     cpus: Vec<(CpuPlace, usize)>,
-    /// The tokens of the step whose calls the graph has, whether each is alone, and whether it is a drafter's cycle:
-    /// a save or its restore has others for a run.
-    written: Option<(usize, bool, bool)>,
+    /// The tokens of the batch whose step the graph's page of batches has, and whether it is a drafter's cycle.
+    batched: Option<(usize, bool)>,
     /// The tokens of the sequence, and the most it may have.
     tokens: Vec<u32>,
     ctx: usize,
@@ -127,7 +127,7 @@ pub struct Engine {
     cycled: usize,
     unfed: usize,
     ahead: VecDeque<u32>,
-    picks: Option<(u32, usize, Vec<u32>)>,
+    picks: Option<(u32, usize, Vec<u32>, Vec<f32>)>,
     /// The drafter's cycles, and the tokens they kept; and when they come, and whether the last step's graph was
     /// written for it.
     cycles: (usize, usize),
@@ -137,6 +137,38 @@ pub struct Engine {
 
 /// The positions of the drafter's context at most, of a sequence's last: its layer of full attention's.
 const DRAFT_CTX: usize = 16384;
+
+/// The page of the graph of runs of their own, a save say, which each writes again.
+const ONCE: usize = 0;
+
+/// The page of the graph of a step of a batch, which a batch of another shape writes again.
+const BATCHES: usize = 1;
+
+/// The page of the graph of a step of `t` tokens each alone, of a drafter's cycle or not, which keeps its calls: `t`
+/// is [`ALONE`](shape::ALONE) at most, so that the pages are few.
+fn page(t: usize, cycle: bool) -> usize {
+    2 + 2 * t + usize::from(cycle)
+}
+
+/// The product of how sure the drafter is of the guesses that a cycle checks, at least, past the first. Of this PC's
+/// decoding of code and of English prose, a cycle of 7 tokens takes some 38 ms, and each token fewer some 4.4 less,
+/// where the sequence keeps 95% of the guesses the drafter is 0.95 sure of and fewer than 40% of those under 0.6: of
+/// the cycles of its logs, products from 0.85 to 0.93 give the most tokens a second. It decodes code 1.09 times as
+/// fast as cycles of 2 guesses, and prose of 4 guesses 1.07 times as fast as steps of a token.
+const SURE: f32 = 0.9;
+
+/// How many of the drafter's guesses a cycle checks, of how sure it is of each, `sure`: those up to the first after
+/// which the product of their sureness is below [`SURE`], one at least.
+fn checked(sure: &[f32]) -> usize {
+    let mut product = 1.0;
+    sure.iter()
+        .take_while(|&&s| {
+            product *= s;
+            product >= SURE
+        })
+        .count()
+        .max(1)
+}
 
 /// Gives back the least used experts of each layer's cache of `cached`, of `hp`, as many bytes of each, until the
 /// GPU of `cuda` has `need` bytes free.
@@ -440,8 +472,9 @@ impl Engine {
         {
             return Err("a drafter of an engine whose GPU does not hold the projections and the head".into());
         }
+        graph.turn(page(1, false));
         memory.write(&mut graph, &given, gpu, &cpus, 1, true, false)?;
-        let (written, tokens, saved) = (Some((1, true, false)), vec![], [None, None]);
+        let (batched, tokens, saved) = (None, vec![], [None, None]);
         let (since, rounds) = (0, 0);
         Ok(Engine {
             hp,
@@ -454,7 +487,7 @@ impl Engine {
             given,
             gpu,
             cpus,
-            written,
+            batched,
             tokens,
             ctx,
             saved,
@@ -501,11 +534,12 @@ impl Engine {
     }
 
     /// The drafter's guesses after the token after the tokens of its last cycle, where the calls have taken them all,
-    /// to change, and that token's position: the guesses that the next call's cycle takes, where that is its token.
+    /// and how sure it is of each, to change, and that token's position: the guesses that the next call's cycle
+    /// takes, where that is its token.
     #[cfg(test)]
-    pub(crate) fn guesses(&mut self) -> Option<(usize, &mut Vec<u32>)> {
+    pub(crate) fn guesses(&mut self) -> Option<(usize, &mut Vec<u32>, &mut Vec<f32>)> {
         match self.unfed {
-            0 => self.picks.as_mut().map(|(_, at, picks)| (*at, picks)),
+            0 => self.picks.as_mut().map(|(_, at, picks, sure)| (*at, picks, sure)),
             _ => None,
         }
     }
@@ -548,8 +582,8 @@ impl Engine {
     /// cache of experts as many slots as the GPU's memory then holds: fewer where the caches take more, and more,
     /// read again from the checkpoint, where they take less.
     fn fit(&mut self, rows: usize) -> Result<()> {
-        self.graph.clear();
-        self.written = None;
+        self.graph.clear_pages();
+        self.batched = None;
         let (cuda, hp, old) = (self.given.cuda.clone(), &self.hp, self.memory.rows().unwrap_or(rows));
         let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
         let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
@@ -567,7 +601,7 @@ impl Engine {
     /// Has the steps write the taps of `targets`, as a drafter's context takes them: of a visit, its input; of the
     /// visits' count, the output normed.
     pub fn tap(&mut self, targets: &[usize]) -> Result<()> {
-        self.written = None;
+        self.batched = None;
         let (cuda, w) = (&self.given.cuda, &self.given.weights);
         self.memory.tap(&mut self.graph, cuda, &self.hp, w, targets)
     }
@@ -575,7 +609,7 @@ impl Engine {
     /// The taps of the last step's `t` tokens, `[targets][t][n]`, as [`tap`](Engine::tap) has the steps write them.
     pub fn taps(&mut self, t: usize) -> Result<Vec<f32>> {
         self.settle()?;
-        self.written = None;
+        self.graph.turn(ONCE);
         self.memory.taps(&mut self.graph, self.gpu, self.hp.n_embd, t)
     }
 
@@ -618,8 +652,8 @@ impl Engine {
         if b == old {
             return Ok(());
         }
-        self.graph.clear();
-        self.written = None;
+        self.graph.clear_pages();
+        self.batched = None;
         let (cuda, hp, w) = (self.given.cuda.clone(), &self.hp, &self.given.weights);
         let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
         let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
@@ -637,8 +671,9 @@ impl Engine {
     }
 
     /// The step of `tokens`, at most a batch's, which join the sequence, and what is wanted of the last one, or of each
-    /// of tokens `alone`, as [`Memory::write`] has them, or of a drafter's `cycle`. The graph has the calls of a step
-    /// of as many tokens, which it is written with where it has not.
+    /// of tokens `alone`, as [`Memory::write`] has them, or of a drafter's `cycle`. The graph's page of such a step,
+    /// [`page`]'s, has its calls, which are written to it where it has none, or where it is the page of batches and
+    /// has a batch of another shape's.
     fn step(&mut self, tokens: &[u32], want: Want, alone: bool, cycle: bool) -> Result<()> {
         let pos = self.tokens.len();
         if pos + tokens.len() > self.ctx {
@@ -653,14 +688,18 @@ impl Engine {
         {
             self.fit(full_rows((pos + tokens.len()).max(rows + rows / 4), self.ctx).min(most))?;
         }
-        let written = (tokens.len(), alone || tokens.len() == 1, cycle);
-        self.wrote = self.written != Some(written);
+        let (t, alone) = (tokens.len(), alone || tokens.len() == 1);
+        let batch = (!alone).then_some((t, cycle));
+        let written = self.graph.turn(batch.map_or(page(t, cycle), |_| BATCHES)) && (alone || self.batched == batch);
+        self.wrote = !written;
         if self.wrote {
             self.graph.clear();
-            self.written = None;
             let (g, given, cpus) = (&mut self.graph, &self.given, &self.cpus);
-            self.memory.write(g, given, self.gpu, cpus, written.0, written.1, written.2)?;
-            self.written = Some(written);
+            if let Err(e) = self.memory.write(g, given, self.gpu, cpus, t, alone, cycle) {
+                self.graph.clear();
+                return Err(e);
+            }
+            self.batched = batch.or(self.batched);
         }
         self.picks = None;
         self.memory.token.host_mut(&self.graph).map_err(text)?[..tokens.len()].copy_from_slice(tokens);
@@ -679,25 +718,26 @@ impl Engine {
 
     /// Saves what `saved` is of the sequence, or with `back` brings it back, at `pos`, in a run of its own.
     fn save(&mut self, saved: Saved, pos: usize, back: bool) -> Result<()> {
+        self.graph.turn(ONCE);
         self.graph.clear();
-        self.written = None;
         self.memory.save(&mut self.graph, &self.given, self.gpu, saved, pos, back, self.tokens.len());
         self.graph.run().map_err(text)?;
         self.graph.clear();
         Ok(())
     }
 
-    /// A drafter's cycle of `token`, the token after the sequence, and of the guesses after it, of `guesses`, that the
-    /// last cycle made where it made them after this token: the most likely token after it, which joins the sequence
-    /// with each guess that is the most likely after the one before, up to the first that is not, and whose most likely
-    /// after the calls of [`decode_greedy`](Decoder::decode_greedy) that take them take, a token each.
+    /// A drafter's cycle of `token`, the token after the sequence, and of the guesses after it that the last cycle made
+    /// where it made them after this token, of `guesses`, those that [`checked`] says of how sure the drafter is of
+    /// them: the most likely token after it, which joins the sequence with each guess that is the most likely after
+    /// the one before, up to the first that is not, and whose most likely after the calls of
+    /// [`decode_greedy`](Decoder::decode_greedy) that take them take, a token each.
     fn cycle(&mut self, token: u32, guesses: usize) -> Result<u32> {
         let pos = self.tokens.len();
         let mut tokens = vec![token];
-        if let Some((after, at, picks)) = &self.picks
+        if let Some((after, at, picks, sure)) = &self.picks
             && (*after, *at) == (token, pos)
         {
-            tokens.extend(picks.iter().take(self.ctx.saturating_sub(pos + 1)));
+            tokens.extend(picks.iter().take(checked(sure)).take(self.ctx.saturating_sub(pos + 1)));
         }
         self.step(&tokens, Want::Best, true, true)?;
         let (kept, next) = match self.memory.kept.host(&self.graph).map_err(text)? {
@@ -708,9 +748,11 @@ impl Engine {
         let best = best.get(..kept).filter(|_| kept > 0).ok_or("no tokens kept")?.to_vec();
         let picks = self.memory.picks.host(&self.graph).map_err(text)?;
         let picks = picks.get(..guesses).ok_or("no guesses")?.to_vec();
+        let sure = self.memory.sure.host(&self.graph).map_err(text)?;
+        let sure = sure.get(..guesses).ok_or("no guesses")?.to_vec();
         self.tokens.truncate(pos + kept);
         self.since += kept;
-        (self.cycled, self.unfed, self.picks) = (kept, kept - 1, Some((next, pos + kept, picks)));
+        (self.cycled, self.unfed, self.picks) = (kept, kept - 1, Some((next, pos + kept, picks, sure)));
         self.cycles = (self.cycles.0 + 1, self.cycles.1 + kept);
         self.ahead = best.iter().skip(1).copied().collect();
         Ok(best[0])
@@ -723,8 +765,8 @@ impl Engine {
             return Ok(());
         }
         let kept = self.cycled - self.unfed;
+        self.graph.turn(ONCE);
         self.graph.clear();
-        self.written = None;
         self.memory.rewind(&mut self.graph, &self.given, self.gpu, kept)?;
         self.graph.run().map_err(text)?;
         self.graph.clear();
@@ -771,7 +813,7 @@ impl Decoder for Engine {
             self.settle()?;
             if self.pace.cycles() {
                 let pos = self.tokens.len();
-                let guessed = self.picks.as_ref().is_some_and(|(after, at, _)| (*after, *at) == (token, pos));
+                let guessed = self.picks.as_ref().is_some_and(|(after, at, ..)| (*after, *at) == (token, pos));
                 let started = Instant::now();
                 let next = self.cycle(token, guesses)?;
                 let took = started.elapsed();

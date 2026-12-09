@@ -147,8 +147,9 @@ struct State {
     hout: Buffer<f32>,
     hidden: Buffer<f32>,
     logits: Buffer<f32>,
-    /// The token of the block and its guesses, `[block]`.
+    /// The token of the block and its guesses, `[block]`, and how sure the drafter is of each guess, `[block]`.
     picks: Buffer<u32>,
+    sure: Buffer<f32>,
     /// A piece of a commit: the mixes of its taps, `[layers + 1][PIECE][n]`, normed, and a row of zeros after; and the
     /// layers' keys and values of its mixes, `[PIECE][layers][2 kv]`.
     mixes: Buffer<f32>,
@@ -348,6 +349,7 @@ impl Drafter {
             hidden: f(n)?,
             logits: f(tokens.len().next_multiple_of(4))?,
             picks: cuda.alloc::<u32>(b).map_err(text)?,
+            sure: f(b)?,
             mixes: f((layers + 1) * PIECE * n)?,
             normed: f(((layers + 1) * PIECE + 1) * n)?,
             kv_ctx: f(PIECE * layers * 2 * kv)?,
@@ -434,8 +436,9 @@ impl Drafter {
 
     /// Guesses `guesses` tokens after `anchor`, the token at position `pos` after those committed, whose embedding
     /// is `embedded` `[n]`, into `out`: each the token of the greatest logit of the vocabulary head `head`, BF16
-    /// `[head_rows][n]` as words, of those of its tokens, a token past the rows of none. The model's first state of a
-    /// token is its embedding normed, by `tok_norm` and `eps`. The launches of a call at the GPU of a graph's.
+    /// `[head_rows][n]` as words, of those of its tokens, a token past the rows of none; and how sure the drafter is of
+    /// each, its probability by the softmax of the logits, into `sure`. The model's first state of a token is its
+    /// embedding normed, by `tok_norm` and `eps`. The launches of a call at the GPU of a graph's.
     #[allow(clippy::too_many_arguments)]
     pub fn guess(
         &self,
@@ -445,7 +448,7 @@ impl Drafter {
         embedded: &impl Reads<f32>,
         (head, head_rows): (&impl Reads<u32>, usize),
         anchor: u32,
-        out: &mut impl Writes<u32>,
+        (out, sure): (&mut impl Writes<u32>, &mut impl Writes<f32>),
         pos: usize,
         guesses: usize,
     ) -> Result<()> {
@@ -548,10 +551,13 @@ impl Drafter {
             k.draft.head(grid, head, &w.tokens, &s.hidden, &mut s.logits, count, rows, quads).map_err(text)?;
             let best = &mut part_mut(&mut s.picks, guess..guess + 1)?;
             k.vector.argmax(one, &s.logits, w.count.div_ceil(4) as u32, count, best).map_err(text)?;
+            let quads = w.count.div_ceil(4) as u32;
+            k.draft.sure(one, &s.logits, &s.picks, &mut s.sure, quads, count, g32).map_err(text)?;
             let single = Grid { blocks: [1, 1, 1], threads: [1, 1, 1], shared: 0 };
             k.draft.pick(single, &w.tokens, &mut s.picks, count, g32).map_err(text)?;
         }
         cuda.copy(out, &part(&s.picks, 1..1 + guesses)?).map_err(text)?;
+        cuda.copy(sure, &part(&s.sure, 1..1 + guesses)?).map_err(text)?;
         Ok(())
     }
 }
@@ -645,11 +651,12 @@ mod tests {
         }
         let (words, token, guesses) = (super::words(&head), 17u32, 7);
         let head_gpu = cuda.upload(&words).unwrap();
-        let mut out = cuda.alloc::<u32>(guesses).unwrap();
+        let (mut out, mut sure) = (cuda.alloc::<u32>(guesses).unwrap(), cuda.alloc::<f32>(guesses).unwrap());
         let e = cuda.upload(&embedded).unwrap();
         let norm = cuda.upload(&tok_norm).unwrap();
-        gpu.guess(&k, &cuda, (&norm, 1e-6), &e, (&head_gpu, vocab), token, &mut out, pos, guesses).unwrap();
-        let picks = out.read().unwrap();
+        gpu.guess(&k, &cuda, (&norm, 1e-6), &e, (&head_gpu, vocab), token, (&mut out, &mut sure), pos, guesses)
+            .unwrap();
+        let (picks, sure) = (out.read().unwrap(), sure.read().unwrap());
         let x = rms_norm(&embedded, Some(&tok_norm), 1e-6);
         let (want, logits) =
             reference.guesses(pos, &x, token, &head, &tokens[..tokens.len() - 1], Some(&picks)).unwrap();
@@ -663,6 +670,10 @@ mod tests {
                 l[pick as usize],
                 want[g]
             );
+            // How sure the drafter is of it: its probability by the softmax of the logits of the head's tokens.
+            let of = |&t: &u32| l.get(t as usize).map(|x| f64::from(x - l[pick as usize]).exp());
+            let p = 1.0 / tokens.iter().filter_map(of).sum::<f64>();
+            assert!((f64::from(sure[g]) - p).abs() <= 0.02 * p, "guess {g}: sure {}, the reference's {p}", sure[g]);
         }
         eprintln!("picks {picks:?}, the reference's {want:?}");
     }

@@ -676,10 +676,12 @@ pub struct Memory {
     hist_v: Mem<Buffer<f32>>,
     hist_n: Mem<Buffer<f32>>,
     /// Of a drafter's cycle, which the first node writes: of its step's tokens, how many the sequence keeps, how many
-    /// there are, and the token after those kept; that token's embedding. And the drafter's guesses after it.
+    /// there are, and the token after those kept; that token's embedding. And the drafter's guesses after it, and how
+    /// sure it is of each.
     pub kept: Mem<[u32]>,
     anchor: Mem<Common<f32>>,
     pub picks: Mem<Common<u32>>,
+    pub sure: Mem<Common<f32>>,
     /// The tokens, the first one's position, and what the host wants of the last one, as [`Want`] numbers it, which the
     /// host writes before a run.
     pub token: Mem<[u32]>,
@@ -920,6 +922,7 @@ impl Memory {
             kept: g.memory(vec![0u32; 3]).map_err(text)?,
             anchor: common(g, cuda, n)?,
             picks: common(g, cuda, ALONE)?,
+            sure: common(g, cuda, ALONE)?,
             token: g.memory(vec![0u32; b]).map_err(text)?,
             pos: g.memory(vec![0u32]).map_err(text)?,
             want: g.memory(vec![1u32]).map_err(text)?,
@@ -1011,7 +1014,7 @@ impl Memory {
 
     /// Makes the memory again for steps of `b` tokens at most, of the model of `hp` and `w`, in `g`, by `cuda`, after
     /// `pos` positions of a sequence: a multiple of 16, as many as the memory was made for at most. It drops the
-    /// graph's calls, which reach the memory there was.
+    /// calls of each page of the graph, which reach the memory there was.
     #[allow(clippy::too_many_arguments)]
     pub fn rebatch(
         &mut self,
@@ -1025,7 +1028,7 @@ impl Memory {
         if b == 0 || !b.is_multiple_of(16) || b > self.most || self.far.is_some() && b != self.batch {
             return Err(format!("batches of {b} tokens; the memory was made for {} at most", self.most));
         }
-        g.clear();
+        g.clear_pages();
         let kv = Rc::get_mut(&mut self.kv).ok_or("the graph has calls that hold the caches of K and V")?;
         kv.rewindow(cuda, ring(hp, b), pos, hp.n_swa)?;
         self.batched(&mut Make { g, cuda }, hp, w, b)?;
@@ -1073,21 +1076,21 @@ impl Memory {
 
     /// Has the steps write the taps of `targets`, as a drafter's context takes them: of a visit, its input; of the
     /// visits' count, the output normed. It makes the memory of a batch again, of the model of `hp` and `w`, in `g`,
-    /// by `cuda`, which drops the graph's calls.
+    /// by `cuda`, which drops the calls of each page of the graph.
     pub fn tap(&mut self, g: &mut Graph<'static>, cuda: &Cuda, hp: &Hp, w: &Weights, targets: &[usize]) -> Result<()> {
         let count = visits(hp)?.0.len();
         if let Some(&far) = targets.iter().find(|&&t| t > count) {
             return Err(format!("a tap of visit {far}, of {count} visits"));
         }
-        g.clear();
+        g.clear_pages();
         self.tapped = targets.to_vec();
         self.batched(&mut Make { g, cuda }, hp, w, self.batch)
     }
 
     /// Makes room for a drafter's cycles in `g`, by `cuda`: of each ring, its history after each token of a step of
-    /// tokens each alone. It drops the graph's calls.
+    /// tokens each alone. It drops the calls of each page of the graph.
     pub fn draft(&mut self, g: &mut Graph<'static>, cuda: &Cuda) -> Result<()> {
-        g.clear();
+        g.clear_pages();
         let (lk, ln) = (self.rings_k.len(), self.rings_n.len());
         let make = &mut Make { g, cuda };
         make.gpu(&mut self.hist_k, ALONE * lk)?;
@@ -1114,7 +1117,7 @@ impl Memory {
     }
 
     /// The taps of the last step's `t` tokens, as [`tap`](Memory::tap) has the steps write them, `[targets][t][n]`, by
-    /// a graph of its own of `g`'s memory on `gpu`.
+    /// a run of its own of the page that `g` is at, on `gpu`.
     pub fn taps(&self, g: &mut Graph<'static>, gpu: QueuePlace<Gpu>, n: usize, t: usize) -> Result<Vec<f32>> {
         let out = Arc::new(Mutex::new(vec![]));
         let to = out.clone();
@@ -1757,11 +1760,12 @@ impl Memory {
         });
         let (k, w, c, dc) = (given.kernels.clone(), given.weights.clone(), given.cuda.clone(), d.clone());
         let (eps, rows) = (given.hp.eps, given.weights.unembed.rows.min(given.hp.n_vocab) / 32 * 32);
-        let access = ((m.kept.part(..), m.pos.part(..)), m.anchor.part(..), m.picks.part_mut(..guesses));
-        gpu.call(g, access, move |((kept, pos), x, mut picks)| -> Done {
+        let outs = (m.picks.part_mut(..guesses), m.sure.part_mut(..guesses));
+        let access = ((m.kept.part(..), m.pos.part(..)), m.anchor.part(..), outs);
+        gpu.call(g, access, move |((kept, pos), x, (mut picks, mut sure))| -> Done {
             let next = *kept.get(2).ok_or("no token after those kept")?;
             let (head, at) = ((&w.unembed.w, rows), first(pos) + first(kept));
-            Ok(dc.guess(&k, &c, (&w.tok_norm, eps), &x, head, next, &mut picks, at, guesses)?)
+            Ok(dc.guess(&k, &c, (&w.tok_norm, eps), &x, head, next, (&mut picks, &mut sure), at, guesses)?)
         });
         Ok(())
     }

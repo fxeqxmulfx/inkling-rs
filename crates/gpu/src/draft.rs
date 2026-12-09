@@ -1022,6 +1022,84 @@ pub mod kernels {
         st.global.f32([at], sum);
     }
 
+    /// How sure the drafter is of guess `at`: of `picks[at]`, the index of the greatest of the `n` logits of `x`, its
+    /// probability, `1 / Σ exp(x[i] - x[picks[at]])`, into `sure[at]`; of an index not below `n`, 0. `x` has `quads`
+    /// runs of 4, which hold the `n`. A block of whole warps, 1024 threads at most, of which thread `tid.x` sums its
+    /// runs, the `tid.x`th and every `ntid.x`th after; then the lanes add theirs up by shuffles, and the first thread
+    /// the warps', which it reads from shared memory.
+    pub extern "ptx-kernel" fn sure(x: *const f32, picks: *const u32, sure: *mut f32, quads: u32, n: u32, at: u32) {
+        let sums: shared<[f32; 1024]>;
+        let (t, size, q, i, best, base, mine): (u32, u32, u32, u32, u32, u32, u32);
+        let (past, take): (pred, pred);
+        let (top, sum, other): (f32, f32, f32);
+        let (at_pick, at_top, at_x): (u64, u64, u64);
+        mov.u32(t, tid.x);
+        mov.u32(size, ntid.x);
+        mad.wide.u32(at_pick, at, 4, picks);
+        ld.global.nc.u32(best, [at_pick]);
+        mov.f32(top, f32::INFINITY);
+        setp.ge.u32(past, best, n);
+        if past {
+            bra(topped);
+        }
+        mad.wide.u32(at_top, best, 4, x);
+        ld.global.nc.f32(top, [at_top]);
+        label(topped);
+        mov.f32(sum, 0.0);
+        mov.u32(q, t);
+        label(summing);
+        setp.ge.u32(past, q, quads);
+        if past {
+            bra(summed);
+        }
+        let vs: [f32; 4];
+        mad.wide.u32(at_x, q, 16, x);
+        ld.global.nc.v4.f32((vs[0], vs[1], vs[2], vs[3]), [at_x]);
+        for j in 0..4 {
+            // Of a float past the `n`, none.
+            mad.lo.u32(i, q, 4, j as u32);
+            setp.lt.u32(take, i, n);
+            sub.rn.f32(vs[j], vs[j], top);
+            exp(vs[j]);
+            if take {
+                add.rn.f32(sum, sum, vs[j]);
+            }
+        }
+        add.u32(q, q, size);
+        bra(summing);
+        label(summed);
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(other, sum, half, 31, 0xffffffff);
+            add.rn.f32(sum, sum, other);
+        }
+        mov.u32(base, sums);
+        mad.lo.u32(mine, t, 4, base);
+        st.shared.f32([mine], sum);
+        bar.sync(0);
+        setp.ge.u32(past, t, 1);
+        if past {
+            ret();
+        }
+        for warp in 1..32u32 {
+            let has: pred;
+            setp.lt.u32(has, 32 * warp, size);
+            if has {
+                ld.shared.f32(other, [base + 128 * warp]);
+                add.rn.f32(sum, sum, other);
+            }
+        }
+        // Of an index past the logits, 0.
+        let at_sure: u64;
+        mov.f32(other, 1.0);
+        div.rn.f32(sum, other, sum);
+        setp.ge.u32(past, best, n);
+        if past {
+            mov.f32(sum, 0.0);
+        }
+        mad.wide.u32(at_sure, at, 4, sure);
+        st.global.f32([at_sure], sum);
+    }
+
     /// The token of a guess, `picks[at]`, an index of the `count` of `tokens`: the token there, which an index not
     /// below `count` leaves as it is. A thread.
     pub extern "ptx-kernel" fn pick(tokens: *const u32, picks: *mut u32, count: u32, at: u32) {
