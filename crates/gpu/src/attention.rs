@@ -154,18 +154,15 @@ pub mod kernels {
             ld.global.nc.v4.f32((qs[4 * h], qs[4 * h + 1], qs[4 * h + 2], qs[4 * h + 3]), [at]);
         }
         // The rows of the warp's 16 keys, all loads at once: K and V, 4 halves each; then of the lane's key, whether it
-        // is one, and its biases where it is near.
+        // is one, and its biases where it is near. Of a load under a predicate into halves that are 0 before, ptxas
+        // packs the halves at once, which waits for the load: so a warp loads its keys each past a branch, taken at the
+        // first key that is not one, which leaves the loads to go out together; past it the warp loads again each key
+        // that is one, into halves that are 0 before, so that a key that is not one has 0s.
         let (kh, vh): ([f16; 64], [f16; 64]);
         let (valid, near): (pred, pred);
         let bs: [f32; 3];
         for h in 0..3 {
             mov.f32(bs[h], 0.0);
-        }
-        for i in 0..16 {
-            for j in 0..4 {
-                mov.b16(kh[4 * i + j], 0);
-                mov.b16(vh[4 * i + j], 0);
-            }
         }
         setp.ge.u32(past, c, split);
         if past {
@@ -181,6 +178,35 @@ pub mod kernels {
         let top: u32;
         sub.u32(top, cap, 1);
         sub.u32(top, top, mm);
+        for x in 0..32 {
+            // K's in the order that the scores take them, then V's.
+            let (y, v_) = (x % 16, x / 16);
+            let i = v_ * y + (1 - v_) * ((y % 2) * 8 + (y / 2 % 2) * 4 + (y / 4 % 2) * 2 + y / 8);
+            add.u32(key, kb, i as u32);
+            setp.ge.u32(past, key, own);
+            if past {
+                bra(some_of_room);
+            }
+            add.u32(row, top, key);
+            mul.lo.u32(e, row, quads);
+            mad.lo.u32(e, g, 16, e);
+            mad.lo.u32(e, e, 2, lane);
+            if x < 16 {
+                mad.wide.u32(at, e, 8, k);
+                ld.global.nc.v4.b16((kh[4 * i], kh[4 * i + 1], kh[4 * i + 2], kh[4 * i + 3]), [at]);
+            } else {
+                mad.wide.u32(at, e, 8, v);
+                ld.global.nc.v4.b16((vh[4 * i], vh[4 * i + 1], vh[4 * i + 2], vh[4 * i + 3]), [at]);
+            }
+        }
+        bra(room_loaded);
+        label(some_of_room);
+        for i in 0..16 {
+            for j in 0..4 {
+                mov.b16(kh[4 * i + j], 0);
+                mov.b16(vh[4 * i + j], 0);
+            }
+        }
         for i in 0..16 {
             let (has, at_v): (pred, u64);
             add.u32(key, kb, i as u32);
@@ -196,6 +222,7 @@ pub mod kernels {
                 ld.global.nc.v4.b16((vh[4 * i], vh[4 * i + 1], vh[4 * i + 2], vh[4 * i + 3]), [at_v]);
             }
         }
+        label(room_loaded);
         // Whether the lane's key, `kb + lane / 2`, is one; and the biases of key `kb + lane`, where it is near.
         let twice: u32;
         mad.lo.u32(twice, kb, 2, lane);
@@ -223,6 +250,35 @@ pub mod kernels {
             bra(empty);
         }
         mad.lo.u32(kb, w, 16, first);
+        for x in 0..32 {
+            // K's in the order that the scores take them, then V's.
+            let (y, v_) = (x % 16, x / 16);
+            let i = v_ * y + (1 - v_) * ((y % 2) * 8 + (y / 2 % 2) * 4 + (y / 4 % 2) * 2 + y / 8);
+            add.u32(key, kb, i as u32);
+            add.u32(row, room, key);
+            setp.ge.u32(past, row, total);
+            if past {
+                bra(some_wrapped);
+            }
+            mul.lo.u32(e, key, quads);
+            mad.lo.u32(e, g, 16, e);
+            mad.lo.u32(e, e, 2, lane);
+            if x < 16 {
+                mad.wide.u32(at, e, 8, k);
+                ld.global.nc.v4.b16((kh[4 * i], kh[4 * i + 1], kh[4 * i + 2], kh[4 * i + 3]), [at]);
+            } else {
+                mad.wide.u32(at, e, 8, v);
+                ld.global.nc.v4.b16((vh[4 * i], vh[4 * i + 1], vh[4 * i + 2], vh[4 * i + 3]), [at]);
+            }
+        }
+        bra(wrapped_loaded);
+        label(some_wrapped);
+        for i in 0..16 {
+            for j in 0..4 {
+                mov.b16(kh[4 * i + j], 0);
+                mov.b16(vh[4 * i + j], 0);
+            }
+        }
         for i in 0..16 {
             let (has, at_v): (pred, u64);
             add.u32(key, kb, i as u32);
@@ -238,6 +294,7 @@ pub mod kernels {
                 ld.global.nc.v4.b16((vh[4 * i], vh[4 * i + 1], vh[4 * i + 2], vh[4 * i + 3]), [at_v]);
             }
         }
+        label(wrapped_loaded);
         add.u32(row, room, kb);
         mad.lo.u32(twice, row, 2, lane);
         mul.lo.u32(e, total, 2);
