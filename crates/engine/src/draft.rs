@@ -14,7 +14,7 @@ use ik_model::reference::Mat;
 use ik_model::{DraftHp, DraftWeights};
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part};
 
-use crate::step::{Kernels, MMA_ROWS, mma_warps};
+use crate::step::{Kernels, MMA_ROWS, mma_warps, set_words};
 use crate::{Result, text};
 
 /// Of Inkling-2's vocabulary, padded, a bit of each token, the `t % 8`th of byte `t / 8`: those of the 32768 the most
@@ -469,7 +469,7 @@ impl Drafter {
         if guesses == 0 || guesses >= b {
             return Err(format!("{guesses} guesses of a block of {b}"));
         }
-        part_mut(&mut s.picks, 0..1)?.write(&[anchor]).map_err(text)?;
+        set_words(k, &mut part_mut(&mut s.picks, 0..1)?, 1, &[[0, anchor]]).map_err(text)?;
         // The block's rows: the token's first state, and the mask.
         let one = Grid { blocks: [1, 1, 1], threads: [1024, 1, 1], shared: 0 };
         k.vector.rms_norm(one, embedded, tok_norm, &mut part_mut(&mut s.x, 0..n)?, n32, 1, n32, eps).map_err(text)?;

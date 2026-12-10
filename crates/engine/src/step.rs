@@ -1192,6 +1192,20 @@ fn inputs_of<'a>(
     }
 }
 
+/// Sets words of `x`, `[at, to]` each of `words`, `at` below `n`, by `set_words`, 8 at a time, after the work that the
+/// queue was given before: with no copy, which waits behind the copies over the bus that run beside the kernels. Of a
+/// drafted run of 1024 tokens, 32 copies of a few words waited over 100 us each, 46.7 ms in all.
+pub(crate) fn set_words(k: &Kernels, x: &mut impl Writes<u32>, n: usize, words: &[[u32; 2]]) -> Done {
+    for eight in words.chunks(8) {
+        let mut p = [[u32::MAX, 0]; 8];
+        p[..eight.len()].copy_from_slice(eight);
+        let [[a0, t0], [a1, t1], [a2, t2], [a3, t3], [a4, t4], [a5, t5], [a6, t6], [a7, t7]] = p;
+        let g = grid([n.div_ceil(128), 1, 1], [128, 1, 1]);
+        k.vector.set_words(g, x, n as u32, a0, t0, a1, t1, a2, t2, a3, t3, a4, t4, a5, t5, a6, t6, a7, t7)?;
+    }
+    Ok(())
+}
+
 /// `mix::<s>`, of `s` states, 1 to 6, of each of `tokens`.
 #[allow(clippy::too_many_arguments)]
 fn mix(

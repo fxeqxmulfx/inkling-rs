@@ -279,6 +279,65 @@ pub mod kernels {
         label(done);
     }
 
+    /// The words `at_j` of `x` `[n]` that are below `n` set to `to_j`, of the 8 pairs, the last where two name one word,
+    /// in the order of the queue's work: so the host writes a few words with no copy, which waits behind the copies
+    /// over the bus that run beside the kernels. A thread a word, `ctaid.x ntid.x + tid.x`, which it writes where a
+    /// pair names it.
+    pub extern "ptx-kernel" fn set_words(
+        x: *mut u32,
+        n: u32,
+        at_0: u32,
+        to_0: u32,
+        at_1: u32,
+        to_1: u32,
+        at_2: u32,
+        to_2: u32,
+        at_3: u32,
+        to_3: u32,
+        at_4: u32,
+        to_4: u32,
+        at_5: u32,
+        to_5: u32,
+        at_6: u32,
+        to_6: u32,
+        at_7: u32,
+        to_7: u32,
+    ) {
+        let (b, size, t, i, v): (u32, u32, u32, u32, u32);
+        let (past, named): (pred, pred);
+        let at: u64;
+        mov.u32(b, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, b, size, t);
+        setp.ge.u32(past, i, n);
+        if past {
+            ret();
+        }
+        mov.u32(v, 0);
+        setp.ne.u32(named, 0, 0);
+        take(i, at_0, to_0, v, named);
+        take(i, at_1, to_1, v, named);
+        take(i, at_2, to_2, v, named);
+        take(i, at_3, to_3, v, named);
+        take(i, at_4, to_4, v, named);
+        take(i, at_5, to_5, v, named);
+        take(i, at_6, to_6, v, named);
+        take(i, at_7, to_7, v, named);
+        mad.wide.u32(at, i, 4, x);
+        if named {
+            st.global.u32([at], v);
+        }
+    }
+
+    /// Of word `i`, `t` into `v` and `named` set, where `a` names it.
+    fn take(i: u32, a: u32, t: u32, v: u32, named: pred) {
+        let hit: pred;
+        setp.eq.u32(hit, a, i);
+        selp.u32(v, t, v, hit);
+        or.pred(named, named, hit);
+    }
+
     /// `tanh(v)`, into `v`: `(1 - e) / (1 + e)` of `e = exp(-2 |v|)`, with the sign of `v`.
     fn tanh(v: f32) {
         let (a, e, d): (f32, f32, f32);
@@ -1736,5 +1795,31 @@ mod tests {
         let far = |(v, got): (&f32, &f32)| (f64::from(*got) - 30.0 * (f64::from(*v) / 30.0).tanh()).abs();
         let worst = x.iter().zip(&y.read().unwrap()).map(far).fold(0.0, f64::max);
         assert!(worst < 1e-5, "the soft cap is {worst} from cap tanh(v / cap)");
+    }
+
+    /// `set_words` of 8 words, two of them past the memory, by blocks of 32 threads: the 6 inside are what it was
+    /// given, and the others are as they were. It runs where a GPU is.
+    #[test]
+    fn set_words_sets_the_words_inside_the_memory() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernels are not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let before: Vec<u32> = (0..128).map(|i| 1000 + i).collect();
+        let mut x = cuda.upload(&before).unwrap();
+        let pairs = [(5u32, 7u32), (127, u32::MAX), (128, 1), (0, 3), (u32::MAX, 2), (64, 0), (6, 9), (100, 11)];
+        let p: Vec<u32> = pairs.iter().flat_map(|&(a, t)| [a, t]).collect();
+        let grid = Grid { blocks: [4, 1, 1], threads: [32, 1, 1], shared: 0 };
+        k.set_words(
+            grid, &mut x, 128, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13],
+            p[14], p[15],
+        )
+        .unwrap();
+        let mut want = before;
+        for &(a, t) in pairs.iter().filter(|&&(a, _)| a < 128) {
+            want[a as usize] = t;
+        }
+        assert_eq!(x.read().unwrap(), want);
     }
 }

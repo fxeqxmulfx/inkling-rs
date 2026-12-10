@@ -21,7 +21,7 @@ use ik_model::config::Hp;
 use kernite_cuda::{Beside, Buffer, Cuda, Frozen, Grid, Part, Plain};
 use kernite_graph_engine::Near;
 
-use super::{Done, Kernels, Scales, Terms, grid, products};
+use super::{Done, Kernels, Scales, Terms, grid, products, set_words};
 use crate::experts::{self, Bank, Cached, NONE};
 use crate::shape::EXPERTS;
 use crate::{Result, text};
@@ -297,7 +297,7 @@ impl Stream {
             let frozen = self.frozen.get(layer).ok_or("a layer past the frozen experts")?;
             let nodes = frozen.len();
             let mut c = cached.get(layer).ok_or("a layer past the caches")?.borrow_mut();
-            let (format, slot_each) = (c.format, c.each(hp));
+            let (format, slot_each, before) = (c.format, c.each(hp), c.held.all());
             for (z, &(out, e)) in swaps.iter().enumerate() {
                 let place = c.place(out, e)?;
                 let slot = place.0;
@@ -321,7 +321,7 @@ impl Stream {
                 c.put_in((out, e), place);
             }
             let held = c.held.all();
-            c.table.write(&held).map_err(text)?;
+            retable(k, &mut c.table, &before, &held)?;
             drop(c);
             self.stages.push(stage);
             self.copy_swaps(cuda)?;
@@ -467,6 +467,13 @@ fn unlay(
         (Mxfp8, _) => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
     }
     Ok(())
+}
+
+/// Writes the words of `table` that `held` has and `before` had not: the slots of a round of swaps, by [`set_words`],
+/// with no wait of the host, where a copy of the whole table waited behind the swaps' copies over the bus.
+fn retable(k: &Kernels, table: &mut Buffer<u32>, before: &[u32; EXPERTS], held: &[u32; EXPERTS]) -> Done {
+    let changed: Vec<[u32; 2]> = (0..EXPERTS).filter(|&e| before[e] != held[e]).map(|e| [e as u32, held[e]]).collect();
+    set_words(k, table, EXPERTS, &changed)
 }
 
 /// Puts back an expert's matrix `m` from `laid` into a slot of `bank`, its codes `words` and its scales `scales`, as
