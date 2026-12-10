@@ -381,6 +381,9 @@ pub mod kernels {
         mov.u32(token, ctaid.y);
         mad.lo.u32(token, token, 8, lane_g);
         mov.u32(z, ctaid.z);
+        // The weights, which a step reads once, leave L2 first, so that what the kernels after read again stays.
+        let stream: b64;
+        createpolicy.fractional.L2__evict_first.b64(stream, 1.0);
         // Of each half, the sums of the lane's parts of the tiles, the BF16 parts of the inputs apart, and the squares
         // of its token's inputs.
         let acc: [f32; 8];
@@ -435,13 +438,13 @@ pub mod kernels {
                 }
                 mad.lo.u32(p, p, quads, e);
                 mad.wide.u32(at, p, 16, w);
-                ld.global.nc.v4.b32((a[o], a[o + 1], a[o + 2], a[o + 3]), [at]);
+                ld.global.nc.L2__cache_hint.v4.b32((a[o], a[o + 1], a[o + 2], a[o + 3]), [at], stream);
                 setp.ge.u32(past, e1, quads);
                 if past {
                     bra(w_loaded);
                 }
                 add.u64(at2, at, 16);
-                ld.global.nc.v4.b32((a[o + 4], a[o + 5], a[o + 6], a[o + 7]), [at2]);
+                ld.global.nc.L2__cache_hint.v4.b32((a[o + 4], a[o + 5], a[o + 6], a[o + 7]), [at2], stream);
                 label(w_loaded);
             }
             // The token's 16 inputs of the warp's part of the round, runs `q + 8 tid.z + 2 c` and the next.
