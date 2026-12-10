@@ -523,7 +523,7 @@ impl Drafter {
         let grid = Grid { blocks: [1, 1, b32], threads: [1024, 1, 1], shared: 0 };
         k.vector.rms_norm(grid, &s.x, &w.norm, &mut s.states, n32, b32, n32, heps).map_err(text)?;
         // The head, a guess after another, of the mix of the last position committed.
-        s.state.write(&vec![0.0; rank]).map_err(text)?;
+        s.state.zero().map_err(text)?;
         // Of a position that the last piece committed does not hold, as after the sequence went back, and of none, 0.
         let mix = match pos.checked_sub(1) {
             Some(last) if last >= s.base && last - s.base < s.pieced => (hp.local.len() * s.pieced + last - s.base) * n,
