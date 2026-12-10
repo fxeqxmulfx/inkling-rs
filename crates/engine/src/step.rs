@@ -554,12 +554,14 @@ pub struct Memory {
     saved_n: [Mem<Common<f32>>; 2],
     windows: Mem<Common<u16>>,
     /// The tokens' embeddings, which a node's thread writes; what the nodes are given of the experts' input, the
-    /// experts and their weights, and the parts that they give, `[nodes][t][n]`; and the logits, `[vocab]`.
+    /// experts and their weights, and the parts that they give, `[nodes][t][n]`; each node's input of tokens each
+    /// alone, in its order, `[nodes][ALONE][n]`; and the logits, `[vocab]`.
     embedded: Mem<Common<f32>>,
     xn_host: Mem<Common<f32>>,
     ids_host: Mem<Common<u32>>,
     wts_host: Mem<Common<f32>>,
     parts: Mem<Common<f32>>,
+    ordered: Mem<[f32]>,
     pub logits_host: Mem<Common<f32>>,
     /// The last token's output normed, which the nodes' rows of the vocabulary head take, and their logits.
     head_x: Mem<Common<f32>>,
@@ -797,6 +799,7 @@ impl Memory {
             ids_host: common(g, cuda, b * USED)?,
             wts_host: common(g, cuda, b * USED)?,
             parts: common(g, cuda, nodes * b * n)?,
+            ordered: g.memory(vec![0.0f32; nodes * ALONE * n]).map_err(text)?,
             logits_host: common(g, cuda, ALONE * hp.n_vocab_padded)?,
             head_x: common(g, cuda, n)?,
             head_y: common(g, cuda, hp.n_vocab_padded)?,
@@ -2420,14 +2423,14 @@ impl Memory {
         for (p, &(place, threads)) in cpus.iter().enumerate() {
             let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
             let uses = (p == 0).then(|| given.uses.clone());
-            let (room, mut picks, mut ordered) = (m.rooms[p].clone(), vec![], vec![0.0; tn]);
+            let (room, mut picks, mine) = (m.rooms[p].clone(), vec![], p * ALONE * n);
             let access = (
                 m.xn_host.part(..tn),
                 m.ids_host.part(..t * USED),
                 m.wts_host.part(..t * USED),
-                m.parts.part_mut(p * tn..(p + 1) * tn),
+                (m.parts.part_mut(p * tn..(p + 1) * tn), m.ordered.part_mut(mine..mine + tn)),
             );
-            place.call(g, access, move |(xn, ids, wts, out)| -> Done {
+            place.call(g, access, move |(xn, ids, wts, (out, ordered))| -> Done {
                 if let Some(uses) = &uses {
                     uses.add(ip, ids, &held.all());
                 }
@@ -2447,7 +2450,7 @@ impl Memory {
                     return Ok(());
                 }
                 let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
-                Ok(node.step(place.grid(1, threads).spin(NODE_SPIN), &ordered, &picks, &mut room, out)?)
+                Ok(node.step(place.grid(1, threads).spin(NODE_SPIN), ordered, &picks, &mut room, out)?)
             });
         }
         // Their sum, convolved, onto the stream: of a token, in one launch; of tokens each alone, the sums as one
