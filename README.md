@@ -173,6 +173,15 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   128 keys of a token's window, those before the ring's end and those after it apart, and one of their merges: on this
   PC, of a cycle of 8 tokens, it takes 2.0 ms where a launch of each token's took 6.4, and of 2 tokens 1.0 ms where 1.3;
   of a step of one token, its partials take 539 us where they took 587.
+- The vocabulary head of a step that wants only each token's most likely, as greedy decoding and the drafter's cycles
+  do: where the GPU holds all of the head and room beside it, the engine keeps a sketch of each row, its values as whole
+  numbers of 6 bits times a scale of the row's, and a bound of how far the sketch's product of any input is from the
+  row's, of the norms of what the sketch leaves of the row and of the row. A step bounds each row's logit by the sketch
+  and the input as two parts of whole numbers of 8 bits, whose products `dp4a` sums exactly, and the head's product then
+  reads only the tiles of 16 rows whose upper bound, capped, is not below the greatest lower bound, capped: of 12564,
+  some 14 a token of Rust code and 50 of English prose. Each token's most likely is the whole head's. On this PC, the
+  sketch's 347 MB take 415 us a token, and plain steps decode at 116.3 t/s, where with a sketch of 8 bits they did at
+  114.3 and with the whole head at 108.5.
 - Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
   model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
   the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and of

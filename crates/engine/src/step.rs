@@ -316,7 +316,8 @@ fn screened_head(
     }
     kd.sketch_input(grid([count, 1, 1], [quads.next_multiple_of(32), 1, 1]), x, g, xq, xs, q, eps)?;
     let block = grid([tiles, 1, 1], [16, 2, 8]);
-    kd.screen(block, &sketch.q, &sketch.s, &sketch.e, &*xq, &*xs, lo, hi, rs, vocab as u32, q / 2, t32, n)?;
+    let (low, high) = (&sketch.low, &sketch.high);
+    kd.screen(block, low, high, &sketch.s, &sketch.e, &*xq, &*xs, lo, hi, rs, vocab as u32, q / 2, t32, n)?;
     k.vector.limit(grid([1, 1, 1], [1024, 1, 1]), &*lo, &*hi, &*xs, keep, t32, n, cap)?;
     let b = grid([tiles, count.div_ceil(8), 1], [4, 8, 8]);
     let xs = (count as u32 - 1) * tx + q;

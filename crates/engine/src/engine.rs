@@ -423,11 +423,11 @@ impl Engine {
         let all = ck.bf16("model.llm.unembed.weight", &[vocab, n])?;
         let (on_gpu, past) = all.split_at(rows * n);
         weights.unembed = loader.head(on_gpu)?;
-        // Where the GPU has all of the head and room for its sketch beside, of a byte a value and 8 a row, a step that
-        // wants the most likely tokens alone reads only the head's rows that the sketch's bounds leave.
-        let sketched = vocab * (n + 8);
+        // Where the GPU has all of the head and room for its sketch beside, of 6 bits a value and 8 bytes a row, a
+        // step that wants the most likely tokens alone reads only the head's rows that the sketch's bounds leave.
+        let sketched = vocab * (n * 3 / 4 + 8);
         let head = (2 * vocab * n).next_multiple_of(granule);
-        if rows == vocab && vocab >= MMA_ROWS && n <= SKETCH_COLS && n.is_multiple_of(72) && room >= head + sketched {
+        if rows == vocab && vocab >= MMA_ROWS && n <= SKETCH_COLS && n.is_multiple_of(144) && room >= head + sketched {
             weights.sketch = Some(Sketch::of(&cuda, &kernels.dense, &weights.unembed)?);
         }
         let mut head = vec![];
