@@ -44,17 +44,91 @@ pub mod kernels {
         rcp.rn.f32(y, y);
     }
 
+    /// Of round `q`, runs `8 q` to `8 q + 7` of `quads`, a multiple of 8, of token `token`'s input `x` and its weights
+    /// `g`, into `xn` and `gn`; and of each, the 4 that go at it of `x_w`, the `k`-th of run `q % runs` of 32, into
+    /// `xw` and `gw`, with `into` 1 where there are such; of a round past the runs, none.
+    #[allow(clippy::too_many_arguments)]
+    fn fetch(
+        x: u64,
+        g: u64,
+        token: u32,
+        quads: u32,
+        runs: u32,
+        q: u32,
+        xn: [f32; 32],
+        gn: [f32; 32],
+        xw: [f32; 32],
+        gw: [f32; 32],
+        into: [u32; 8],
+    ) {
+        let (first, k, from, run, e): (u32, u32, u32, u32, u32);
+        let past: pred;
+        let (at, at_g): (u64, u64);
+        for r in 0..8 {
+            mov.u32(into[r], 0);
+            for u in 0..4 {
+                mov.f32(xn[4 * r + u], 0.0);
+                mov.f32(gn[4 * r + u], 1.0);
+                mov.f32(xw[4 * r + u], 0.0);
+                mov.f32(gw[4 * r + u], 1.0);
+            }
+        }
+        setp.ge.u32(past, q, quads);
+        if past {
+            bra(fetched);
+        }
+        mad.lo.u32(first, q, 8, 8);
+        setp.gt.u32(past, first, quads);
+        if past {
+            bra(fetched);
+        }
+        for r in 0..8 {
+            let (to, wider, fits): (pred, pred, pred);
+            mad.lo.u32(run, q, 8, r as u32);
+            mad.lo.u32(e, token, quads, run);
+            mad.wide.u32(at, e, 16, x);
+            mad.wide.u32(at_g, run, 16, g);
+            ld.global.nc.v4.f32((xn[4 * r], xn[4 * r + 1], xn[4 * r + 2], xn[4 * r + 3]), [at]);
+            ld.global.nc.v4.f32((gn[4 * r], gn[4 * r + 1], gn[4 * r + 2], gn[4 * r + 3]), [at_g]);
+            div.u32(k, run, runs);
+            rem.u32(from, run, runs);
+            setp.lt.u32(to, k, 8);
+            setp.lt.u32(wider, from, quads);
+            if !to {
+                bra(sourced);
+            }
+            if !wider {
+                bra(sourced);
+            }
+            mad.lo.u32(from, from, 8, k);
+            setp.lt.u32(fits, from, quads);
+            if !fits {
+                bra(sourced);
+            }
+            mov.u32(into[r], 1);
+            mad.wide.u32(at_g, from, 16, g);
+            ld.global.nc.v4.f32((gw[4 * r], gw[4 * r + 1], gw[4 * r + 2], gw[4 * r + 3]), [at_g]);
+            mad.lo.u32(from, token, quads, from);
+            mad.wide.u32(at, from, 16, x);
+            ld.global.nc.v4.f32((xw[4 * r], xw[4 * r + 1], xw[4 * r + 2], xw[4 * r + 3]), [at]);
+            label(sourced);
+        }
+        label(fetched);
+    }
+
     /// The 8 experts of token `ctaid.y` of `tokens`, by a block of 128, a thread an expert: those of the largest
     /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
     /// and their sigmoids over the 8's sum, times `scale`, into `wts`. Each into `ids_h` and `wts_h` too, and the
-    /// token's input to the experts, `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, or `x` itself
-    /// where `normed` is not 0, into `x_n`; into `x_h` too, memory that the host reads, where one of the 8 has no slot
-    /// of `table` `[128]`, `u32::MAX`, for the experts that the CPUs have. And into `x_w` again, its runs of 4 in the
-    /// order that [`nvfp4`]'s gate and up read: the first 4 of each run of 32 in turn, then the second 4 of each, and on
-    /// to the eighth.
+    /// token's input to the experts, `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, a multiple of
+    /// 8, or `x` itself where `normed` is not 0, into `x_n`; into `x_h` too, memory that the host reads, where one of
+    /// the 8 has no slot of `table` `[128]`, `u32::MAX`, for the experts that the CPUs have. And into `x_w` again, its
+    /// runs of 4 in the order that [`nvfp4`]'s gate and up read: the first 4 of each run of 32 in turn, then the second
+    /// 4 of each, and on to the eighth.
     ///
-    /// A thread counts the keys before its own, and then finds the expert of its rank, 4 words of shared memory a load,
-    /// in code with no loop, so that its loads do not wait for each other; the first 8 lanes trade the 8's sigmoids.
+    /// A thread loads its expert's logit, bias and slot and its first round of runs before anything else, so that it
+    /// waits for them all at once. It counts the keys before its own, and then finds the expert of its rank, 4 words of
+    /// shared memory a load, in code with no loop, so that its loads do not wait for each other; the first 8 lanes
+    /// trade the 8's sigmoids.
     pub extern "ptx-kernel" fn route(
         logits: *const f32,
         bias: *const f32,
@@ -87,10 +161,36 @@ pub mod kernels {
         if past {
             ret();
         }
-        // The token's input normed, its squares summed 4 values at a time, `ntid.x` apart, as `rms_norm` sums them;
-        // then runs of 4 floats, each thread's `tid.x` and every `ntid.x` after.
-        let (q, size, runs, k, from, n, i): (u32, u32, u32, u32, u32, u32, u32);
-        let (run, gs): ([f32; 4], [f32; 4]);
+        // What the thread loads, first, so that it waits for all at once: its expert's logit, bias and slot, and its
+        // first round of runs of the input, below.
+        let slot: u32;
+        setp.lt.u32(inside, t, 128);
+        mov.f32(l, 0.0);
+        mov.f32(b, f32::NEG_INFINITY);
+        mov.u32(slot, 0);
+        mad.lo.u32(e, token, 128, t);
+        mad.wide.u32(at, e, 4, logits);
+        if inside {
+            ld.global.nc.f32(l, [at]);
+        }
+        mad.wide.u32(at, t, 4, bias);
+        if inside {
+            ld.global.nc.f32(b, [at]);
+        }
+        mad.wide.u32(at, t, 4, held);
+        if inside {
+            ld.global.nc.u32(slot, [at]);
+        }
+        let (xn, gn, xw, gw): ([f32; 32], [f32; 32], [f32; 32], [f32; 32]);
+        let (into, runs, q): ([u32; 8], u32, u32);
+        shr.b32(runs, quads, 3);
+        mov.u32(q, t);
+        fetch(x, g, token, quads, runs, q, xn, gn, xw, gw, into);
+        // The token's input normed, its squares summed 4 values at a time, `ntid.x` apart, as `rms_norm` sums them,
+        // 16 a round, whose loads the thread makes before it takes any; then runs of 4 floats, 8 a round, `8 q` to
+        // `8 q + 7` of each thread's `q`, `tid.x` and every `ntid.x` after, of `quads` a multiple of 8.
+        let (size, n, i): (u32, u32, u32);
+        let run: [f32; 16];
         let (ss, f, v): (f32, f32, f32);
         mov.u32(size, ntid.x);
         shl.b32(n, quads, 2);
@@ -101,7 +201,7 @@ pub mod kernels {
         if past {
             bra(squared);
         }
-        for u in 0..4 {
+        for u in 0..16 {
             let (j, has): (u32, pred);
             mad.lo.u32(j, size, u as u32, i);
             setp.lt.u32(has, j, n);
@@ -112,10 +212,10 @@ pub mod kernels {
                 ld.global.nc.f32(run[u], [at]);
             }
         }
-        for u in 0..4 {
+        for u in 0..16 {
             fma.rn.f32(ss, run[u], run[u], ss);
         }
-        mad.lo.u32(i, size, 4, i);
+        mad.lo.u32(i, size, 16, i);
         bra(squaring);
         label(squared);
         warp_sum(ss);
@@ -142,18 +242,6 @@ pub mod kernels {
         setp.eq.u32(raw, normed, 0);
         if !raw {
             mov.f32(f, 1.0);
-        }
-        setp.lt.u32(inside, t, 128);
-        mov.f32(l, 0.0);
-        mov.f32(b, f32::NEG_INFINITY);
-        mad.lo.u32(e, token, 128, t);
-        mad.wide.u32(at, e, 4, logits);
-        if inside {
-            ld.global.nc.f32(l, [at]);
-        }
-        mad.wide.u32(at, t, 4, bias);
-        if inside {
-            ld.global.nc.f32(b, [at]);
         }
         sigmoid(sig, l);
         add.rn.f32(key, sig, b);
@@ -189,7 +277,7 @@ pub mod kernels {
         add.u32(rank, rank, ranks[2]);
         add.u32(rank, rank, ranks[3]);
         // And whether the thread's expert is one of the 8 and has no slot of `held`.
-        let (slot, flag, mask, fb): (u32, u32, u32, u32);
+        let (flag, mask, fb): (u32, u32, u32);
         let away: pred;
         let flags: shared<[u32; 128], 16>;
         mov.u32(fb, flags);
@@ -198,8 +286,6 @@ pub mod kernels {
             bra(ranked);
         }
         st.shared.u32([mine + 1024], rank);
-        mad.wide.u32(at, t, 4, held);
-        ld.global.nc.u32(slot, [at]);
         setp.eq.u32(away, slot, 0xFFFF_FFFF);
         setp.lt.and.u32(away, rank, 8, away);
         selp.u32(flag, 1, 0, away);
@@ -253,67 +339,46 @@ pub mod kernels {
             }
         }
         setp.ne.u32(away, mask, 0);
-        shr.b32(runs, quads, 3);
-        mov.u32(q, t);
+        // Each round's runs as the thread fetched them: normed, into `x_n`, `x_h` and `x_w`; and the next round's.
         label(copying);
+        let first: u32;
         setp.ge.u32(past, q, quads);
         if past {
             bra(copied);
         }
-        mad.lo.u32(e, token, quads, q);
-        mad.wide.u32(at, e, 16, x);
-        ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
-        mad.wide.u32(at, q, 16, g);
-        for u in 0..4 {
-            mov.f32(gs[u], 1.0);
-        }
-        if raw {
-            ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at]);
-        }
-        for u in 0..4 {
-            mul.rn.f32(run[u], run[u], f);
-            mul.rn.f32(run[u], run[u], gs[u]);
-        }
-        mad.wide.u32(at, e, 16, x_n);
-        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
-        mad.wide.u32(at, e, 16, x_h);
-        if away {
-            st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
-        }
-        // The 4 that go at `q` of `x_w`: the `k`-th of run `q % runs` of 32.
-        div.u32(k, q, runs);
-        rem.u32(from, q, runs);
-        setp.ge.u32(past, k, 8);
+        mad.lo.u32(first, q, 8, 8);
+        setp.gt.u32(past, first, quads);
         if past {
-            bra(placed);
+            bra(copied);
         }
-        setp.ge.u32(past, from, quads);
-        if past {
-            bra(placed);
+        for r in 0..8 {
+            let (at_n, at_h, at_w): (u64, u64, u64);
+            let (run, placed): (u32, pred);
+            // The weights where the input is not normed already, 1 where it is.
+            for u in 0..4 {
+                selp.f32(gn[4 * r + u], gn[4 * r + u], 1.0, raw);
+                selp.f32(gw[4 * r + u], gw[4 * r + u], 1.0, raw);
+                mul.rn.f32(xn[4 * r + u], xn[4 * r + u], f);
+                mul.rn.f32(xn[4 * r + u], xn[4 * r + u], gn[4 * r + u]);
+                mul.rn.f32(xw[4 * r + u], xw[4 * r + u], f);
+                mul.rn.f32(xw[4 * r + u], xw[4 * r + u], gw[4 * r + u]);
+            }
+            mad.lo.u32(run, q, 8, r as u32);
+            mad.lo.u32(e, token, quads, run);
+            mad.wide.u32(at_n, e, 16, x_n);
+            mad.wide.u32(at_h, e, 16, x_h);
+            mad.wide.u32(at_w, e, 16, x_w);
+            setp.ne.u32(placed, into[r], 0);
+            st.global.v4.f32([at_n], (xn[4 * r], xn[4 * r + 1], xn[4 * r + 2], xn[4 * r + 3]));
+            if away {
+                st.global.v4.f32([at_h], (xn[4 * r], xn[4 * r + 1], xn[4 * r + 2], xn[4 * r + 3]));
+            }
+            if placed {
+                st.global.v4.f32([at_w], (xw[4 * r], xw[4 * r + 1], xw[4 * r + 2], xw[4 * r + 3]));
+            }
         }
-        mad.lo.u32(from, from, 8, k);
-        setp.ge.u32(past, from, quads);
-        if past {
-            bra(placed);
-        }
-        mad.wide.u32(at, from, 16, g);
-        for u in 0..4 {
-            mov.f32(gs[u], 1.0);
-        }
-        if raw {
-            ld.global.nc.v4.f32((gs[0], gs[1], gs[2], gs[3]), [at]);
-        }
-        mad.lo.u32(from, token, quads, from);
-        mad.wide.u32(at, from, 16, x);
-        ld.global.nc.v4.f32((run[0], run[1], run[2], run[3]), [at]);
-        for u in 0..4 {
-            mul.rn.f32(run[u], run[u], f);
-            mul.rn.f32(run[u], run[u], gs[u]);
-        }
-        mad.wide.u32(at, e, 16, x_w);
-        st.global.v4.f32([at], (run[0], run[1], run[2], run[3]));
-        label(placed);
         add.u32(q, q, size);
+        fetch(x, g, token, quads, runs, q, xn, gn, xw, gw, into);
         bra(copying);
         label(copied);
     }
@@ -2947,6 +3012,115 @@ mod tests {
                     Format::Mxfp8 => sc8[m].read().unwrap(),
                 };
                 assert_eq!(got[..want_scales.len()], want_scales, "{format:?} scales of matrix {m}");
+            }
+        }
+    }
+
+    /// `route` of 3 tokens, each with 2 of its 8 experts in no slot but the second's, of inputs of 256, 2304 and 4608
+    /// values, the last of two rounds of a block's runs, raw and normed: the 8 of the greatest keys in order, their
+    /// weights, and the input normed to within 2e-6 of an f64's; `x_w` its runs of 4 in their order, and `x_h` it,
+    /// where one of the 8 has no slot, bit for bit; and the host's copies the same. It runs where a GPU is.
+    #[test]
+    fn route_picks_the_8_and_lays_the_input_out_for_the_experts() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernels are not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let mut s = 7u64;
+        let mut unit = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        };
+        let (tokens, scale, eps) = (3usize, 2.5f32, 1e-6f32);
+        for n in [256usize, 2304, 4608] {
+            for normed in [0u32, 1] {
+                let (quads, runs) = (n / 4, n / 32);
+                let logits: Vec<f32> = (0..tokens * 128).map(|_| 4.0 * unit()).collect();
+                let bias: Vec<f32> = (0..128).map(|_| 0.1 * unit()).collect();
+                let x: Vec<f32> = (0..tokens * n).map(|_| 3.0 * unit()).collect();
+                let g: Vec<f32> = (0..n).map(|_| 1.0 + 0.5 * unit()).collect();
+                let sigmoid = |v: f32| 1.0 / (1.0 + (-f64::from(v)).exp());
+                let keys = |t: usize| -> Vec<usize> {
+                    let mut e: Vec<usize> = (0..128).collect();
+                    let key = |i: usize| sigmoid(logits[t * 128 + i]) + f64::from(bias[i]);
+                    e.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
+                    e.truncate(8);
+                    e
+                };
+                let chosen: Vec<Vec<usize>> = (0..tokens).map(keys).collect();
+                // The second token's 8 all have slots; the others have two of theirs in none.
+                let mut held: Vec<u32> = (0..128).collect();
+                for t in [0, 2] {
+                    for &e in &chosen[t][3..5] {
+                        held[e] = u32::MAX;
+                    }
+                }
+                for &e in &chosen[1] {
+                    held[e] = e as u32;
+                }
+                let (lb, bb, hb) =
+                    (cuda.upload(&logits).unwrap(), cuda.upload(&bias).unwrap(), cuda.upload(&held).unwrap());
+                let (xb, gb) = (cuda.upload(&x).unwrap(), cuda.upload(&g).unwrap());
+                let mut ids = cuda.alloc::<u32>(tokens * 8).unwrap();
+                let mut wts = cuda.alloc::<f32>(tokens * 8).unwrap();
+                let (mut ids_h, mut wts_h) =
+                    (cuda.alloc::<u32>(tokens * 8).unwrap(), cuda.alloc::<f32>(tokens * 8).unwrap());
+                let none = vec![f32::NAN; tokens * n];
+                let mut x_n = cuda.upload(&none).unwrap();
+                let (mut x_h, mut x_w) = (cuda.upload(&none).unwrap(), cuda.upload(&none).unwrap());
+                let grid = Grid { blocks: [1, tokens as u32, 1], threads: [128, 1, 1], shared: 0 };
+                let (t32, q32) = (tokens as u32, quads as u32);
+                k.route(
+                    grid, &lb, &bb, &hb, &xb, &gb, &mut ids, &mut wts, &mut x_n, &mut x_h, &mut x_w, &mut ids_h,
+                    &mut wts_h, t32, q32, scale, eps, normed,
+                )
+                .unwrap();
+                let (ids, wts) = (ids.read().unwrap(), wts.read().unwrap());
+                let (x_n, x_h, x_w) = (x_n.read().unwrap(), x_h.read().unwrap(), x_w.read().unwrap());
+                assert_eq!(ids_h.read().unwrap(), ids, "{n} values, normed {normed}");
+                assert_eq!(wts_h.read().unwrap(), wts, "{n} values, normed {normed}");
+                for t in 0..tokens {
+                    let of = &ids[t * 8..t * 8 + 8];
+                    assert_eq!(of.iter().map(|&e| e as usize).collect::<Vec<_>>(), chosen[t], "token {t} of {n}");
+                    let total: f64 = chosen[t].iter().map(|&e| sigmoid(logits[t * 128 + e])).sum();
+                    for (j, &e) in chosen[t].iter().enumerate() {
+                        let want = sigmoid(logits[t * 128 + e]) / total * f64::from(scale);
+                        assert!((f64::from(wts[t * 8 + j]) - want).abs() < 1e-5 * want, "token {t}, expert {j}");
+                    }
+                    let row = &x[t * n..(t + 1) * n];
+                    let rms = (row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / n as f64
+                        + f64::from(eps))
+                    .sqrt();
+                    let most = row.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs())) * 1.5 / rms;
+                    for i in 0..n {
+                        let want = match normed {
+                            0 => f64::from(row[i]) / rms * f64::from(g[i]),
+                            _ => f64::from(row[i]),
+                        };
+                        let got = f64::from(x_n[t * n + i]);
+                        assert!((got - want).abs() <= 2e-6 * most.max(1.0), "token {t}, value {i}: {got} {want}");
+                    }
+                    for q in 0..quads {
+                        let from = (q % runs) * 8 + q / runs;
+                        let (w, v) = (&x_w[(t * quads + q) * 4..][..4], &x_n[(t * quads + from) * 4..][..4]);
+                        assert_eq!(
+                            w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            v.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "token {t}, run {q}"
+                        );
+                    }
+                    let away = t != 1;
+                    for i in 0..n {
+                        let (h, v) = (x_h[t * n + i], x_n[t * n + i]);
+                        match away {
+                            true => assert_eq!(h.to_bits(), v.to_bits(), "token {t}, value {i}"),
+                            false => assert!(h.is_nan(), "token {t}, value {i}: {h}"),
+                        }
+                    }
+                }
             }
         }
     }
