@@ -269,7 +269,7 @@ fn places<const N: usize>() -> Result<Places> {
             false => node.spare().or(Some(cpu)),
         }
     });
-    let e = kernite_graph_engine::Engine::on(nodes, kernite_cpu::SPIN).map_err(text)?;
+    let e = kernite_graph_engine::Engine::on(nodes, crate::step::NODE_SPIN).map_err(text)?;
     if let Some(cpu) = spare {
         kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ()).map_err(text)?;
     }

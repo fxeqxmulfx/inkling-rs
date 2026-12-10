@@ -165,10 +165,10 @@ fn norms(tokens: usize) -> Grid {
     grid([1, 1, tokens], [1024, 1, 1])
 }
 
-/// How long a node's threads spin for the next launch before they sleep: longer than a token takes, since a token
-/// misses the GPU's cache at some visits only, and a thread woken from its sleep, once its core has gone idle, costs
-/// the visit about 100 us.
-const NODE_SPIN: Duration = Duration::from_millis(30);
+/// How long a node's threads spin for the next launch, and its place's thread for the next call, before they sleep:
+/// longer than a token takes, since a token misses the GPU's cache at some visits only, and a thread woken from its
+/// sleep, once its core has gone idle, costs the visit about 100 us.
+pub(crate) const NODE_SPIN: Duration = Duration::from_millis(30);
 
 /// The tokens of a product of tokens each alone, as [`gemv`](ik_gpu::dense::kernels) takes them: how many, and in
 /// floats how far apart their inputs are in `x` and in `x2`, and their products in `y`.
