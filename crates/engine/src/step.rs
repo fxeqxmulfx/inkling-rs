@@ -454,8 +454,8 @@ pub struct Memory {
     prelude: Mem<Buffer<f32>>,
     bank: Mem<Buffer<f32>>,
     /// The mixes of the attention's inputs, `[3][t][n]`; the inputs after their controllers, `[4][t][n]`, the experts'
-    /// last; a controller's normed pairs, `[t][2n]`, and their gates, `[t][64]`; the messages of the pass before,
-    /// `[4][t][n]`.
+    /// last; a controller's normed pairs, `[t][2n]`, and their gates, `[t][64]`, or the 3 controllers' of tokens each
+    /// alone, `[t][3][64]`; the messages of the pass before, `[4][t][n]`.
     ins: Mem<Buffer<f32>>,
     ctl: Mem<Buffer<f32>>,
     both: Mem<Buffer<f32>>,
@@ -835,7 +835,7 @@ impl Memory {
             (&mut self.ins, 3 * b * n),
             (&mut self.ctl, 4 * b * n),
             (&mut self.both, b * 2 * n),
-            (&mut self.gates, b.max(3) * GATES),
+            (&mut self.gates, b.max(3 * b.min(ALONE)) * GATES),
             (&mut self.msgs, 4 * b * n),
             (&mut self.normed, 3 * b * n),
             (&mut self.qproj, (b * qrows).max(b.min(ALONE) * qkv)),
@@ -1444,13 +1444,13 @@ impl Memory {
                     Input::Ins(row) => Cur::Ins(row),
                     _ => Cur::Stack(v.x),
                 });
-                // Of a token, the three at once, where their inputs are one, or one row after another.
+                // Of tokens each alone, the three at once, where their inputs are one, or one row after another.
                 let step = match curs {
                     [a, b, c] if a == b && b == c => Some(0),
                     [Cur::Ins(a), Cur::Ins(b), Cur::Ins(c)] if b == a + 1 && c == b + 1 => Some(1),
                     _ => None,
                 };
-                match step.filter(|_| t == 1) {
+                match step.filter(|_| alone) {
                     Some(step) => m.control(g, given, gpu, ip, 0..3, curs[0], step, (t, alone)),
                     None => {
                         for (c, &cur) in curs.iter().enumerate() {
@@ -2568,9 +2568,9 @@ impl Memory {
     }
 
     /// Controllers `cs` of layer `ip`'s visit, of each of `t` tokens: each of its input and its message, into its row of
-    /// `ctl`. The input of the first is at `at`, and of each after it `step` rows on, 0 or 1; more than one are of a
-    /// token, `t` 1, in one launch of the gates' products and one of the controllers. Tokens `alone` have each token's
-    /// gates as a token's, the token along x.
+    /// `ctl`. The input of the first is at `at`, and of each after it `step` rows on, 0 or 1; more than one are of
+    /// tokens `alone`, in one launch of the gates' products and one of the controllers. Tokens `alone` have each
+    /// token's gates as a token's, the token along x.
     #[allow(clippy::too_many_arguments)]
     fn control(
         &mut self,
@@ -2647,22 +2647,19 @@ impl Memory {
             });
         }
         let (k, w) = (given.kernels.clone(), given.weights.clone());
-        let (rows, src) = (t.max(count), cur(&m.stack, &m.ins, &m.ffn, tn, at, ins));
         let access = (
-            src,
+            cur(&m.stack, &m.ins, &m.ffn, tn, at, ins),
             m.msgs.part(first * tn..(first + count) * tn),
-            m.gates.part(..rows * GATES),
+            m.gates.part(..t * count * GATES),
             m.ctl.part_mut(first * tn..(first + count) * tn),
         );
-        // A token's controllers along y, each its own rows of `fg`; or a batch's tokens, of one controller's.
-        let (cs, rows_fg) = match t {
-            1 => ((step * n) as u32, (fgs / 4) as u32),
-            _ => (n32, 0),
-        };
+        // The tokens along y and the controllers along z, each its own input and rows of `fg`.
+        let (c32, cs, fs) = (count as u32, (step * tn) as u32, (fgs / 4) as u32);
         gpu.call(g, access, move |(cur, msg, gates, mut out)| -> Done {
             let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
             let fg = c.fg.part(first * fgs..(first + count) * fgs).ok_or("controllers past the layer's")?;
-            Ok(k.vector.control(each(n, rows), &cur, &msg, &gates, &fg, &mut out, n32, rows as u32, cs, rows_fg)?)
+            let g = grid([n.div_ceil(256), t, count], [256, 1, 1]);
+            Ok(k.vector.control(g, &cur, &msg, &gates, &fg, &mut out, n32, t32, c32, cs, fs)?)
         });
     }
 }

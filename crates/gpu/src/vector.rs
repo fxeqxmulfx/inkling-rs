@@ -281,11 +281,12 @@ pub mod kernels {
         copysign.f32(v, v, d);
     }
 
-    /// A controller of the loop: `out = cur - tanh(f) cur + tanh(g) msg` of each of the `n` channels of each of the
-    /// `tokens`, where `f` and `g` are the channel's rows of `fg`, BF16 `[2][n][64]`, forget's then gain's, times the
-    /// token's 64 floats of `gate`, summed in order. `msg` and `out` are `[tokens][n]`, `gate` `[tokens][64]`; a token's
-    /// `cur` is `cs` floats on from the one before, and its `fg` `fgs` runs of 4 words, which make one controller of
-    /// many tokens or many controllers of one. A thread a channel of a token, the token along y.
+    /// The `count` controllers of the loop, each of the `tokens`: `out = cur - tanh(f) cur + tanh(g) msg` of each of
+    /// the `n` channels, where `f` and `g` are the channel's rows of the controller's `fg`, BF16 `[2][n][64]`, forget's
+    /// then gain's, times the token's 64 floats of `gate` for it, summed in order. `msg` and `out` are
+    /// `[count][tokens][n]`, `gate` `[tokens][count][64]`; a token's `cur` is `n` floats on from the one before, a
+    /// controller's `cs` on, and its `fg` `fgs` runs of 4 words on. A thread a channel of a token, the token along y
+    /// and the controller along z.
     #[allow(clippy::too_many_arguments)]
     pub extern "ptx-kernel" fn control(
         cur: *const f32,
@@ -295,10 +296,11 @@ pub mod kernels {
         out: *mut f32,
         n: u32,
         tokens: u32,
+        count: u32,
         cs: u32,
         fgs: u32,
     ) {
-        let (block, size, t, i, e, k, tok, row): (u32, u32, u32, u32, u32, u32, u32, u32);
+        let (block, size, t, i, e, k, tok, c, row): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
         mov.u32(block, ctaid.x);
         mov.u32(size, ntid.x);
         mov.u32(t, tid.x);
@@ -307,12 +309,17 @@ pub mod kernels {
         mov.u32(size, ntid.y);
         mov.u32(t, tid.y);
         mad.lo.u32(tok, block, size, t);
+        mov.u32(c, ctaid.z);
         let past: pred;
         setp.ge.u32(past, i, n);
         if past {
             ret();
         }
         setp.ge.u32(past, tok, tokens);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, c, count);
         if past {
             ret();
         }
@@ -324,10 +331,11 @@ pub mod kernels {
                 let (w, g): ([u32; 4], [f32; 8]);
                 mad.lo.u32(e, n, m as u32, i);
                 mad.lo.u32(e, e, 8, q as u32);
-                mad.lo.u32(e, tok, fgs, e);
+                mad.lo.u32(e, c, fgs, e);
                 mad.wide.u32(at, e, 16, fg);
                 ld.global.nc.v4.u32((w[0], w[1], w[2], w[3]), [at]);
-                mad.lo.u32(k, tok, 8, q as u32);
+                mad.lo.u32(k, tok, count, c);
+                mad.lo.u32(k, k, 8, q as u32);
                 mad.wide.u32(at_g, k, 32, gate);
                 ld.global.nc.v4.f32((g[0], g[1], g[2], g[3]), [at_g]);
                 ld.global.nc.v4.f32((g[4], g[5], g[6], g[7]), [at_g + 16]);
@@ -343,15 +351,17 @@ pub mod kernels {
             }
             tanh(sum[m]);
         }
-        let (c, v, y): (f32, f32, f32);
-        mad.lo.u32(row, tok, cs, i);
-        mad.wide.u32(at, row, 4, cur);
-        ld.global.nc.f32(c, [at]);
+        let (x, v, y): (f32, f32, f32);
         mad.lo.u32(row, tok, n, i);
+        mad.lo.u32(row, c, cs, row);
+        mad.wide.u32(at, row, 4, cur);
+        ld.global.nc.f32(x, [at]);
+        mad.lo.u32(row, c, tokens, tok);
+        mad.lo.u32(row, row, n, i);
         mad.wide.u32(at, row, 4, msg);
         ld.global.nc.f32(v, [at]);
         neg.f32(sum[0], sum[0]);
-        fma.rn.f32(y, sum[0], c, c);
+        fma.rn.f32(y, sum[0], x, x);
         fma.rn.f32(y, sum[1], v, y);
         mad.wide.u32(at, row, 4, out);
         st.global.f32([at], y);

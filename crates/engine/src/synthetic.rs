@@ -655,7 +655,7 @@ mod tests {
 
     /// Tokens each alone, in one step, give the logits that each gives decoded alone, bit for bit: after a prompt, of
     /// 8 tokens and of 3, with the experts on the GPU, and on the nodes too, of one engine, whose nodes' threads sum
-    /// as they sum each time. It runs where a GPU is.
+    /// as they sum each time, and whose batch is the least, 16. It runs where a GPU is.
     #[test]
     fn tokens_each_alone_give_the_logits_of_each_decoded() {
         if kernite_cuda::Cuda::new().is_err() {
@@ -666,8 +666,8 @@ mod tests {
         let dir = Scratch::new("alone");
         s.write(&dir.0).unwrap();
         let (prompt, tokens) = ([3, 17, 42, 3, 9, 49, 0, 21], [8, 8, 1, 2, 30, 5, 6, 7]);
-        for (nodes, slots) in [(1, None), (2, Some(40))] {
-            let options = Options { ctx: 64, nodes: Some(nodes), slots, ..Options::default() };
+        for (nodes, slots, batch) in [(1, None, None), (2, Some(40), Some(16))] {
+            let options = Options { ctx: 64, nodes: Some(nodes), slots, batch, ..Options::default() };
             let mut d = Engine::load(&dir.0, &options).unwrap();
             d.feed(&prompt, &mut |_, _| {}).unwrap();
             d.checkpoint().unwrap();
