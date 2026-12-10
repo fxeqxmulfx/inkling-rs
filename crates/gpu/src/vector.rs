@@ -116,38 +116,6 @@ pub mod kernels {
         label(done);
     }
 
-    /// The weights of a mix of `S` states, into `c`: each state's score `(x . q) rs / sqrt(n)` from its sums `ss[j] = x
-    /// . x` and `dq[j] = x . q`, `rs` the inverse of the state's rms, then the softmax of the scores, times `rs`.
-    fn mix_weights<const S: usize>(c: [f32; S], ss: [f32; S], dq: [f32; S], n: u32) {
-        let (nf, root, best, sum, e): (f32, f32, f32, f32, f32);
-        cvt.rn.f32.u32(nf, n);
-        sqrt.rn.f32(root, nf);
-        let rs: [f32; S];
-        for j in 0..S {
-            div.rn.f32(rs[j], ss[j], nf);
-            add.rn.f32(rs[j], rs[j], 1e-6);
-            sqrt.rn.f32(rs[j], rs[j]);
-            rcp.rn.f32(rs[j], rs[j]);
-            mul.rn.f32(c[j], dq[j], rs[j]);
-            div.rn.f32(c[j], c[j], root);
-        }
-        mov.f32(best, c[0]);
-        for j in 1..S {
-            max.f32(best, best, c[j]);
-        }
-        mov.f32(sum, 0.0);
-        for j in 0..S {
-            sub.rn.f32(e, c[j], best);
-            mul.rn.f32(e, e, 1.442_695);
-            ex2.approx.f32(c[j], e);
-            add.rn.f32(sum, sum, c[j]);
-        }
-        for j in 0..S {
-            div.rn.f32(c[j], c[j], sum);
-            mul.rn.f32(c[j], c[j], rs[j]);
-        }
-    }
-
     /// `out`, the mix of the `S` states of `stack` by query `ctaid.y` of `q`, for token `ctaid.z` of `tokens`: state
     /// `j` of the token is row `j * tokens + ctaid.z` of `stack`, the query's output row `ctaid.y * tokens + ctaid.z`
     /// of `out`, of `quads` runs of 4 floats each. A thread takes runs `tid.x` and every `ntid.x` after, of a block of
@@ -223,23 +191,66 @@ pub mod kernels {
         }
         label(stored);
         bar.sync(0);
-        for j in 0..S {
-            mov.f32(ss[j], 0.0);
-            mov.f32(dq[j], 0.0);
-            for k in 0..16 {
-                let has: pred;
-                setp.lt.u32(has, 32 * k as u32, s);
-                if has {
-                    ld.shared.f32(v, [base + 4096 * j + 128 * k]);
-                    add.rn.f32(ss[j], ss[j], v);
-                    ld.shared.f32(v, [base + 4096 * j + 2048 + 128 * k]);
-                    add.rn.f32(dq[j], dq[j], v);
-                }
+        // Lane `l` of each warp adds up sum `l`, of the 2 S, in order: `x . x` of state `j` at `2 j` and `x . q` at
+        // `2 j + 1`; and lane `j` the weight of state `j`, each step as one thread did all: the score `(x . q) rs /
+        // sqrt(n)`, `rs` the inverse of the state's rms, then the softmax of the scores, times `rs`. A lane past the
+        // sums adds none, and one past the states works out the last's.
+        let (lane, l, from, src, n): (u32, u32, u32, u32, u32);
+        let (tot, mine_ss, mine_dq, nf, root): (f32, f32, f32, f32, f32);
+        let (rs, cj, best, sum, ej): (f32, f32, f32, f32, f32);
+        let got: [f32; S];
+        and.b32(lane, t, 31);
+        mov.f32(tot, 0.0);
+        setp.ge.u32(past, lane, 2 * S as u32);
+        if past {
+            bra(added);
+        }
+        mad.lo.u32(from, lane, 2048, base);
+        for k in 0..16 {
+            let has: pred;
+            setp.lt.u32(has, 32 * k as u32, s);
+            if has {
+                ld.shared.f32(v, [from + 128 * k]);
+                add.rn.f32(tot, tot, v);
             }
         }
-        let n: u32;
+        label(added);
+        min.u32(l, lane, S as u32 - 1);
+        shl.b32(src, l, 1);
+        shfl.sync.idx.b32(mine_ss, tot, src, 31, 0xffffffff);
+        add.u32(src, src, 1);
+        shfl.sync.idx.b32(mine_dq, tot, src, 31, 0xffffffff);
         shl.b32(n, quads, 2);
-        mix_weights::<S>(c, ss, dq, n);
+        cvt.rn.f32.u32(nf, n);
+        sqrt.rn.f32(root, nf);
+        div.rn.f32(rs, mine_ss, nf);
+        add.rn.f32(rs, rs, 1e-6);
+        sqrt.rn.f32(rs, rs);
+        rcp.rn.f32(rs, rs);
+        mul.rn.f32(cj, mine_dq, rs);
+        div.rn.f32(cj, cj, root);
+        for j in 0..S {
+            shfl.sync.idx.b32(got[j], cj, j as u32, 31, 0xffffffff);
+        }
+        mov.f32(best, got[0]);
+        for j in 1..S {
+            max.f32(best, best, got[j]);
+        }
+        sub.rn.f32(ej, cj, best);
+        mul.rn.f32(ej, ej, 1.442_695);
+        ex2.approx.f32(ej, ej);
+        for j in 0..S {
+            shfl.sync.idx.b32(got[j], ej, j as u32, 31, 0xffffffff);
+        }
+        mov.f32(sum, 0.0);
+        for j in 0..S {
+            add.rn.f32(sum, sum, got[j]);
+        }
+        div.rn.f32(cj, ej, sum);
+        mul.rn.f32(cj, cj, rs);
+        for j in 0..S {
+            shfl.sync.idx.b32(c[j], cj, j as u32, 31, 0xffffffff);
+        }
         mov.u32(i, t);
         label(mixed);
         setp.ge.u32(past, i, quads);
