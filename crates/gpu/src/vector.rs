@@ -1419,6 +1419,258 @@ pub mod kernels {
         mad.wide.u32(at, token, 4, best);
         st.global.u32([at], index);
     }
+
+    /// The greatest of `v` of the warp's lanes, into `v` of each.
+    fn warp_max(v: f32) {
+        let w: f32;
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(w, v, half, 31, 0xffffffff);
+            max.f32(v, v, w);
+        }
+    }
+
+    /// `cap tanh(v / cap)`, into `v`, as [`softcap`] works it out, bit for bit.
+    fn capped(v: f32, cap: f32) {
+        div.rn.f32(v, v, cap);
+        tanh(v);
+        mul.rn.f32(v, v, cap);
+    }
+
+    /// Which tiles of 16 rows of the vocabulary head may hold the most likely token of any of `tokens` tokens, 8 at
+    /// most, of the bounds of their logits before the soft cap that [`screen`](crate::dense) gives, `lo` and `hi`
+    /// `[tokens][tiles]`: 1 into `keep[i]` where tile `i` may, 0 where it may not. Of each token, `L` is the soft cap
+    /// of the greatest of its `lo`, less `2^-10`, more than twice how far the cap's sums are from `cap tanh(v / cap)`,
+    /// less than `1e-5` of a cap of 30 where its test sweeps; a row of a tile whose `hi` capped, plus `2^-10`, is less
+    /// than `L` has a logit capped less than that of the row whose `lo` gives `L`, and so is not the most likely. A
+    /// token whose input's norm in `xs` `[tokens][4]`, the third, is not finite has `L` -inf: each tile may hold its
+    /// most likely.
+    ///
+    /// One block of whole warps, 1024 threads at most: thread `tid.x` has tiles `tid.x` and every `ntid.x`th after; the
+    /// warps' greatest meet in shared memory.
+    pub extern "ptx-kernel" fn limit(
+        lo: *const f32,
+        hi: *const f32,
+        xs: *const f32,
+        keep: *mut u32,
+        tiles: u32,
+        tokens: u32,
+        cap: f32,
+    ) {
+        let red: shared<[f32; 1024]>;
+        let (t, size, i, e, base, mine, step, at_t): (u32, u32, u32, u32, u32, u32, u32, u32);
+        let (past, fin, out): (pred, pred, pred);
+        let (v, most, norm): (f32, f32, f32);
+        let at: u64;
+        mov.u32(t, tid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(base, red);
+        mad.lo.u32(mine, t, 4, base);
+        setp.ge.u32(out, t, 1024);
+        mov.u32(step, nctaid.x);
+        mul.lo.u32(step, step, size);
+        mov.u32(e, ctaid.x);
+        mad.lo.u32(at_t, e, size, t);
+        // Of a grid of more blocks, each block's `L` of its own tiles' greatest, which keeps more tiles.
+        let limits: [f32; 8];
+        for k in 0..8 {
+            mov.f32(limits[k], f32::NEG_INFINITY);
+        }
+        for k in 0..8 {
+            setp.ge.u32(past, k as u32, tokens);
+            if past {
+                bra(limited);
+            }
+            mov.f32(most, f32::NEG_INFINITY);
+            mov.u32(i, at_t);
+            label(each_lo);
+            setp.ge.u32(past, i, tiles);
+            if past {
+                bra(lo_read);
+            }
+            mad.lo.u32(e, tiles, k as u32, i);
+            mad.wide.u32(at, e, 4, lo);
+            ld.global.nc.f32(v, [at]);
+            max.f32(most, most, v);
+            add.u32(i, i, step);
+            bra(each_lo);
+            label(lo_read);
+            warp_max(most);
+            if out {
+                bra(stored);
+            }
+            st.shared.f32([mine], most);
+            label(stored);
+            bar.sync(0);
+            mov.f32(most, f32::NEG_INFINITY);
+            for w in 0..32 {
+                let some: pred;
+                setp.lt.u32(some, 32 * w as u32, size);
+                if some {
+                    ld.shared.f32(v, [base + 128 * w as u32]);
+                    max.f32(most, most, v);
+                }
+            }
+            bar.sync(0);
+            capped(most, cap);
+            sub.rn.f32(most, most, 0.000_976_562_5);
+            mov.u32(e, k as u32);
+            mad.wide.u32(at, e, 16, xs);
+            ld.global.nc.f32(norm, [at + 8]);
+            testp.finite.f32(fin, norm);
+            if !fin {
+                mov.f32(most, f32::NEG_INFINITY);
+            }
+            mov.f32(limits[k], most);
+        }
+        label(limited);
+        // Each of the thread's tiles: 1 where a token's bound capped is not less than its `L`.
+        mov.u32(i, at_t);
+        label(each_tile);
+        setp.ge.u32(past, i, tiles);
+        if past {
+            bra(kept);
+        }
+        let (mark, below): (u32, pred);
+        mov.u32(mark, 0);
+        for k in 0..8 {
+            setp.ge.u32(past, k as u32, tokens);
+            if past {
+                bra(marked);
+            }
+            mad.lo.u32(e, tiles, k as u32, i);
+            mad.wide.u32(at, e, 4, hi);
+            ld.global.nc.f32(v, [at]);
+            capped(v, cap);
+            add.rn.f32(v, v, 0.000_976_562_5);
+            setp.lt.f32(below, v, limits[k]);
+            if !below {
+                mov.u32(mark, 1);
+            }
+        }
+        label(marked);
+        mad.wide.u32(at, i, 4, keep);
+        st.global.u32([at], mark);
+        add.u32(i, i, step);
+        bra(each_tile);
+        label(kept);
+    }
+
+    /// Of the logits of each token, the index of the greatest soft capped by `total_cmp`, the last of those equal, as
+    /// [`argmax`] gives it of the logits that [`softcap`] capped, of the rows of the tiles of 16 that `keep` marks 1,
+    /// which [`limit`] marks so that they hold the token's: of the `n` logits of token `ctaid.x` before the soft cap,
+    /// `quads` runs of 4 floats on in `y`, into `best[ctaid.x]`. The rows of a tile marked 0 are not read. A block of
+    /// whole warps, 1024 threads at most: thread `tid.x` has tiles `tid.x` and every `ntid.x`th after, and the greatest
+    /// meet as in [`argmax`].
+    pub extern "ptx-kernel" fn best(
+        y: *const f32,
+        keep: *const u32,
+        best: *mut u32,
+        tiles: u32,
+        quads: u32,
+        n: u32,
+        cap: f32,
+    ) {
+        let keys: shared<[u32; 1024]>;
+        let indices: shared<[u32; 1024]>;
+        let (t, size, i, e, k, s, key, index, token, mark, row): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
+        let (past, take, tie): (pred, pred, pred);
+        let at: u64;
+        mov.u32(token, ctaid.x);
+        mov.u32(t, tid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(key, 0x8000_0000);
+        mov.u32(index, 0);
+        mov.u32(i, t);
+        label(scanning);
+        setp.ge.u32(past, i, tiles);
+        if past {
+            bra(scanned);
+        }
+        mad.wide.u32(at, i, 4, keep);
+        ld.global.nc.u32(mark, [at]);
+        setp.eq.u32(past, mark, 0);
+        if past {
+            bra(next);
+        }
+        let vs: [f32; 16];
+        mul.lo.u32(row, i, 16);
+        mad.lo.u32(e, i, 4, 0);
+        mad.lo.u32(e, token, quads, e);
+        mad.wide.u32(at, e, 16, y);
+        for r in 0..4 {
+            ld.global.nc.v4.f32((vs[4 * r], vs[4 * r + 1], vs[4 * r + 2], vs[4 * r + 3]), [at + 16 * r as u32]);
+        }
+        for j in 0..16 {
+            // Of a row past the `n`, none.
+            add.u32(e, row, j as u32);
+            setp.lt.u32(take, e, n);
+            capped(vs[j], cap);
+            mov.b32(k, vs[j]);
+            shr.s32(s, k, 31);
+            shr.u32(s, s, 1);
+            xor.b32(k, k, s);
+            setp.ge.and.s32(take, k, key, take);
+            selp.b32(key, k, key, take);
+            selp.b32(index, e, index, take);
+        }
+        label(next);
+        add.u32(i, i, size);
+        bra(scanning);
+        label(scanned);
+        // The greater of each two lanes', and then of the warps', which each thread reads.
+        let (base_k, base_i, mine, other_k, other_i): (u32, u32, u32, u32, u32);
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(other_k, key, half, 31, 0xffffffff);
+            shfl.sync.bfly.b32(other_i, index, half, 31, 0xffffffff);
+            setp.gt.s32(take, other_k, key);
+            setp.eq.s32(tie, other_k, key);
+            setp.gt.and.u32(tie, other_i, index, tie);
+            or.pred(take, take, tie);
+            selp.b32(key, other_k, key, take);
+            selp.b32(index, other_i, index, take);
+        }
+        mov.u32(base_k, keys);
+        mov.u32(base_i, indices);
+        mad.lo.u32(mine, t, 4, base_k);
+        st.shared.u32([mine], key);
+        mad.lo.u32(mine, t, 4, base_i);
+        st.shared.u32([mine], index);
+        bar.sync(0);
+        for warp in 1..32u32 {
+            let has: pred;
+            setp.lt.u32(has, 32 * warp, size);
+            mov.u32(other_k, 0x8000_0000);
+            mov.u32(other_i, 0);
+            if has {
+                ld.shared.u32(other_k, [base_k + 128 * warp]);
+                ld.shared.u32(other_i, [base_i + 128 * warp]);
+            }
+            setp.gt.and.s32(take, other_k, key, has);
+            setp.eq.and.s32(tie, other_k, key, has);
+            setp.gt.and.u32(tie, other_i, index, tie);
+            or.pred(take, take, tie);
+            selp.b32(key, other_k, key, take);
+            selp.b32(index, other_i, index, take);
+        }
+        setp.ge.u32(past, t, 1);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, token, 4, best);
+        st.global.u32([at], index);
+    }
 }
 
 #[cfg(test)]
@@ -1463,5 +1715,26 @@ mod tests {
                 assert_eq!(best.read().unwrap()[0] as usize, want, "of {n} floats");
             }
         }
+    }
+
+    /// The soft cap that `softcap` works out is within `1e-5` of `cap tanh(v / cap)` of a cap of 30, of floats from 0
+    /// to past where `tanh` is 1 in f32, of both signs: less than half the `2^-10` by which `limit` lowers its limit
+    /// and raises each tile's bound, so that no tile it drops holds a token's most likely. It runs where a GPU is.
+    #[test]
+    fn the_soft_cap_is_near_cap_tanh() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernel is not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let cap = 30.0f32;
+        let ends: Vec<f32> = (0..1 << 20).map(|i| i as f32 * 4e-4).collect();
+        let x: Vec<f32> = ends.iter().flat_map(|&v| [v, -v, f32::from_bits(v.to_bits() + 1)]).collect();
+        let mut y = cuda.upload(&x).unwrap();
+        let blocks = [x.len().div_ceil(256) as u32, 1, 1];
+        k.softcap(Grid { blocks, threads: [256, 1, 1], shared: 0 }, &mut y, x.len() as u32, cap).unwrap();
+        let far = |(v, got): (&f32, &f32)| (f64::from(*got) - 30.0 * (f64::from(*v) / 30.0).tanh()).abs();
+        let worst = x.iter().zip(&y.read().unwrap()).map(far).fold(0.0, f64::max);
+        assert!(worst < 1e-5, "the soft cap is {worst} from cap tanh(v / cap)");
     }
 }

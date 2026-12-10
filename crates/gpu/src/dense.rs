@@ -344,8 +344,12 @@ pub mod kernels {
     /// from `third`, which are multiples of 16, with `g` `zg` runs on, of the `gs` it has: three inputs of one matrix's
     /// rows, each its own norm. Token `i`'s inputs are `i tx` runs on in `x` and `i tx2` in `x2`, and its products
     /// `i ty` floats on in `y`, of which a product's rows past `ty` are not written.
-    #[instances((8, 0), (8, 1), (8, 2), (16, 0), (16, 1), (16, 2))]
-    pub extern "ptx-kernel" fn gemv_mma<const W: usize, const P: usize>(
+    ///
+    /// Of `S = 1`, a block whose tile of rows `keep[ctaid.x]` marks 0 sums nothing and writes nothing: the first
+    /// thread loads the mark and puts it in shared memory, where each thread reads it past a barrier. `S = 0` reads
+    /// no `keep`.
+    #[instances((8, 0, 0), (8, 1, 0), (8, 2, 0), (16, 0, 0), (16, 1, 0), (16, 2, 0), (8, 1, 1))]
+    pub extern "ptx-kernel" fn gemv_mma<const W: usize, const P: usize, const S: usize>(
         w: *const u32,
         x: *const f32,
         x2: *const f32,
@@ -367,9 +371,11 @@ pub mod kernels {
         tx2: u32,
         ty: u32,
         tokens: u32,
+        keep: *const u32,
     ) {
         let sums: shared<[f32; 128 * W * (1 + P / 2)], 16>;
         let squares: shared<[f32; 256]>;
+        let marked: shared<[u32; 4], 16>;
         let (c, lane_g, warp, first, token, z, q, e, e1, row): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let past: pred;
         let at: u64;
@@ -381,6 +387,35 @@ pub mod kernels {
         mov.u32(token, ctaid.y);
         mad.lo.u32(token, token, 8, lane_g);
         mov.u32(z, ctaid.z);
+        if S == 1 {
+            let (mark, at_mark, tile): (u32, u32, u32);
+            let skip: pred;
+            let at_k: u64;
+            mov.u32(at_mark, marked);
+            mov.u32(tile, ctaid.x);
+            mad.wide.u32(at_k, tile, 4, keep);
+            setp.ge.u32(skip, c, 1);
+            if skip {
+                bra(marked_it);
+            }
+            setp.ge.u32(skip, lane_g, 1);
+            if skip {
+                bra(marked_it);
+            }
+            setp.ge.u32(skip, warp, 1);
+            if skip {
+                bra(marked_it);
+            }
+            ld.global.nc.u32(mark, [at_k]);
+            st.shared.u32([at_mark], mark);
+            label(marked_it);
+            bar.sync(0);
+            ld.shared.u32(mark, [at_mark]);
+            setp.eq.u32(skip, mark, 0);
+            if skip {
+                bra(skipped);
+            }
+        }
         // The weights, which a step reads once, leave L2 first, so that what the kernels after read again stays.
         let stream: b64;
         createpolicy.fractional.L2__evict_first.b64(stream, 1.0);
@@ -759,6 +794,508 @@ pub mod kernels {
         mad.wide.u32(at, own, 4, y);
         st.global.f32([at], total);
         label(written);
+        label(skipped);
+    }
+
+    /// The int8 sketch of each of the `rows` rows of BF16 `w`, each `quads` runs of 8 values, a multiple of 9, 288 at
+    /// most, as [`gemv_mma`] takes them of `P = 1`: the row's scale `s`, its greatest magnitude over 127; its values
+    /// over the scale, each rounded to the nearest whole number, 4 to a word of `q`, the first in the low byte; and
+    /// `e`, a bound of how far the sketch's product of any input `z` is from the row's, as a multiple of `|z|`:
+    /// `(|w - s q| + c |w|) (1 + 2^-10)`, where `c` covers the rounding of both products and of the input's parts that
+    /// [`screen`] takes. A block of a warp has a row, `ctaid.x`, of which lane `tid.x` has the 9 runs from `9 tid.x`
+    /// on, where the row has them.
+    pub extern "ptx-kernel" fn sketch(
+        w: *const u32,
+        q: *mut u32,
+        s: *mut f32,
+        e: *mut f32,
+        rows: u32,
+        quads: u32,
+        c: f32,
+    ) {
+        let (lane, row, j, i): (u32, u32, u32, u32);
+        let past: pred;
+        let at: u64;
+        mov.u32(lane, tid.x);
+        mov.u32(row, ctaid.x);
+        setp.ge.u32(past, lane, 32);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, row, rows);
+        if past {
+            ret();
+        }
+        let a: [u32; 36];
+        for m in 0..36 {
+            mov.u32(a[m], 0);
+        }
+        mad.lo.u32(j, lane, 9, 9);
+        setp.gt.u32(past, j, quads);
+        if past {
+            bra(loaded);
+        }
+        for m in 0..9 {
+            mad.lo.u32(j, lane, 9, m as u32);
+            mad.lo.u32(i, row, quads, j);
+            mad.wide.u32(at, i, 16, w);
+            ld.global.nc.v4.u32((a[4 * m], a[4 * m + 1], a[4 * m + 2], a[4 * m + 3]), [at]);
+        }
+        label(loaded);
+        // The row's values, the first of each word in its low half, and their greatest magnitude.
+        let v: [f32; 72];
+        let (most, mag, got): (f32, f32, f32);
+        mov.f32(most, 0.0);
+        for m in 0..36 {
+            let b: u32;
+            shl.b32(b, a[m], 16);
+            mov.b32(v[2 * m], b);
+            and.b32(b, a[m], 0xffff_0000);
+            mov.b32(v[2 * m + 1], b);
+            for h in 0..2 {
+                abs.f32(mag, v[2 * m + h]);
+                max.f32(most, most, mag);
+            }
+        }
+        for apart in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(got, most, apart, 31, 0xffffffff);
+            max.f32(most, most, got);
+        }
+        // The scale and its inverse, 0 of a row of 0s; each value's whole number, and the squares of the values and of
+        // what the sketch leaves of them.
+        let (scale, inv, d2, w2, r, qf): (f32, f32, f32, f32, f32, f32);
+        let zero: pred;
+        div.rn.f32(scale, most, 127.0);
+        div.rn.f32(inv, 127.0, most);
+        setp.eq.f32(zero, most, 0.0);
+        if zero {
+            mov.f32(inv, 0.0);
+        }
+        mov.f32(d2, 0.0);
+        mov.f32(w2, 0.0);
+        let words: [u32; 18];
+        for m in 0..18 {
+            mov.u32(words[m], 0);
+            for k in 0..4 {
+                let qi: s32;
+                let b: u32;
+                mul.rn.f32(qf, v[4 * m + k], inv);
+                cvt.rni.f32.f32(qf, qf);
+                min.f32(qf, qf, 127.0);
+                max.f32(qf, qf, -127.0);
+                mul.rn.f32(r, scale, qf);
+                sub.rn.f32(r, v[4 * m + k], r);
+                fma.rn.f32(d2, r, r, d2);
+                fma.rn.f32(w2, v[4 * m + k], v[4 * m + k], w2);
+                cvt.rzi.s32.f32(qi, qf);
+                mov.b32(b, qi);
+                bfi.b32(words[m], b, words[m], 8 * k as u32, 8);
+            }
+        }
+        for apart in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(got, d2, apart, 31, 0xffffffff);
+            add.rn.f32(d2, d2, got);
+            shfl.sync.bfly.b32(got, w2, apart, 31, 0xffffffff);
+            add.rn.f32(w2, w2, got);
+        }
+        let (js, is): (u32, u32);
+        let at_q: u64;
+        mad.lo.u32(js, lane, 9, 9);
+        setp.gt.u32(past, js, quads);
+        if past {
+            bra(stored);
+        }
+        for m in 0..9 {
+            mad.lo.u32(js, lane, 9, m as u32);
+            mad.lo.u32(is, row, quads, js);
+            mad.wide.u32(at_q, is, 8, q);
+            st.global.v2.u32([at_q], (words[2 * m], words[2 * m + 1]));
+        }
+        label(stored);
+        setp.ge.u32(past, lane, 1);
+        if past {
+            ret();
+        }
+        let bound: f32;
+        sqrt.rn.f32(d2, d2);
+        sqrt.rn.f32(w2, w2);
+        fma.rn.f32(bound, c, w2, d2);
+        mul.rn.f32(bound, bound, 1.000_976_6);
+        mad.wide.u32(at, row, 4, s);
+        st.global.f32([at], scale);
+        mad.wide.u32(at, row, 4, e);
+        st.global.f32([at], bound);
+    }
+
+    /// Each token's input as [`screen`] takes it, of `x` `[tokens][8 quads]`: `z = x g / sqrt(mean(x²) + eps)`, as
+    /// [`gemv_mma`] norms it of `P = 1`, in two parts of whole numbers of 8 bits, `z ~ h a + l b`, `h` the greatest
+    /// magnitude of `z` over 127, `a` `z / h` rounded to the nearest, `l = h / 254`, and `b` what `h a` leaves of `z`
+    /// over `l`, rounded so: into `xq` `[tokens][quads][2][2]`, of each run the words of `a`, then of `b`, 4 a word,
+    /// the first in the low byte; and `h`, `l` and `(1 + 2^-6) |z|` into the first 3 of `xs` `[tokens][4]`. A block a
+    /// token, `ctaid.x`, of a thread a run, 288 runs at most, which the block's whole warps cover.
+    pub extern "ptx-kernel" fn sketch_input(
+        x: *const f32,
+        g: *const f32,
+        xq: *mut u32,
+        xs: *mut f32,
+        quads: u32,
+        eps: f32,
+    ) {
+        let red: shared<[f32; 1024]>;
+        let (t, token, i, base, mine, size): (u32, u32, u32, u32, u32, u32);
+        let (past, has): (pred, pred);
+        let at: u64;
+        mov.u32(t, tid.x);
+        mov.u32(token, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(base, red);
+        mad.lo.u32(mine, t, 4, base);
+        setp.lt.u32(has, t, quads);
+        let (xv, gv, z): ([f32; 8], [f32; 8], [f32; 8]);
+        for k in 0..8 {
+            mov.f32(xv[k], 0.0);
+            mov.f32(gv[k], 0.0);
+        }
+        mad.lo.u32(i, token, quads, t);
+        mad.wide.u32(at, i, 32, x);
+        if has {
+            ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at]);
+            ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at + 16]);
+        }
+        mad.wide.u32(at, t, 32, g);
+        if has {
+            ld.global.nc.v4.f32((gv[0], gv[1], gv[2], gv[3]), [at]);
+            ld.global.nc.v4.f32((gv[4], gv[5], gv[6], gv[7]), [at + 16]);
+        }
+        // The block's sum of the squares, through shared memory, the warps' in order.
+        let (ss, got, v, sq, f): (f32, f32, f32, f32, f32);
+        mov.f32(ss, 0.0);
+        for k in 0..8 {
+            fma.rn.f32(ss, xv[k], xv[k], ss);
+        }
+        for apart in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(got, ss, apart, 31, 0xffffffff);
+            add.rn.f32(ss, ss, got);
+        }
+        setp.ge.u32(past, t, 1024);
+        if past {
+            bra(stored_ss);
+        }
+        st.shared.f32([mine], ss);
+        label(stored_ss);
+        bar.sync(0);
+        mov.f32(ss, 0.0);
+        for w in 0..32 {
+            let some: pred;
+            setp.lt.u32(some, 32 * w as u32, size);
+            if some {
+                ld.shared.f32(v, [base + 128 * w as u32]);
+                add.rn.f32(ss, ss, v);
+            }
+        }
+        bar.sync(0);
+        shl.b32(i, quads, 3);
+        cvt.rn.f32.u32(f, i);
+        div.rn.f32(sq, ss, f);
+        add.rn.f32(sq, sq, eps);
+        sqrt.rn.f32(sq, sq);
+        // `z`, its squares and its greatest magnitude, of the block through shared memory again.
+        let (zz, most, mag): (f32, f32, f32);
+        mov.f32(zz, 0.0);
+        mov.f32(most, 0.0);
+        for k in 0..8 {
+            mul.rn.f32(z[k], xv[k], gv[k]);
+            div.rn.f32(z[k], z[k], sq);
+            fma.rn.f32(zz, z[k], z[k], zz);
+            abs.f32(mag, z[k]);
+            max.f32(most, most, mag);
+        }
+        for apart in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(got, zz, apart, 31, 0xffffffff);
+            add.rn.f32(zz, zz, got);
+            shfl.sync.bfly.b32(got, most, apart, 31, 0xffffffff);
+            max.f32(most, most, got);
+        }
+        if past {
+            bra(stored_zz);
+        }
+        st.shared.f32([mine], zz);
+        label(stored_zz);
+        bar.sync(0);
+        mov.f32(zz, 0.0);
+        for w in 0..32 {
+            let some: pred;
+            setp.lt.u32(some, 32 * w as u32, size);
+            if some {
+                ld.shared.f32(v, [base + 128 * w as u32]);
+                add.rn.f32(zz, zz, v);
+            }
+        }
+        bar.sync(0);
+        if past {
+            bra(stored_most);
+        }
+        st.shared.f32([mine], most);
+        label(stored_most);
+        bar.sync(0);
+        mov.f32(most, 0.0);
+        for w in 0..32 {
+            let some: pred;
+            setp.lt.u32(some, 32 * w as u32, size);
+            if some {
+                ld.shared.f32(v, [base + 128 * w as u32]);
+                max.f32(most, most, v);
+            }
+        }
+        // The parts: `h` and its inverse, 0 where `z` is all 0, and `l` and its.
+        let (h, l, inv_h, inv_l, qf, r): (f32, f32, f32, f32, f32, f32);
+        let zero: pred;
+        div.rn.f32(h, most, 127.0);
+        div.rn.f32(l, h, 254.0);
+        div.rn.f32(inv_h, 127.0, most);
+        div.rn.f32(inv_l, 1.0, l);
+        setp.eq.f32(zero, most, 0.0);
+        if zero {
+            mov.f32(inv_h, 0.0);
+            mov.f32(inv_l, 0.0);
+        }
+        let (wa, wb): ([u32; 2], [u32; 2]);
+        for p in 0..2 {
+            mov.u32(wa[p], 0);
+            mov.u32(wb[p], 0);
+            for k in 0..4 {
+                let (qi, b): (s32, u32);
+                mul.rn.f32(qf, z[4 * p + k], inv_h);
+                cvt.rni.f32.f32(qf, qf);
+                min.f32(qf, qf, 127.0);
+                max.f32(qf, qf, -127.0);
+                cvt.rzi.s32.f32(qi, qf);
+                mov.b32(b, qi);
+                bfi.b32(wa[p], b, wa[p], 8 * k as u32, 8);
+                mul.rn.f32(r, h, qf);
+                sub.rn.f32(r, z[4 * p + k], r);
+                mul.rn.f32(qf, r, inv_l);
+                cvt.rni.f32.f32(qf, qf);
+                min.f32(qf, qf, 127.0);
+                max.f32(qf, qf, -127.0);
+                cvt.rzi.s32.f32(qi, qf);
+                mov.b32(b, qi);
+                bfi.b32(wb[p], b, wb[p], 8 * k as u32, 8);
+            }
+        }
+        setp.ge.u32(past, t, quads);
+        if past {
+            ret();
+        }
+        mad.lo.u32(i, token, quads, t);
+        mad.wide.u32(at, i, 16, xq);
+        st.global.v4.u32([at], (wa[0], wa[1], wb[0], wb[1]));
+        setp.ge.u32(past, t, 1);
+        if past {
+            ret();
+        }
+        let norm: f32;
+        sqrt.rn.f32(norm, zz);
+        mul.rn.f32(norm, norm, 1.015_625);
+        mad.wide.u32(at, token, 16, xs);
+        st.global.v4.f32([at], (h, l, norm, 0.0));
+    }
+
+    /// Of the rows of a matrix whose int8 sketch [`sketch`] gives, `q`, `s` and `e`, of `rows` rows of `chunks` runs of
+    /// 16 values, 144 at most, each token's bounds of its products with the rows below `n`, of its input as
+    /// [`sketch_input`] gives it, `xq` and `xs`: `p - E` and `p + E`, `p = s (h a.q + l b.q)` the sketch's product, the
+    /// dot products of whole numbers exact, and `E = e (1 + 2^-6) |z| (1 + 2^-10)`, which is more than how far the
+    /// row's own product is from it. Of each tile of 16 rows, `ctaid.x`, the greatest of each over its rows, into `lo`
+    /// and `hi` `[tokens][tiles]`, of 8 tokens at most; -inf of a tile of no row below `n`; `p + E` +inf of a row whose
+    /// bound is not a number, of weights that are not.
+    ///
+    /// A block is `[16][2][8]`: 16 lanes a row, `16 ctaid.x + 2 tid.z + tid.y`, of which lane `tid.x` has the row's
+    /// runs of 16 values `tid.x` and every 16th after, as the token's parts; each row's bounds meet in shared memory.
+    #[allow(clippy::too_many_arguments)]
+    pub extern "ptx-kernel" fn screen(
+        q: *const u32,
+        s: *const f32,
+        e: *const f32,
+        xq: *const u32,
+        xs: *const f32,
+        lo: *mut f32,
+        hi: *mut f32,
+        rows: u32,
+        n: u32,
+        chunks: u32,
+        tiles: u32,
+        tokens: u32,
+    ) {
+        let bounds: shared<[f32; 256], 16>;
+        let (lane, y, z, tile, row, own, ck, i, base): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let past: pred;
+        let at: u64;
+        mov.u32(lane, tid.x);
+        mov.u32(y, tid.y);
+        mov.u32(z, tid.z);
+        mov.u32(tile, ctaid.x);
+        mov.u32(base, bounds);
+        mad.lo.u32(own, z, 2, y);
+        mad.lo.u32(row, tile, 16, own);
+        // The sketch, which a step reads once, leaves L2 first.
+        let stream: b64;
+        createpolicy.fractional.L2__evict_first.b64(stream, 1.0);
+        let wq: [u32; 36];
+        for m in 0..36 {
+            mov.u32(wq[m], 0);
+        }
+        setp.ge.u32(past, lane, 16);
+        if past {
+            bra(weighed);
+        }
+        setp.ge.u32(past, own, 16);
+        if past {
+            bra(weighed);
+        }
+        setp.ge.u32(past, row, rows);
+        if past {
+            bra(weighed);
+        }
+        for m in 0..9 {
+            add.u32(ck, lane, 16 * m as u32);
+            setp.ge.u32(past, ck, chunks);
+            if past {
+                bra(weighed);
+            }
+            mad.lo.u32(i, row, chunks, ck);
+            mad.wide.u32(at, i, 16, q);
+            ld.global.nc.L2__cache_hint.v4.u32((wq[4 * m], wq[4 * m + 1], wq[4 * m + 2], wq[4 * m + 3]), [at], stream);
+        }
+        label(weighed);
+        let (scale, bound): (f32, f32);
+        mov.f32(scale, 0.0);
+        mov.f32(bound, 0.0);
+        let at_e: u64;
+        mad.wide.u32(at, row, 4, s);
+        mad.wide.u32(at_e, row, 4, e);
+        setp.ge.u32(past, row, rows);
+        if !past {
+            ld.global.nc.f32(scale, [at]);
+            ld.global.nc.f32(bound, [at_e]);
+        }
+        let none: pred;
+        setp.ge.u32(none, row, n);
+        for t in 0..8u32 {
+            setp.ge.u32(past, t, tokens);
+            if past {
+                bra(screened);
+            }
+            // The sums of the products of the row's runs and the token's two parts of them, whole numbers, exact.
+            let (sa, sb, got): (s32, s32, s32);
+            mov.s32(sa, 0);
+            mov.s32(sb, 0);
+            for m in 0..9 {
+                let (xa, xb): ([u32; 4], [u32; 4]);
+                add.u32(ck, lane, 16 * m as u32);
+                setp.ge.u32(past, ck, chunks);
+                if past {
+                    bra(parted);
+                }
+                mov.u32(i, t);
+                mad.lo.u32(i, i, chunks, ck);
+                mad.wide.u32(at, i, 32, xq);
+                ld.global.nc.v4.u32((xa[0], xa[1], xb[0], xb[1]), [at]);
+                ld.global.nc.v4.u32((xa[2], xa[3], xb[2], xb[3]), [at + 16]);
+                for u in 0..4 {
+                    dp4a.s32.s32(sa, wq[4 * m + u], xa[u], sa);
+                    dp4a.s32.s32(sb, wq[4 * m + u], xb[u], sb);
+                }
+            }
+            label(parted);
+            for apart in [8u32, 4, 2, 1] {
+                shfl.sync.bfly.b32(got, sa, apart, 31, 0xffffffff);
+                add.s32(sa, sa, got);
+                shfl.sync.bfly.b32(got, sb, apart, 31, 0xffffffff);
+                add.s32(sb, sb, got);
+            }
+            // The first lane of the row: its bounds, -inf of a row of none.
+            let (xh, xl, xn, xw, fa, fb, p, bnd, low, high): (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+            mov.u32(i, t);
+            mad.wide.u32(at, i, 16, xs);
+            ld.global.nc.v4.f32((xh, xl, xn, xw), [at]);
+            cvt.rn.f32.s32(fa, sa);
+            cvt.rn.f32.s32(fb, sb);
+            mul.rn.f32(p, xh, fa);
+            fma.rn.f32(p, xl, fb, p);
+            mul.rn.f32(p, scale, p);
+            mul.rn.f32(bnd, bound, xn);
+            mul.rn.f32(bnd, bnd, 1.000_976_6);
+            sub.rn.f32(low, p, bnd);
+            add.rn.f32(high, p, bnd);
+            // A row of a bound that is not a number, of weights that are not, may hold any logit.
+            let bad: pred;
+            testp.notanumber.f32(bad, high);
+            if bad {
+                mov.f32(high, f32::INFINITY);
+            }
+            if none {
+                mov.f32(low, f32::NEG_INFINITY);
+                mov.f32(high, f32::NEG_INFINITY);
+            }
+            setp.ge.u32(past, lane, 1);
+            if past {
+                bra(kept);
+            }
+            setp.ge.u32(past, y, 2);
+            if past {
+                bra(kept);
+            }
+            setp.ge.u32(past, z, 8);
+            if past {
+                bra(kept);
+            }
+            add.u32(i, own, 16 * t);
+            mad.lo.u32(i, i, 4, base);
+            st.shared.f32([i], low);
+            st.shared.f32([i + 512], high);
+            label(kept);
+        }
+        label(screened);
+        bar.sync(0);
+        // Thread `t` of the first 8, of each token, the tile's greatest bounds.
+        let t: u32;
+        mov.u32(t, lane);
+        setp.ge.u32(past, y, 1);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, z, 1);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, t, tokens);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, t, 8);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, tile, tiles);
+        if past {
+            ret();
+        }
+        let (low, high, v): (f32, f32, f32);
+        mov.f32(low, f32::NEG_INFINITY);
+        mov.f32(high, f32::NEG_INFINITY);
+        for r in 0..16u32 {
+            mad.lo.u32(i, t, 16, r);
+            mad.lo.u32(i, i, 4, base);
+            ld.shared.f32(v, [i]);
+            max.f32(low, low, v);
+            ld.shared.f32(v, [i + 512]);
+            max.f32(high, high, v);
+        }
+        mad.lo.u32(i, t, tiles, tile);
+        mad.wide.u32(at, i, 4, lo);
+        st.global.f32([at], low);
+        mad.wide.u32(at, i, 4, hi);
+        st.global.f32([at], high);
     }
 }
 
@@ -896,9 +1433,9 @@ mod tests {
                 let (rw, xs, n, one) = (rows as u32, n as u32 * quads, n as u32, u32::MAX);
                 macro_rules! go {
                     ($w:literal, $p:literal) => {
-                        k.gemv_mma::<$w, $p>(
+                        k.gemv_mma::<$w, $p, 0>(
                             grid, &w, x, x, &gg, &mut y, rw, quads, eps, 0, 0, xs, 0, 1, one, one, 0, quads, quads,
-                            quads, rw, n,
+                            quads, rw, n, &w,
                         )
                     };
                 }
@@ -997,11 +1534,13 @@ mod tests {
             let grid = grid(rows, tokens, products, warps);
             let (tx, zx) = (zs * q, q);
             match warps {
-                8 => k.gemv_mma::<8, 2>(
+                8 => k.gemv_mma::<8, 2, 0>(
                     grid, &w, &xg, &x2g, &gg, &mut y, rw, q, eps, zx, zx, all, all, zs, one, one, 0, q, tx, tx, ty, n,
+                    &w,
                 ),
-                _ => k.gemv_mma::<16, 2>(
+                _ => k.gemv_mma::<16, 2, 0>(
                     grid, &w, &xg, &x2g, &gg, &mut y, rw, q, eps, zx, zx, all, all, zs, one, one, 0, q, tx, tx, ty, n,
+                    &w,
                 ),
             }
             .unwrap();
@@ -1032,11 +1571,11 @@ mod tests {
             let mut y = cuda.upload(&vec![BEYOND; tokens * rows]).unwrap();
             let grid = grid(rows, tokens, 1, warps);
             match warps {
-                8 => k.gemv_mma::<8, 1>(
-                    grid, &w, &xg, &xg, &gg, &mut y, rw, q, eps, q, 0, xs, 0, 1, 16, 32, q, gs, tx, 0, rw, n,
+                8 => k.gemv_mma::<8, 1, 0>(
+                    grid, &w, &xg, &xg, &gg, &mut y, rw, q, eps, q, 0, xs, 0, 1, 16, 32, q, gs, tx, 0, rw, n, &w,
                 ),
-                _ => k.gemv_mma::<16, 1>(
-                    grid, &w, &xg, &xg, &gg, &mut y, rw, q, eps, q, 0, xs, 0, 1, 16, 32, q, gs, tx, 0, rw, n,
+                _ => k.gemv_mma::<16, 1, 0>(
+                    grid, &w, &xg, &xg, &gg, &mut y, rw, q, eps, q, 0, xs, 0, 1, 16, 32, q, gs, tx, 0, rw, n, &w,
                 ),
             }
             .unwrap();

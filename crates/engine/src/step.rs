@@ -36,7 +36,7 @@ use crate::draft::Drafter;
 use crate::engine::SURE;
 use crate::experts::{self, Bank, NONE};
 use crate::shape::{ALONE, CHUNK, EXPERT_ROWS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, T_MAX, USED};
-use crate::weights::{Dense, Layer, Rows, Weights};
+use crate::weights::{Dense, Layer, Rows, SKETCH_COLS, Sketch, Weights};
 use crate::{Result, text};
 
 pub mod far;
@@ -276,9 +276,51 @@ fn tokens_product<const P: usize>(
     }
     let b = grid([d.rows.div_ceil(16), tokens.count.div_ceil(8), 1], [4, 8, mma_warps(d.k)]);
     match mma_warps(d.k) {
-        8 => kd.gemv_mma::<8, P>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
-        _ => kd.gemv_mma::<16, P>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n)?,
+        8 => {
+            kd.gemv_mma::<8, P, 0>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n, w)?
+        }
+        _ => {
+            kd.gemv_mma::<16, P, 0>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n, w)?
+        }
     }
+    Ok(())
+}
+
+/// The screen's buffers of [`screened_head`]: each token's input in two parts and their scales, the bounds of each
+/// tile's logits, and the tiles it keeps.
+type Screen<'a, U, F> = (&'a mut U, &'a mut F, &'a mut F, &'a mut F, &'a mut U);
+
+/// The logits of the rows of the vocabulary head `d`, all of it, that may hold the most likely token of any of
+/// `tokens`, of their outputs `x` normed by its rms, `eps` and the weights `g`, as [`gemv_normed`] has them, bit for
+/// bit, before the soft cap `cap`, of a vocabulary of the first `vocab` rows: [`sketch_input`](ik_gpu::dense::kernels)
+/// parts each token's input normed into two of 8 bits, `screen` bounds each tile of 16 rows' logits by the head's
+/// `sketch`, `limit` keeps the tiles of the rows whose logits capped may be the greatest of a token's, and `gemv_mma`
+/// sums only those tiles' rows.
+#[allow(clippy::too_many_arguments)]
+fn screened_head(
+    k: &Kernels,
+    d: &Dense,
+    sketch: &Sketch,
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    (xq, xs, lo, hi, keep): Screen<impl Writes<u32>, impl Writes<f32>>,
+    y: &mut impl Writes<f32>,
+    (eps, cap, vocab): (f32, f32, usize),
+    tokens: Tokens,
+) -> Done {
+    let (quads, tiles, count) = (d.k / 8, d.rows / 16, tokens.count);
+    let ([tx, _, ty], q, n) = (tokens.params(), quads as u32, count as u32);
+    let (kd, rs, t32) = (&k.dense, d.rows as u32, tiles as u32);
+    let fits = d.rows >= MMA_ROWS && d.rows.is_multiple_of(16) && mma_warps(d.k) == 8 && d.k <= SKETCH_COLS;
+    if !fits || tokens.x != d.k || count > ALONE {
+        return Err(format!("a screen of {count} tokens of a head of {} rows of {}", d.rows, d.k).into());
+    }
+    kd.sketch_input(grid([count, 1, 1], [quads.next_multiple_of(32), 1, 1]), x, g, xq, xs, q, eps)?;
+    let block = grid([tiles, 1, 1], [16, 2, 8]);
+    kd.screen(block, &sketch.q, &sketch.s, &sketch.e, &*xq, &*xs, lo, hi, rs, vocab as u32, q / 2, t32, n)?;
+    k.vector.limit(grid([1, 1, 1], [1024, 1, 1]), &*lo, &*hi, &*xs, keep, t32, n, cap)?;
+    let b = grid([tiles, count.div_ceil(8), 1], [4, 8, 8]);
+    let xs = (count as u32 - 1) * tx + q;
+    kd.gemv_mma::<8, 1, 1>(b, &d.w, x, x, g, y, rs, q, eps, 0, 0, xs, 0, 1, ONE, ONE, 0, q, tx, tx, ty, n, &*keep)?;
     Ok(())
 }
 
@@ -516,6 +558,14 @@ pub struct Memory {
     /// The output's mixes, and the logits.
     out: Mem<Buffer<f32>>,
     logits: Mem<Buffer<f32>>,
+    /// Of a step that screens the vocabulary head by its sketch, as [`screened_head`] does: each token's input in two
+    /// parts of 8 bits, `[ALONE][n / 8][4]`, and their scales and norm, `[ALONE][4]`; each token's bounds of the logits
+    /// of each tile of 16 rows, `[ALONE][tiles]` each; and which tiles any token's most likely may be in.
+    screen_x: Mem<Buffer<u32>>,
+    screen_s: Mem<Buffer<f32>>,
+    screen_lo: Mem<Buffer<f32>>,
+    screen_hi: Mem<Buffer<f32>>,
+    keep: Mem<Buffer<u32>>,
     /// The taps of a drafter, `[targets][tokens][n]`: of a visit of `tapped`, its input, the stream as it starts; of
     /// the visits' count, the output normed. No taps where it is empty.
     taps: Mem<Buffer<f32>>,
@@ -776,6 +826,11 @@ impl Memory {
             taps: gf(g)?,
             tapped: vec![],
             logits: f(g, ALONE * hp.n_vocab_padded)?,
+            screen_x: buffer(g, cuda, ALONE * 2 * n / 4)?,
+            screen_s: f(g, ALONE * 4)?,
+            screen_lo: f(g, ALONE * hp.n_vocab_padded / 16)?,
+            screen_hi: f(g, ALONE * hp.n_vocab_padded / 16)?,
+            keep: buffer(g, cuda, hp.n_vocab_padded / 16)?,
             kv: Rc::new(kv),
             rings_k: f(g, slots * KV * 4)?,
             rings_v: f(g, slots * KV * 4)?,
@@ -1526,12 +1581,22 @@ impl Memory {
         let (k, w, cap, vocab) = (given.kernels.clone(), given.weights.clone(), hp.softcap, hp.n_vocab_padded);
         let (rows, nodes, heads) = (given.weights.unembed.rows, given.head.len(), if alone { t } else { 1 });
         let nothing = |want: &[u32]| want.first() == Some(&(Want::Nothing as u32));
-        let access = (m.want.part(..), m.out.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
-        gpu.call(g, access, move |(want, x, mut y)| -> Done {
+        let best = |want: &[u32]| want.first() == Some(&(Want::Best as u32));
+        let (screens, words) = (rows == vocab && given.weights.sketch.is_some(), hp.n_vocab);
+        let (x, y) = (m.out.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
+        let screen = (m.screen_x.part_mut(..), m.screen_s.part_mut(..), m.screen_lo.part_mut(..));
+        let access = (m.want.part(..), x, y, screen, m.screen_hi.part_mut(..), m.keep.part_mut(..));
+        gpu.call(g, access, move |(want, x, mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| -> Done {
             if nothing(want) || w.unembed.rows == 0 {
                 return Ok(());
             }
-            gemv_normed(&k, &w.unembed, &x, &w.out_norm, &mut y, eps, Tokens::of(heads, n, rows))?;
+            let tokens = Tokens::of(heads, n, rows);
+            if let Some(sketch) = w.sketch.as_ref().filter(|_| screens && best(want)) {
+                let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
+                let numbers = (eps, cap, words);
+                return screened_head(&k, &w.unembed, sketch, (&x, &w.out_norm), screen, &mut y, numbers, tokens);
+            }
+            gemv_normed(&k, &w.unembed, &x, &w.out_norm, &mut y, eps, tokens)?;
             if rows < vocab {
                 return Ok(());
             }
@@ -1575,15 +1640,20 @@ impl Memory {
                 Ok(k.vector.softcap(each(vocab, 1), &mut y, vocab as u32, cap)?)
             });
         }
-        // Of a step that wants the most likely token alone, its index, and not the logits; of each token's.
+        // Of a step that wants the most likely token alone, its index, and not the logits; of each token's: of the
+        // tiles of rows that the screen keeps, where it screens.
         let (k, padded, vocab) = (given.kernels.clone(), hp.n_vocab_padded, hp.n_vocab);
-        let access = (m.want.part(..), m.logits.part(..heads * padded), m.best_host.part_mut(..heads));
-        gpu.call(g, access, move |(want, logits, mut best)| -> Done {
-            if want.first() != Some(&(Want::Best as u32)) {
+        let access = (m.want.part(..), m.logits.part(..heads * padded), m.keep.part(..), m.best_host.part_mut(..heads));
+        gpu.call(g, access, move |(want, logits, keep, mut most)| -> Done {
+            if !best(want) {
                 return Ok(());
             }
-            let block = grid([heads, 1, 1], [1024, 1, 1]);
-            Ok(k.vector.argmax(block, &logits, (padded / 4) as u32, vocab as u32, &mut best)?)
+            let (block, quads) = (grid([heads, 1, 1], [1024, 1, 1]), (padded / 4) as u32);
+            if screens {
+                let tiles = (padded / 16) as u32;
+                return Ok(k.vector.best(block, &logits, &keep, &mut most, tiles, quads, vocab as u32, cap)?);
+            }
+            Ok(k.vector.argmax(block, &logits, quads, vocab as u32, &mut most)?)
         });
         let c = given.cuda.clone();
         let access = (m.want.part(..), m.logits.part(..heads * padded), m.logits_host.part_mut(..heads * padded));
@@ -2670,6 +2740,99 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The screened vocabulary head gives each token the most likely token of the full head's logits soft capped, as
+    /// `argmax` gives it, bit for bit: of 8 tokens, 3 and 1; of inputs at random, of one of the head's rows, which a
+    /// later row has again, of the last of the vocabulary, of 0s and of a NaN; and of the norm's weights near 1 and
+    /// 200 times those, whose logits are past the cap, many equal there. Each tile's bounds hold its rows' logits; and
+    /// of a token whose input is a row's, of weights near 1, the screen keeps a few tiles. It runs where a GPU is.
+    #[test]
+    fn the_screened_head_gives_the_most_likely_token_of_the_full_head() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernels are not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let (rows, vocab, n, cap, eps) = (4096, 3990, 2304, 30.0f32, 1e-5f32);
+        let tiles = rows / 16;
+        let mut seed = 7u64;
+        let mut u = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        };
+        let mut values: Vec<u16> = (0..rows * n).map(|_| ((0.05 * u()).to_bits() >> 16) as u16).collect();
+        let (twin, again) = (2900, 3100);
+        values.copy_within(twin * n..(twin + 1) * n, again * n);
+        let words: Vec<u32> = values.chunks(2).map(|p| u32::from(p[0]) | u32::from(p[1]) << 16).collect();
+        let head = Dense { w: cuda.upload(&words).unwrap(), rows, k: n, parts: std::iter::once(0..rows).collect() };
+        let sketch = Sketch::of(&cuda, &k.dense, &head).unwrap();
+        let near: Vec<f32> = (0..n).map(|_| 1.0 + 0.5 * u()).collect();
+        let value = |r: usize, j: usize| f32::from_bits(u32::from(values[r * n + j]) << 16);
+        enum Input {
+            Random,
+            Row(usize),
+            Zero,
+            Nan,
+        }
+        use Input::*;
+        let cases = [
+            vec![Random, Row(twin), Random, Zero, Random, Row(17), Nan, Random],
+            vec![Row(vocab - 1), Random, Row(again)],
+            vec![Row(1234)],
+            vec![Random],
+        ];
+        for (times, case) in [1.0, 200.0].into_iter().flat_map(|t| cases.iter().map(move |c| (t, c))) {
+            let count = case.len();
+            let g: Vec<f32> = near.iter().map(|g| times * g).collect();
+            let x: Vec<f32> = case
+                .iter()
+                .flat_map(|input| -> Vec<f32> {
+                    match *input {
+                        Random => (0..n).map(|_| u()).collect(),
+                        Row(r) => (0..n).map(|j| value(r, j) / g[j]).collect(),
+                        Zero => vec![0.0; n],
+                        Nan => (0..n).map(|j| if j == 5 { f32::NAN } else { 1.0 }).collect(),
+                    }
+                })
+                .collect();
+            let (x, g) = (cuda.upload(&x).unwrap(), cuda.upload(&g).unwrap());
+            let tokens = Tokens::of(count, n, rows);
+            let (mut y, mut most) = (cuda.alloc::<f32>(count * rows).unwrap(), cuda.alloc::<u32>(count).unwrap());
+            gemv_normed(&k, &head, &x, &g, &mut y, eps, tokens).unwrap();
+            let logits = y.read().unwrap();
+            k.vector.softcap(each(count * rows, 1), &mut y, (count * rows) as u32, cap).unwrap();
+            let block = grid([count, 1, 1], [1024, 1, 1]);
+            k.vector.argmax(block, &y, (rows / 4) as u32, vocab as u32, &mut most).unwrap();
+            let want = most.read().unwrap();
+            let (mut xq, mut xs) = (cuda.alloc::<u32>(ALONE * n / 2).unwrap(), cuda.alloc::<f32>(ALONE * 4).unwrap());
+            let (mut lo, mut hi) =
+                (cuda.alloc::<f32>(ALONE * tiles).unwrap(), cuda.alloc::<f32>(ALONE * tiles).unwrap());
+            let (mut keep, mut y) = (cuda.alloc::<u32>(tiles).unwrap(), cuda.alloc::<f32>(count * rows).unwrap());
+            let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
+            screened_head(&k, &head, &sketch, (&x, &g), screen, &mut y, (eps, cap, vocab), tokens).unwrap();
+            let (t32, q32, v32) = (tiles as u32, (rows / 4) as u32, vocab as u32);
+            k.vector.best(block, &y, &keep, &mut most, t32, q32, v32, cap).unwrap();
+            assert_eq!(most.read().unwrap(), want, "{count} tokens, the norm's weights {times} times");
+            let (lo, hi, kept) = (lo.read().unwrap(), hi.read().unwrap(), keep.read().unwrap());
+            for (t, input) in case.iter().enumerate().filter(|(_, input)| !matches!(input, Nan)) {
+                for i in 0..vocab.div_ceil(16) {
+                    let of = &logits[t * rows + 16 * i..(t * rows + 16 * (i + 1)).min(t * rows + vocab)];
+                    let greatest = of.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+                    let (low, high) = (lo[t * tiles + i], hi[t * tiles + i]);
+                    assert!(
+                        low <= greatest && of.iter().all(|&v| v <= high),
+                        "token {t}, tile {i}: {low} {high} {of:?}"
+                    );
+                }
+                if let (1, Row(r)) = (count, input)
+                    && times < 2.0
+                {
+                    let of = kept.iter().filter(|&&k| k != 0).count();
+                    assert!(of < tiles / 16 && kept[r / 16] != 0, "{of} tiles of {tiles} kept of row {r}");
+                }
+            }
+        }
+    }
 
     /// The states that each mix of a step takes, as the reference's streams have them, by names: of the attention's
     /// inputs, of the messages of the pass before, and of the experts' input, at each visit; and the output's.

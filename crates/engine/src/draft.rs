@@ -209,11 +209,11 @@ fn gemv<const P: usize>(
         let blocks = [rows.div_ceil(16), tokens.div_ceil(8), products].map(|n| n as u32);
         let grid = Grid { blocks, threads: [4, 8, mma_warps(cols) as u32], shared: 0 };
         return match mma_warps(cols) {
-            8 => d.gemv_mma::<8, P>(
-                grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n,
+            8 => d.gemv_mma::<8, P, 0>(
+                grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n, w,
             ),
-            _ => d.gemv_mma::<16, P>(
-                grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n,
+            _ => d.gemv_mma::<16, P, 0>(
+                grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n, w,
             ),
         }
         .map_err(text);
