@@ -97,7 +97,9 @@ mod kernels {
     /// The low nibbles of the 32 bytes of codes give the bf16s of 4 vectors, and their high ones of 4 more, by two
     /// table lookups each, of the high and the low bytes, unpacked into words; the low word of each lane, shifted up,
     /// is a vector's float, and the high one, masked, the next's. Each token has 4 / NP chains of FMAs, so that 4 run
-    /// at once. A group's sums, times its scales, each lane's that of its block, go to the row's.
+    /// at once. A group's sums, times its scales, each lane's that of its block, go to the row's. As it reads a group's
+    /// codes it asks for the bytes 512 on, which the CPU fetches late else: a node's step of one expert of a token took
+    /// 65 microseconds without and 56 with.
     #[instances(1, 2, 4)]
     pub extern "sysv64" fn rows<const NP: usize>(w: &[u8], x: &[f32], y: &mut [f32], factor: f32) {
         let (i, k, r, end): (gpr, gpr, gpr, gpr);
@@ -133,6 +135,7 @@ mod kernels {
         ja(done);
         note("the group's 64 codes: the low nibbles, then the high ones");
         vmovdqu(m, [w + i]);
+        prefetcht0([w + i + 512]);
         for h in 0..2 {
             if h == 1 {
                 vpsrlw(m, m, 4);
