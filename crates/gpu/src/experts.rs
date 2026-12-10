@@ -118,10 +118,11 @@ pub mod kernels {
 
     /// The 8 experts of token `ctaid.y` of `tokens`, by a block of 128, a thread an expert: those of the largest
     /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
-    /// and their sigmoids over the 8's sum, times `scale`, into `wts`. Each into `ids_h` and `wts_h` too, and the
-    /// token's input to the experts, `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, a multiple of
-    /// 8, or `x` itself where `normed` is not 0, into `x_n`; into `x_h` too, memory that the host reads, where one of
-    /// the 8 has no slot of `table` `[128]`, `u32::MAX`, for the experts that the CPUs have. And into `x_w` again, its
+    /// their sigmoids over the 8's sum, times `scale`, into `wts`; and their slots of `held` `[128]`, `u32::MAX` of one
+    /// that has none, into `places`. The first two into `ids_h` and `wts_h` too, and the token's input to the experts,
+    /// `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, a multiple of 8, or `x` itself where
+    /// `normed` is not 0, into `x_n`; into `x_h` too, memory that the host reads, where one of the 8 has no slot, for
+    /// the experts that the CPUs have. And into `x_w` again, its
     /// runs of 4 in the order that [`nvfp4`]'s gate and up read: the first 4 of each run of 32 in turn, then the second
     /// 4 of each, and on to the eighth.
     ///
@@ -137,6 +138,7 @@ pub mod kernels {
         g: *const f32,
         ids: *mut u32,
         wts: *mut f32,
+        places: *mut u32,
         x_n: *mut f32,
         x_h: *mut f32,
         x_w: *mut f32,
@@ -148,8 +150,8 @@ pub mod kernels {
         eps: f32,
         normed: u32,
     ) {
-        // Keys at 0, sigmoids at 512, ranks at 1024; and each thread's sum of squares.
-        let words: shared<[u32; 384], 16>;
+        // Keys at 0, sigmoids at 512, ranks at 1024, slots at 1536; and each thread's sum of squares.
+        let words: shared<[u32; 512], 16>;
         let squares: shared<[f32; 128]>;
         let (t, token, e, rank, id, base, mine): (u32, u32, u32, u32, u32, u32, u32);
         let (l, b, sig, key, s, sum, got): (f32, f32, f32, f32, f32, f32, f32);
@@ -286,6 +288,7 @@ pub mod kernels {
             bra(ranked);
         }
         st.shared.u32([mine + 1024], rank);
+        st.shared.u32([mine + 1536], slot);
         setp.eq.u32(away, slot, 0xFFFF_FFFF);
         setp.lt.and.u32(away, rank, 8, away);
         selp.u32(flag, 1, 0, away);
@@ -293,17 +296,21 @@ pub mod kernels {
         st.shared.u32([e], flag);
         label(ranked);
         bar.sync(0);
-        // The expert of the thread's rank, and its sigmoid.
+        // The expert of the thread's rank, its sigmoid and its slot.
+        let place: u32;
         mov.u32(id, 0);
         mov.f32(s, 0.0);
+        mov.u32(place, 0xFFFF_FFFF);
         for j in 0..32 {
-            let (ranked, sigs): ([u32; 4], [f32; 4]);
+            let (ranked, sigs, slots): ([u32; 4], [f32; 4], [u32; 4]);
             ld.shared.v4.u32((ranked[0], ranked[1], ranked[2], ranked[3]), [base + 1024 + 16 * j as u32]);
             ld.shared.v4.f32((sigs[0], sigs[1], sigs[2], sigs[3]), [base + 512 + 16 * j as u32]);
+            ld.shared.v4.u32((slots[0], slots[1], slots[2], slots[3]), [base + 1536 + 16 * j as u32]);
             for u in 0..4 {
                 setp.eq.u32(more, ranked[u], t);
                 selp.u32(id, (4 * j + u) as u32, id, more);
                 selp.f32(s, sigs[u], s, more);
+                selp.u32(place, slots[u], place, more);
             }
         }
         // The 8's sum, which lanes 0 to 7 have, each its rank's.
@@ -325,6 +332,8 @@ pub mod kernels {
         st.global.u32([at], id);
         mad.wide.u32(at, e, 4, wts);
         st.global.f32([at], s);
+        mad.wide.u32(at, e, 4, places);
+        st.global.u32([at], place);
         mad.wide.u32(at, e, 4, ids_h);
         st.global.u32([at], id);
         mad.wide.u32(at, e, 4, wts_h);
@@ -445,17 +454,18 @@ pub mod kernels {
         mul.rn.f32(s1, s1, 1.329_228e36);
     }
 
-    /// The products of the token's experts that the cache holds, in NVFP4: expert `ids[k]`, of the 8, where `table`
-    /// gives it a slot below `slots`, times its input, the `quads` runs of 32 floats at run `k * xstride` of `x`; with
-    /// `UP` its gate and up rows, interleaved, into the SITU of each pair, else its rows: into row `k` of `y` `[8][.]`.
-    /// With `UP` the input is in the order of [`route`]'s `x_w`, so that the 8 lanes that read 4 floats each of 8 runs
-    /// at once read 128 bytes in a row.
+    /// The products of the token's experts that the cache holds, in NVFP4: expert `ids[k]`, of the 8, where its slot,
+    /// `places[k]` as [`route`] writes it, is below `slots`, times its input, the `quads` runs of 32 floats at run
+    /// `k * xstride` of `x`; with `UP` its gate and up rows, interleaved, into the SITU of each pair, else its rows:
+    /// into row `k` of `y` `[8][.]`. With `UP` the input is in the order of [`route`]'s `x_w`, so that the 8 lanes that
+    /// read 4 floats each of 8 runs at once read 128 bytes in a row.
     /// `factors` `[128]` are the layer's experts' factors. A block is `[8][4][warps]` and the grid `[tokens][8][blocks]`:
     /// block `(t, k, b)` is block `b` of token `t`'s expert `k`, so that the tokens' blocks of a block of rows run
     /// together, and of an expert that two tokens have, the second reads the rows from L2. A warp has 8 rows. Row `k`
     /// of `y` is the `outs` of the expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1. Token
-    /// `t` has its 8 experts 8 on in `ids`, its input `tx` runs of 4 floats on in `x` with `UP` and of 32 else, and its
-    /// `y` `8 outs` floats on, each as one token's.
+    /// `t` has its 8 experts and their slots 8 on in `ids` and `places`, its input `tx` runs of 4 floats on in `x` with
+    /// `UP` and of 32 else, and its `y` `8 outs` floats on, each as one token's. A thread loads its expert's slot and
+    /// index at once, and the codes once it has the slot, beside the expert's factor.
     ///
     /// A thread loads the codes and scales of 3 runs before it uses any, and only the bytes of its own rows, past L1,
     /// which keeps the input. With `UP`, thread `(x, y)` has rows `2y` and `2y + 1`, the gate and up rows of the warp's
@@ -468,7 +478,7 @@ pub mod kernels {
         scales: *const u16,
         factors: *const f32,
         ids: *const u32,
-        table: *const u32,
+        places: *const u32,
         x: *const f32,
         y: *mut f32,
         rows: u32,
@@ -541,15 +551,15 @@ pub mod kernels {
             bra(summed);
         }
         mad.lo.u32(e, token, 8, k);
+        mad.wide.u32(at, e, 4, places);
+        ld.global.nc.u32(slot, [at]);
         mad.wide.u32(at, e, 4, ids);
         ld.global.nc.u32(id, [at]);
-        setp.ge.u32(past, id, 128);
+        setp.ge.u32(past, slot, slots);
         if past {
             bra(summed);
         }
-        mad.wide.u32(at, id, 4, table);
-        ld.global.nc.u32(slot, [at]);
-        setp.ge.u32(past, slot, slots);
+        setp.ge.u32(past, id, 128);
         if past {
             bra(summed);
         }
@@ -780,20 +790,19 @@ pub mod kernels {
         fma.rn.f32(part, f1, b, part);
     }
 
-    /// The products of the token's experts that the cache holds, in MXFP8, as [`nvfp4`] has them: expert `ids[k]`,
-    /// where `table` gives it a slot below `slots`, times its input, the `runs` runs of 32 floats at run `k * xstride`
-    /// of `x`, each the run of 32 codes of a scale's; with `UP` its gate and up rows, interleaved, into the SITU of
-    /// each pair, else its rows: into row `k` of `y` `[8][.]`. `factors` `[128]` are the layer's experts' factors. A
-    /// block is `[16][2][warps]` and the grid `[tokens][8][blocks]`: block `(t, k, b)` is block `b` of token `t`'s
-    /// expert `k`, and a warp has 8 rows, which the 16 threads along x share. Row `k` of `y` is the `outs` of the
-    /// expert's `blocks` blocks: `rows` where `UP` is 0, `rows / 2` where it is 1. Token `t` has its 8 experts 8 on in
-    /// `ids`, its input `tx` runs of 32 floats on in `x`, and its `y` `8 outs` floats on, each as one token's.
+    /// The products of the token's experts that the cache holds, in MXFP8, as [`nvfp4`] has them: the expert of slot
+    /// `places[k]`, of the 8, where it is below `slots`, times its input, the `runs` runs of 32 floats at run
+    /// `k * xstride` of `x`, each the run of 32 codes of a scale's; with `UP` its gate and up rows, interleaved, into
+    /// the SITU of each pair, else its rows: into row `k` of `y` `[8][.]`. A block is `[16][2][warps]` and the grid
+    /// `[tokens][8][blocks]`: block `(t, k, b)` is block `b` of token `t`'s expert `k`, and a warp has 8 rows, which
+    /// the 16 threads along x share. Row `k` of `y` is the `outs` of the expert's `blocks` blocks: `rows` where `UP` is
+    /// 0, `rows / 2` where it is 1. Token `t` has its 8 experts' slots 8 on in `places`, its input `tx` runs of 32
+    /// floats on in `x`, and its `y` `8 outs` floats on, each as one token's.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn mxfp8<const UP: usize>(
         codes: *const u32,
         scales: *const u8,
-        ids: *const u32,
-        table: *const u32,
+        places: *const u32,
         x: *const f32,
         y: *mut f32,
         rows: u32,
@@ -806,8 +815,7 @@ pub mod kernels {
         lb: f32,
         tx: u32,
     ) {
-        let (sub, grp, warp, size, base, k, b, id, slot, ok, q, e, row, xe): (
-            u32,
+        let (sub, grp, warp, size, base, k, b, slot, ok, q, e, row, xe): (
             u32,
             u32,
             u32,
@@ -863,13 +871,7 @@ pub mod kernels {
             bra(summed);
         }
         mad.lo.u32(e, token, 8, k);
-        mad.wide.u32(at, e, 4, ids);
-        ld.global.nc.u32(id, [at]);
-        setp.ge.u32(past, id, 128);
-        if past {
-            bra(summed);
-        }
-        mad.wide.u32(at, id, 4, table);
+        mad.wide.u32(at, e, 4, places);
         ld.global.nc.u32(slot, [at]);
         setp.ge.u32(past, slot, slots);
         if past {
@@ -1037,16 +1039,15 @@ pub mod kernels {
 
     /// The end of the experts of a token: the sum of the `PARTS` rows of `cpu` `[PARTS][n]`, the parts of the experts'
     /// outputs that the CPU's NUMA nodes worked out, each times its weight, plus row `k` of `y` `[8][n]` times `wts[k]`
-    /// for each `k` whose expert `ids[k]` `table` gives a slot below `slots`; then its short convolution with its ring
-    /// and weights, each `[n][4]`, `(w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale`, added to `x`. The output joins the ring.
-    /// A thread a channel. Where the GPU has each of the 8 experts, the nodes worked out none, and their parts, which
-    /// are in the host's memory, are 0: the kernel does not wait for them.
+    /// for each `k` whose expert's slot, `places[k]` as [`route`] writes it, is below `slots`; then its short
+    /// convolution with its ring and weights, each `[n][4]`, `(w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale`, added to `x`.
+    /// The output joins the ring. A thread a channel. Where the GPU has each of the 8 experts, the nodes worked out
+    /// none, and their parts, which are in the host's memory, are 0: the kernel does not wait for them.
     #[instances(1, 2, 4, 8)]
     pub extern "ptx-kernel" fn moe_res<const PARTS: usize>(
         y: *const f32,
         wts: *const f32,
-        ids: *const u32,
-        table: *const u32,
+        places: *const u32,
         cpu: *const f32,
         w: *const f32,
         ring: *mut f32,
@@ -1055,7 +1056,7 @@ pub mod kernels {
         slots: u32,
         scale: f32,
     ) {
-        let (block, size, t, i, e, id, slot, k): (u32, u32, u32, u32, u32, u32, u32, u32);
+        let (block, size, t, i, e, slot, k): (u32, u32, u32, u32, u32, u32, u32);
         mov.u32(block, ctaid.x);
         mov.u32(size, ntid.x);
         mov.u32(t, tid.x);
@@ -1066,22 +1067,16 @@ pub mod kernels {
             ret();
         }
         let (a, v, wt, c, old, z): (f32, f32, f32, f32, f32, f32);
-        let (named, held, absent, missed): (pred, pred, pred, pred);
+        let (held, absent, missed): (pred, pred, pred);
         let at: u64;
         mov.f32(a, 0.0);
         setp.ne.u32(missed, 0, 0);
         for j in 0..8 {
             mov.u32(k, j as u32);
-            mad.wide.u32(at, k, 4, ids);
-            ld.global.nc.u32(id, [at]);
-            setp.lt.u32(named, id, 128);
-            mov.u32(slot, 0xffff_ffff);
-            mad.wide.u32(at, id, 4, table);
-            if named {
-                ld.global.nc.u32(slot, [at]);
-            }
+            mad.wide.u32(at, k, 4, places);
+            ld.global.nc.u32(slot, [at]);
             setp.lt.u32(held, slot, slots);
-            setp.ge.and.u32(absent, slot, slots, named);
+            setp.ge.u32(absent, slot, slots);
             or.pred(missed, missed, absent);
             mov.f32(v, 0.0);
             mad.lo.u32(e, k, n, i);
@@ -3018,8 +3013,8 @@ mod tests {
 
     /// `route` of 3 tokens, each with 2 of its 8 experts in no slot but the second's, of inputs of 256, 2304 and 4608
     /// values, the last of two rounds of a block's runs, raw and normed: the 8 of the greatest keys in order, their
-    /// weights, and the input normed to within 2e-6 of an f64's; `x_w` its runs of 4 in their order, and `x_h` it,
-    /// where one of the 8 has no slot, bit for bit; and the host's copies the same. It runs where a GPU is.
+    /// weights and slots, and the input normed to within 2e-6 of an f64's; `x_w` its runs of 4 in their order, and
+    /// `x_h` it, where one of the 8 has no slot, bit for bit; and the host's copies the same. It runs where a GPU is.
     #[test]
     fn route_picks_the_8_and_lays_the_input_out_for_the_experts() {
         let Ok(cuda) = Cuda::new() else {
@@ -3066,6 +3061,7 @@ mod tests {
                 let (xb, gb) = (cuda.upload(&x).unwrap(), cuda.upload(&g).unwrap());
                 let mut ids = cuda.alloc::<u32>(tokens * 8).unwrap();
                 let mut wts = cuda.alloc::<f32>(tokens * 8).unwrap();
+                let mut places = cuda.alloc::<u32>(tokens * 8).unwrap();
                 let (mut ids_h, mut wts_h) =
                     (cuda.alloc::<u32>(tokens * 8).unwrap(), cuda.alloc::<f32>(tokens * 8).unwrap());
                 let none = vec![f32::NAN; tokens * n];
@@ -3074,11 +3070,30 @@ mod tests {
                 let grid = Grid { blocks: [1, tokens as u32, 1], threads: [128, 1, 1], shared: 0 };
                 let (t32, q32) = (tokens as u32, quads as u32);
                 k.route(
-                    grid, &lb, &bb, &hb, &xb, &gb, &mut ids, &mut wts, &mut x_n, &mut x_h, &mut x_w, &mut ids_h,
-                    &mut wts_h, t32, q32, scale, eps, normed,
+                    grid,
+                    &lb,
+                    &bb,
+                    &hb,
+                    &xb,
+                    &gb,
+                    &mut ids,
+                    &mut wts,
+                    &mut places,
+                    &mut x_n,
+                    &mut x_h,
+                    &mut x_w,
+                    &mut ids_h,
+                    &mut wts_h,
+                    t32,
+                    q32,
+                    scale,
+                    eps,
+                    normed,
                 )
                 .unwrap();
                 let (ids, wts) = (ids.read().unwrap(), wts.read().unwrap());
+                let slots: Vec<u32> = ids.iter().map(|&e| held[e as usize]).collect();
+                assert_eq!(places.read().unwrap(), slots, "{n} values, normed {normed}");
                 let (x_n, x_h, x_w) = (x_n.read().unwrap(), x_h.read().unwrap(), x_w.read().unwrap());
                 assert_eq!(ids_h.read().unwrap(), ids, "{n} values, normed {normed}");
                 assert_eq!(wts_h.read().unwrap(), wts, "{n} values, normed {normed}");

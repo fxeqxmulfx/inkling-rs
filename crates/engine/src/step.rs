@@ -527,9 +527,9 @@ pub struct Memory {
     partials: usize,
     att: Mem<Buffer<f32>>,
     a: Mem<Buffer<f32>>,
-    /// The experts' input, mixed and normed, the router's logits, the experts and their weights, `[t][8]`, and the
-    /// cache's experts' activations and outputs: of a token, `[8][nff]` and `[8][n]`, and of a batch, of its pairs'
-    /// rows.
+    /// The experts' input, mixed and normed, the router's logits, the experts, their weights and their slots of the
+    /// cache, `[t][8]`, and the cache's experts' activations and outputs: of a token, `[8][nff]` and `[8][n]`, and of a
+    /// batch, of its pairs' rows.
     ffn: Mem<Buffer<f32>>,
     xn: Mem<Buffer<f32>>,
     /// The experts' input again, in the order that the NVFP4 gate and up of a token read.
@@ -537,6 +537,7 @@ pub struct Memory {
     logits_r: Mem<Buffer<f32>>,
     ids: Mem<Buffer<u32>>,
     wts: Mem<Buffer<f32>>,
+    places: Mem<Buffer<u32>>,
     act: Mem<Buffer<f32>>,
     y: Mem<Buffer<f32>>,
     /// The rows a batch's experts multiply, where the GPU multiplies them in FP4: their two terms of NVFP4, codes,
@@ -812,6 +813,7 @@ impl Memory {
             logits_r: gf(g)?,
             ids: gu(g)?,
             wts: gf(g)?,
+            places: gu(g)?,
             act: gf(g)?,
             y: gf(g)?,
             terms: (gu(g)?, gu(g)?, gf(g)?),
@@ -921,6 +923,7 @@ impl Memory {
         }
         let words = [
             (&mut self.ids, b * USED),
+            (&mut self.places, b * USED),
             (&mut self.terms.0, values / 4),
             (&mut self.terms.1, values / 32),
             (&mut self.items, 2 * most_items(b)),
@@ -2201,28 +2204,29 @@ impl Memory {
         let (k, w, scale, e) = (given.kernels.clone(), given.weights.clone(), hp.w_scale, hp.n_expert);
         let cached = given.cached.clone();
         // The experts and their weights, on the GPU and for the nodes, with the input.
-        let (used, outs) = (m.ids.part_mut(..t * USED), m.wts.part_mut(..t * USED));
+        let (used, outs) = (m.ids.part_mut(..t * USED), (m.wts.part_mut(..t * USED), m.places.part_mut(..t * USED)));
         let host = (m.xn_host.part_mut(..tn), m.ids_host.part_mut(..t * USED), m.wts_host.part_mut(..t * USED));
         let (inputs, normed) = ((src, m.normed.part_mut(..tn), m.xn.part_mut(..tn)), m.logits_r.part_mut(..t * e));
         let access = ((inputs, normed, used, outs), (m.xw.part_mut(..tn), host));
-        gpu.call(g, access, move |(((x, mut normed, mut xn), mut logits, mut ids, mut wts), (mut xw, host))| -> Done {
-            let (l, (mut xh, mut ih, mut wh), c) = (&w.layers[ip], host, cached[ip].borrow());
+        gpu.call(g, access, move |(((x, mut normed, mut xn), mut logits, mut ids, outs), (mut xw, host))| -> Done {
+            let ((mut wts, mut slots), (l, (mut xh, mut ih, mut wh), c)) =
+                (outs, (&w.layers[ip], host, cached[ip].borrow()));
             let (norm, bias, table) = (&l.ffn_norm, &l.router_bias, &c.table);
             let (g, quads) = (grid([1, t, 1], [128, 1, 1]), (n / 4) as u32);
             match alone {
                 true => {
                     gemv_normed(&k, &l.router, &x, norm, &mut logits, eps, Tokens::of(t, n, e))?;
                     k.experts.route(
-                        g, &logits, bias, table, &x, norm, &mut ids, &mut wts, &mut xn, &mut xh, &mut xw, &mut ih,
-                        &mut wh, t32, quads, scale, eps, 0,
+                        g, &logits, bias, table, &x, norm, &mut ids, &mut wts, &mut slots, &mut xn, &mut xh, &mut xw,
+                        &mut ih, &mut wh, t32, quads, scale, eps, 0,
                     )?
                 }
                 false => {
                     k.vector.rms_norm(norms(t), &x, norm, &mut normed, n32, t32, n32, eps)?;
                     product(&k, &l.router, &normed, &mut logits, t)?;
                     k.experts.route(
-                        g, &logits, bias, table, &normed, norm, &mut ids, &mut wts, &mut xn, &mut xh, &mut xw, &mut ih,
-                        &mut wh, t32, quads, scale, eps, 1,
+                        g, &logits, bias, table, &normed, norm, &mut ids, &mut wts, &mut slots, &mut xn, &mut xh,
+                        &mut xw, &mut ih, &mut wh, t32, quads, scale, eps, 1,
                     )?
                 }
             }
@@ -2390,8 +2394,8 @@ impl Memory {
         let slots = given.cached[ip].borrow().slots;
         if slots > 0 {
             let (k, e) = (given.kernels.clone(), given.cached.clone());
-            let access = (m.ids.part(..t * USED), (m.xn.part(..tn), m.xw.part(..tn)), m.act.part_mut(..));
-            gpu.call(g, access, move |(ids, (x, xw), mut act)| -> Done {
+            let access = ((m.ids.part(..t * USED), m.places.part(..t * USED)), (m.xn.part(..tn), m.xw.part(..tn)));
+            gpu.call(g, (access, m.act.part_mut(..)), move |(((ids, places), (x, xw)), mut act)| -> Done {
                 let c = e[ip].borrow();
                 let (rows, blocks) = (2 * nff, 2 * nff / EXPERT_ROWS);
                 let g = |threads| grid([t, USED, blocks], threads);
@@ -2405,7 +2409,7 @@ impl Memory {
                         scales,
                         &c.factors[0],
                         &ids,
-                        &c.table,
+                        &places,
                         &xw,
                         &mut act,
                         rows,
@@ -2422,8 +2426,7 @@ impl Memory {
                         g(MXFP8_THREADS),
                         codes,
                         scales,
-                        &ids,
-                        &c.table,
+                        &places,
                         &x,
                         &mut act,
                         rows,
@@ -2440,8 +2443,8 @@ impl Memory {
                 Ok(())
             });
             let (k, e) = (given.kernels.clone(), given.cached.clone());
-            let access = (m.ids.part(..t * USED), m.act.part(..), m.y.part_mut(..));
-            gpu.call(g, access, move |(ids, act, mut y)| -> Done {
+            let access = ((m.ids.part(..t * USED), m.places.part(..t * USED)), m.act.part(..), m.y.part_mut(..));
+            gpu.call(g, access, move |((ids, places), act, mut y)| -> Done {
                 let c = e[ip].borrow();
                 let blocks = n / EXPERT_ROWS;
                 let g = |threads| grid([t, USED, blocks], threads);
@@ -2455,7 +2458,7 @@ impl Memory {
                         scales,
                         &c.factors[1],
                         &ids,
-                        &c.table,
+                        &places,
                         &act,
                         &mut y,
                         rows,
@@ -2472,8 +2475,7 @@ impl Memory {
                         g(MXFP8_THREADS),
                         codes,
                         scales,
-                        &ids,
-                        &c.table,
+                        &places,
                         &act,
                         &mut y,
                         rows,
@@ -2547,26 +2549,18 @@ impl Memory {
             return;
         }
         let access = (
-            (m.y.part(..), m.wts.part(..USED), m.ids.part(..USED), m.parts.part(..nodes * n)),
+            (m.y.part(..), m.wts.part(..USED), m.places.part(..USED), m.parts.part(..nodes * n)),
             (m.rings_n.part_mut(ring..ring + n * 4), m.stack.part_mut(x * n..(x + 1) * n)),
         );
-        gpu.call(g, access, move |((y, wts, ids, parts), (mut ring, mut x))| -> Done {
+        gpu.call(g, access, move |((y, wts, places, parts), (mut ring, mut x))| -> Done {
             let (c, conv) = (e[ip].borrow(), &w.layers[ip].ffn_conv);
             let (g, slots) = (each(n, 1), c.slots as u32);
             let ex = &k.experts;
             match nodes {
-                1 => {
-                    ex.moe_res::<1>(g, &y, &wts, &ids, &c.table, &parts, conv, &mut ring, &mut x, n32, slots, pscale)?
-                }
-                2 => {
-                    ex.moe_res::<2>(g, &y, &wts, &ids, &c.table, &parts, conv, &mut ring, &mut x, n32, slots, pscale)?
-                }
-                4 => {
-                    ex.moe_res::<4>(g, &y, &wts, &ids, &c.table, &parts, conv, &mut ring, &mut x, n32, slots, pscale)?
-                }
-                8 => {
-                    ex.moe_res::<8>(g, &y, &wts, &ids, &c.table, &parts, conv, &mut ring, &mut x, n32, slots, pscale)?
-                }
+                1 => ex.moe_res::<1>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n32, slots, pscale)?,
+                2 => ex.moe_res::<2>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n32, slots, pscale)?,
+                4 => ex.moe_res::<4>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n32, slots, pscale)?,
+                8 => ex.moe_res::<8>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n32, slots, pscale)?,
                 _ => return Err(format!("{nodes} nodes; the engine has 1, 2, 4 or 8").into()),
             }
             Ok(())
