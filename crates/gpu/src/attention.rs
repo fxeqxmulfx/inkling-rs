@@ -533,7 +533,7 @@ pub mod kernels {
         gates: u32,
     ) {
         let (t, g, j, c, e, row, h, token, base): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
-        let (past, which): (pred, pred);
+        let past: pred;
         let at: u64;
         mov.u32(g, ctaid.x);
         mov.u32(j, ctaid.y);
@@ -563,59 +563,75 @@ pub mod kernels {
             ret();
         }
         mad.lo.u32(t, t, 16, e);
-        let (m, l, a, cm, cl, ca, best, x, y): (f32, f32, f32, f32, f32, f32, f32, f32, f32);
+        let (m, l, a, best, x, y): (f32, f32, f32, f32, f32, f32);
+        let (w0, w1, w2): (pred, pred, pred);
+        setp.eq.u32(w0, j, 0);
+        setp.eq.u32(w1, j, 1);
+        setp.eq.u32(w2, j, 2);
         mov.f32(m, f32::NEG_INFINITY);
         mov.f32(l, 0.0);
         mov.f32(a, 0.0);
         mov.u32(c, 0);
+        // 16 chunks at a time: their loads first, then each merged in turn.
         label(each);
         setp.ge.u32(past, c, chunks);
         if past {
             bra(merged);
         }
-        add.u32(row, base, c);
-        mad.lo.u32(row, row, 8, g);
-        mad.lo.u32(e, row, 128, j);
-        mad.wide.u32(at, e, 4, ml);
-        ld.global.nc.f32(cm, [at]);
-        ld.global.nc.f32(cl, [at + 12]);
-        mad.lo.u32(e, row, 128, t);
-        mov.f32(ca, 0.0);
-        mad.wide.u32(at, e, 4, acc_0);
-        setp.eq.u32(which, j, 0);
-        if which {
-            ld.global.nc.f32(ca, [at]);
+        let (cm, cl, ca): ([f32; 16], [f32; 16], [f32; 16]);
+        for u in 0..16 {
+            mov.f32(cm[u], f32::NEG_INFINITY);
+            mov.f32(cl[u], 0.0);
+            mov.f32(ca[u], 0.0);
         }
-        mad.wide.u32(at, e, 4, acc_1);
-        setp.eq.u32(which, j, 1);
-        if which {
-            ld.global.nc.f32(ca, [at]);
+        for u in 0..16 {
+            let cu: u32;
+            add.u32(cu, c, u as u32);
+            setp.ge.u32(past, cu, chunks);
+            if past {
+                bra(loaded);
+            }
+            add.u32(row, base, cu);
+            mad.lo.u32(row, row, 8, g);
+            mad.lo.u32(e, row, 128, j);
+            mad.wide.u32(at, e, 4, ml);
+            ld.global.nc.f32(cm[u], [at]);
+            ld.global.nc.f32(cl[u], [at + 12]);
+            mad.lo.u32(e, row, 128, t);
+            mad.wide.u32(at, e, 4, acc_0);
+            if w0 {
+                ld.global.nc.f32(ca[u], [at]);
+            }
+            mad.wide.u32(at, e, 4, acc_1);
+            if w1 {
+                ld.global.nc.f32(ca[u], [at]);
+            }
+            mad.wide.u32(at, e, 4, acc_2);
+            if w2 {
+                ld.global.nc.f32(ca[u], [at]);
+            }
         }
-        mad.wide.u32(at, e, 4, acc_2);
-        setp.eq.u32(which, j, 2);
-        if which {
-            ld.global.nc.f32(ca, [at]);
+        label(loaded);
+        // A chunk of no keys has l = 0, and changes nothing; nor does one past the last, of l 0 too.
+        for u in 0..16 {
+            let empty: pred;
+            setp.eq.f32(empty, cl[u], 0.0);
+            if !empty {
+                max.f32(best, m, cm[u]);
+                sub.rn.f32(x, m, best);
+                mul.rn.f32(x, x, 1.442_695);
+                ex2.approx.f32(x, x);
+                sub.rn.f32(y, cm[u], best);
+                mul.rn.f32(y, y, 1.442_695);
+                ex2.approx.f32(y, y);
+                mul.rn.f32(l, l, x);
+                fma.rn.f32(l, cl[u], y, l);
+                mul.rn.f32(a, a, x);
+                fma.rn.f32(a, ca[u], y, a);
+                mov.f32(m, best);
+            }
         }
-        // A chunk of no keys has l = 0, and changes nothing.
-        let empty: pred;
-        setp.eq.f32(empty, cl, 0.0);
-        if empty {
-            bra(next);
-        }
-        max.f32(best, m, cm);
-        sub.rn.f32(x, m, best);
-        mul.rn.f32(x, x, 1.442_695);
-        ex2.approx.f32(x, x);
-        sub.rn.f32(y, cm, best);
-        mul.rn.f32(y, y, 1.442_695);
-        ex2.approx.f32(y, y);
-        mul.rn.f32(l, l, x);
-        fma.rn.f32(l, cl, y, l);
-        mul.rn.f32(a, a, x);
-        fma.rn.f32(a, ca, y, a);
-        mov.f32(m, best);
-        label(next);
-        add.u32(c, c, 1);
+        add.u32(c, c, 16);
         bra(each);
         label(merged);
         // f = exp(m - mm) / (exp(-mm) + l exp(m - mm)), mm = max(m, 0); 0 where there is no key.
