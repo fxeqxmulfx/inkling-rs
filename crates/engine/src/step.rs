@@ -475,7 +475,7 @@ pub struct Memory {
     /// The queries and relative states clipped; of each token alone, the relative biases `[extent][24]`, the partials
     /// of each query head of a kv head and their most scores and sums, `[partials][8][128]` each, the nodes' first
     /// where they hold positions of the token's, one each; and the attention's output, `[t][3072]`, and its
-    /// projection, of a batch after the 3 rows of its convolution's ring.
+    /// projection, `[t][n]`, which the experts' sums take after it, before their short convolution.
     q: Mem<Buffer<f32>>,
     r: Mem<Buffer<f32>>,
     bias: Mem<Buffer<f32>>,
@@ -845,7 +845,7 @@ impl Memory {
             (&mut self.q, b * nh),
             (&mut self.r, b * HEADS * REL),
             (&mut self.att, b * nh),
-            (&mut self.a, (b + 3) * n),
+            (&mut self.a, b * n),
             (&mut self.ffn, b * n),
             (&mut self.xn, b * n),
             (&mut self.xw, b * n),
@@ -1804,7 +1804,7 @@ impl Memory {
                     Ok(())
                 });
                 let k = given.kernels.clone();
-                gpu.call(g, (proj.part(..rows), rings.part_mut(ring.clone())), move |(a, mut r)| -> Done {
+                gpu.call(g, (proj.part(3 * stride..rows), rings.part_mut(ring.clone())), move |(a, mut r)| -> Done {
                     Ok(k.vector.ring(each(KV, 1), &a, &mut r, KV as u32, s32, t32)?)
                 });
             }
@@ -1936,10 +1936,10 @@ impl Memory {
         // The output's projection, and its convolution onto the stream: a visit that starts a block writes it to the
         // row after its input's. Where the nodes hold the projection, each takes a token's rows as many as another, or
         // a batch's tokens so, of the attention's output in page-locked memory, and the GPU takes their products back.
-        let (k, w, ring) = (given.kernels.clone(), given.weights.clone(), if t == 1 { 0 } else { 3 });
+        let (k, w) = (given.kernels.clone(), given.weights.clone());
         let at_nodes = given.wo.get(ip).ok_or("a layer past the projections")?;
         if at_nodes.is_empty() {
-            gpu.call(g, (m.att.part(..t * nh), m.a.part_mut(ring * n..(ring + t) * n)), move |(x, mut y)| -> Done {
+            gpu.call(g, (m.att.part(..t * nh), m.a.part_mut(..t * n)), move |(x, mut y)| -> Done {
                 match alone {
                     true => gemv(&k, &w.layers[ip].wo, &x, &mut y, Tokens::of(t, nh, n)),
                     false => product(&k, &w.layers[ip].wo, &x, &mut y, t),
@@ -1966,7 +1966,7 @@ impl Memory {
                 });
             }
             let c = given.cuda.clone();
-            gpu.call(g, (m.wo_host.part(..t * n), m.a.part_mut(ring * n..(ring + t) * n)), move |(x, mut y)| -> Done {
+            gpu.call(g, (m.wo_host.part(..t * n), m.a.part_mut(..t * n)), move |(x, mut y)| -> Done {
                 Ok(c.copy(&mut y, &x)?)
             });
         }
@@ -2042,9 +2042,10 @@ impl Memory {
         Ok(())
     }
 
-    /// The short convolution of a batch's `t` rows of `a` after the first 3, which hold the 3 inputs of its ring
-    /// `ring..ring + 4n` of `rings_n` before them, by the weights `conv` of layer `ip`'s: onto row `to.0` of the
-    /// streams, added where `to.1` is 1, written over it where 0. The batch's last 3 inputs go to the ring.
+    /// The short convolution of a batch's `t` rows of `a`, the inputs after the 3 of its ring `ring..ring + 4n` of
+    /// `rings_n`, by the weights `conv` of layer `ip`'s: onto row `to.0` of the streams, added where `to.1` is 1,
+    /// written over it where 0. The batch's last 3 inputs go to the ring; of tokens each alone, where the steps keep
+    /// the rings after each, those, in the same launch, of which the step's end has the ring.
     #[allow(clippy::too_many_arguments)]
     fn convolve(
         &mut self,
@@ -2061,27 +2062,35 @@ impl Memory {
         let n = given.hp.n_embd;
         let (n32, t32, tn) = (n as u32, t as u32, t * n);
         let pscale = 1.0 / ((given.hp.n_conv + 1) as f32).sqrt();
-        let k = given.kernels.clone();
-        gpu.call(g, (m.rings_n.part(ring..ring + n * 4), m.a.part_mut(..3 * n)), move |(r, mut a)| -> Done {
-            Ok(k.vector.unring(each(n, 3), &r, &mut a, n32, n32)?)
-        });
-        let (k, w) = (given.kernels.clone(), given.weights.clone());
-        let access = (m.a.part(..(t + 3) * n), m.stack.part_mut(to * tn..(to + 1) * tn));
-        gpu.call(g, access, move |(a, mut x)| -> Done {
-            Ok(k.vector.conv_batch(each(n, t), &a, conv(&w.layers[ip]), &mut x, n32, n32, t32, pscale, add)?)
-        });
-        let k = given.kernels.clone();
-        // Of tokens each alone, where the steps keep the rings after each, those, of which the step's end has the
-        // ring.
-        if alone && m.drafts() {
-            let ln = m.rings_n.len();
-            let access = (m.a.part(..(t + 3) * n), m.hist_n.part_mut(ring..ring + (t - 1) * ln + n * 4));
-            gpu.call(g, access, move |(a, mut h)| -> Done {
-                Ok(k.vector.rings(each(n, t), &a, &mut h, n32, n32, t32, (ln / 4) as u32)?)
+        let (k, w, drafts, ln) = (given.kernels.clone(), given.weights.clone(), m.drafts(), m.rings_n.len());
+        let (rings, x) = (m.rings_n.part(ring..ring + n * 4), m.stack.part_mut(to * tn..(to + 1) * tn));
+        if alone && drafts {
+            let access = (m.a.part(..tn), rings, x, m.hist_n.part_mut(ring..ring + (t - 1) * ln + n * 4));
+            gpu.call(g, access, move |(a, r, mut x, mut h)| -> Done {
+                let (c, quads) = (conv(&w.layers[ip]), (ln / 4) as u32);
+                Ok(k.vector.conv_batch::<1>(
+                    each(n, t),
+                    &a,
+                    &r,
+                    c,
+                    &mut x,
+                    &mut h,
+                    n32,
+                    n32,
+                    t32,
+                    quads,
+                    pscale,
+                    add,
+                )?)
             });
             return;
         }
-        gpu.call(g, (m.a.part(..(t + 3) * n), m.rings_n.part_mut(ring..ring + n * 4)), move |(a, mut r)| -> Done {
+        gpu.call(g, (m.a.part(..tn), rings, x, m.hist_n.part_mut(..0)), move |(a, r, mut x, mut h)| -> Done {
+            let c = conv(&w.layers[ip]);
+            Ok(k.vector.conv_batch::<0>(each(n, t), &a, &r, c, &mut x, &mut h, n32, n32, t32, 0, pscale, add)?)
+        });
+        let k = given.kernels.clone();
+        gpu.call(g, (m.a.part(..tn), m.rings_n.part_mut(ring..ring + n * 4)), move |(a, mut r)| -> Done {
             Ok(k.vector.ring(each(n, 1), &a, &mut r, n32, n32, t32)?)
         });
     }
@@ -2270,7 +2279,7 @@ impl Memory {
         // Their sum, convolved, onto the stream.
         let (k, nodes) = (given.kernels.clone(), cpus.len());
         let access = (m.count.part(..), m.y.part(..), m.wts.part(..t * USED), m.rows.part(..t * USED));
-        gpu.call(g, (access, m.parts.part(..nodes * tn), m.a.part_mut(..(t + 3) * n)), move |(sums, parts, mut a)| {
+        gpu.call(g, (access, m.parts.part(..nodes * tn), m.a.part_mut(..tn)), move |(sums, parts, mut a)| {
             let (count, y, wts, rows) = sums;
             let (g, pairs, ex) = (each(n, t), 32 * count.iter().sum::<u32>(), &k.experts);
             match nodes {
@@ -2448,7 +2457,7 @@ impl Memory {
         let ring = (2 * il + 1) * n * 4;
         if t > 1 {
             let access = (m.y.part(..), m.wts.part(..t * USED), m.ids.part(..t * USED), m.parts.part(..nodes * tn));
-            gpu.call(g, (access, m.a.part_mut(..(t + 3) * n)), move |((y, wts, ids, parts), mut a)| -> Done {
+            gpu.call(g, (access, m.a.part_mut(..tn)), move |((y, wts, ids, parts), mut a)| -> Done {
                 let (c, ex) = (e[ip].borrow(), &k.experts);
                 let (g, slots) = (each(n, t), c.slots as u32);
                 match nodes {

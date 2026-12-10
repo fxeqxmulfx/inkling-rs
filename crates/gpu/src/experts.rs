@@ -1069,8 +1069,8 @@ pub mod kernels {
     /// The experts' outputs of `tokens` tokens each alone, before their short convolution, as [`moe_res`] sums a
     /// token's: of token `ctaid.y` and channel `i`, row `k` of its `y` `[tokens][8][n]` times its `wts[k]` for each `k`
     /// whose expert `ids[k]` `table` gives a slot below `slots`, and the `PARTS` rows `cpu[p][t]`, `[PARTS][tokens][n]`,
-    /// where one of the 8 has none; into row `t + 3` of `a`, after the 3 of the ring that `unring` writes. `ids` and
-    /// `wts` are `[tokens][8]`. A thread a channel, the token along y.
+    /// where one of the 8 has none; into row `t` of `a`. `ids` and `wts` are `[tokens][8]`. A thread a channel, the
+    /// token along y.
     #[instances(1, 2, 4, 8)]
     pub extern "ptx-kernel" fn moe_rows<const PARTS: usize>(
         y: *const f32,
@@ -1136,8 +1136,7 @@ pub mod kernels {
             }
             add.rn.f32(a_, a_, c);
         }
-        add.u32(e, token, 3);
-        mad.lo.u32(e, e, n, i);
+        mad.lo.u32(e, token, n, i);
         mad.wide.u32(at, e, 4, a);
         st.global.f32([at], a_);
     }
@@ -1145,8 +1144,8 @@ pub mod kernels {
     /// The experts' outputs of a batch, before their short convolution: of token `ctaid.y` and channel `i`, the sum of
     /// `wts[t][k]` times row `pos[t][k]` of `y` `[rows][n]`, for each `k` whose pair the GPU worked out, its row below
     /// `rows`, and of the `PARTS` rows `cpu[p][t]`, `[PARTS][tokens][n]`, which the NUMA nodes worked out, each times
-    /// its weight, read where a pair's row is not below `rows`; into row `t + 3` of `a`, after the 3 of the ring that
-    /// `unring` writes. `wts` and `pos` are `[tokens][8]`, `a` `[tokens + 3][n]`. A thread a channel, the token along y.
+    /// its weight, read where a pair's row is not below `rows`; into row `t` of `a`. `wts` and `pos` are `[tokens][8]`,
+    /// `a` `[tokens][n]`. A thread a channel, the token along y.
     #[instances(1, 2, 4, 8)]
     pub extern "ptx-kernel" fn moe_sum<const PARTS: usize>(
         y: *const f32,
@@ -1211,8 +1210,7 @@ pub mod kernels {
             add.rn.f32(sum, sum, c);
         }
         label(added);
-        add.u32(e, t, 3);
-        mad.lo.u32(e, e, n, i);
+        mad.lo.u32(e, t, n, i);
         mad.wide.u32(at, e, 4, a);
         st.global.f32([at], sum);
     }

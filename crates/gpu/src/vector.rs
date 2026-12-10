@@ -818,8 +818,8 @@ pub mod kernels {
         }
     }
 
-    /// The 3 inputs of a ring, `[n][4]`, oldest first, into rows 0 to 2 of `a`, of `stride` floats each, which a batch's
-    /// short convolution reads before its tokens' rows. A thread a channel, the row along y.
+    /// The 3 inputs of a ring, `[n][4]`, oldest first, into rows 0 to 2 of `a`, of `stride` floats each, which
+    /// [`kv_batch`] reads before its tokens' rows. A thread a channel, the row along y.
     pub extern "ptx-kernel" fn unring(ring: *const f32, a: *mut f32, n: u32, stride: u32) {
         let (block, size, t, i, j, e): (u32, u32, u32, u32, u32, u32);
         let past: pred;
@@ -853,11 +853,11 @@ pub mod kernels {
         st.global.f32([at], v);
     }
 
-    /// The ring of a batch's short convolution after its `tokens`: rows `tokens` to `tokens + 2` of `a`, of `stride`
-    /// floats each, the batch's last 3 inputs, into `ring`, `[n][4]`. A thread a channel.
+    /// The ring of a batch's short convolution after its `tokens`, `[n][4]`: its last 3 inputs, of `a`
+    /// `[tokens][stride]`, those before the batch's of `ring` itself, oldest first. A thread a channel.
     pub extern "ptx-kernel" fn ring(a: *const f32, ring: *mut f32, n: u32, stride: u32, tokens: u32) {
         let (block, size, t, i, e): (u32, u32, u32, u32, u32);
-        let past: pred;
+        let (past, first, second): (pred, pred, pred);
         let at: u64;
         mov.u32(block, ctaid.x);
         mov.u32(size, ntid.x);
@@ -867,69 +867,61 @@ pub mod kernels {
         if past {
             ret();
         }
-        let h: [f32; 3];
+        setp.ge.u32(past, i, stride);
+        if past {
+            ret();
+        }
+        // The ring before the batch, and the address of row `tokens` of `a`, from which its last inputs are rows back.
+        let (h, r): ([f32; 3], [f32; 4]);
+        let (row, back, from): (u64, u64, u64);
+        mad.wide.u32(at, i, 16, ring);
+        ld.global.v4.f32((r[0], r[1], r[2], r[3]), [at]);
+        mad.lo.u32(e, tokens, stride, i);
+        mad.wide.u32(row, e, 4, a);
+        // Input `tokens - 3 + j` of the batch, or entry `tokens + j` of the ring before it.
         for j in 0..3 {
             add.u32(e, tokens, j as u32);
-            mad.lo.u32(e, e, stride, i);
-            mad.wide.u32(at, e, 4, a);
-            ld.global.nc.f32(h[j], [at]);
+            setp.ge.u32(past, e, 3);
+            if past {
+                bra(input);
+            }
+            setp.eq.u32(first, e, 0);
+            setp.eq.u32(second, e, 1);
+            selp.f32(h[j], r[1], r[2], second);
+            selp.f32(h[j], r[0], h[j], first);
+            bra(read);
+            label(input);
+            mul.wide.u32(back, stride, (12 - 4 * j) as u32);
+            sub.u64(from, row, back);
+            ld.global.nc.f32(h[j], [from]);
+            label(read);
         }
         mad.wide.u32(at, i, 16, ring);
         st.global.v4.f32([at], (h[0], h[1], h[2], 0.0));
     }
 
-    /// The rings of a batch's short convolution after each of its `tokens` first tokens, as `ring` gives the last's: of
-    /// token `j = ctaid.y < tokens`, rows `j + 1` to `j + 3` of `a`, of `stride` floats each, into row `j` of `hist`,
-    /// `[tokens][quads][4]`. A thread a channel `i < n`, `quads` at least.
-    pub extern "ptx-kernel" fn rings(a: *const f32, hist: *mut f32, n: u32, stride: u32, tokens: u32, quads: u32) {
-        let (block, size, t, i, j, e): (u32, u32, u32, u32, u32, u32);
-        let past: pred;
-        let at: u64;
-        mov.u32(block, ctaid.x);
-        mov.u32(size, ntid.x);
-        mov.u32(t, tid.x);
-        mad.lo.u32(i, block, size, t);
-        mov.u32(j, ctaid.y);
-        setp.ge.u32(past, i, n);
-        if past {
-            ret();
-        }
-        setp.ge.u32(past, i, quads);
-        if past {
-            ret();
-        }
-        setp.ge.u32(past, j, tokens);
-        if past {
-            ret();
-        }
-        let h: [f32; 3];
-        for k in 0..3 {
-            add.u32(e, j, (k + 1) as u32);
-            mad.lo.u32(e, e, stride, i);
-            mad.wide.u32(at, e, 4, a);
-            ld.global.nc.f32(h[k], [at]);
-        }
-        mad.lo.u32(e, j, quads, i);
-        mad.wide.u32(at, e, 16, hist);
-        st.global.v4.f32([at], (h[0], h[1], h[2], 0.0));
-    }
-
     /// The short convolutions of a batch of `tokens`: of each channel `i < n` of token `t`, `(w0 h0 + w1 h1 + w2 h2 +
-    /// w3 a + a) scale`, its input `a` row `t + 3` of `a` and `h` rows `t` to `t + 2`, rows of `stride` floats; added
-    /// to `x` `[tokens][n]` where `add` is 1 and written over it where it is 0. A thread a channel of a token, the
-    /// token along y.
-    pub extern "ptx-kernel" fn conv_batch(
+    /// w3 a + a) scale`, its input `a` row `t` of `a` `[tokens][stride]` and `h` the 3 inputs before it, those before
+    /// the batch's of its `ring` `[n][4]`, oldest first; added to `x` `[tokens][n]` where `add` is 1 and written over
+    /// it where it is 0. Of `KEEP = 1`, the ring after each token too, into the token's row of `hist`
+    /// `[tokens][quads][4]`, as `ring` gives the last's; of `KEEP = 0`, `hist` is not reached. A thread a channel of a
+    /// token, the token along y.
+    #[instances(0, 1)]
+    pub extern "ptx-kernel" fn conv_batch<const KEEP: usize>(
         a: *const f32,
+        ring: *const f32,
         w: *const f32,
         x: *mut f32,
+        hist: *mut f32,
         n: u32,
         stride: u32,
         tokens: u32,
+        quads: u32,
         scale: f32,
         add: u32,
     ) {
         let (block, size, t, i, tok, e): (u32, u32, u32, u32, u32, u32);
-        let past: pred;
+        let (past, first, second): (pred, pred, pred);
         let at: u64;
         mov.u32(block, ctaid.x);
         mov.u32(size, ntid.x);
@@ -943,22 +935,41 @@ pub mod kernels {
         if past {
             ret();
         }
+        setp.ge.u32(past, i, stride);
+        if past {
+            ret();
+        }
         setp.ge.u32(past, tok, tokens);
         if past {
             ret();
         }
         let (y, v, old): (f32, f32, f32);
-        let (h, wt, taps): ([f32; 3], [f32; 4], [f32; 4]);
+        let (h, r, wt, taps): ([f32; 3], [f32; 4], [f32; 4], [f32; 4]);
+        let (row, back, from): (u64, u64, u64);
+        // The ring before the batch, and the token's input, from which those before it are rows back.
+        mad.wide.u32(at, i, 16, ring);
+        ld.global.nc.v4.f32((r[0], r[1], r[2], r[3]), [at]);
+        mad.lo.u32(e, tok, stride, i);
+        mad.wide.u32(row, e, 4, a);
+        ld.global.nc.f32(v, [row]);
+        // Input `tok - 3 + j` of the batch, or entry `tok + j` of the ring before it.
         for j in 0..3 {
             add.u32(e, tok, j as u32);
-            mad.lo.u32(e, e, stride, i);
-            mad.wide.u32(at, e, 4, a);
-            ld.global.nc.f32(h[j], [at]);
+            setp.ge.u32(past, e, 3);
+            if past {
+                bra(input);
+            }
+            setp.eq.u32(first, e, 0);
+            setp.eq.u32(second, e, 1);
+            selp.f32(h[j], r[1], r[2], second);
+            selp.f32(h[j], r[0], h[j], first);
+            bra(read);
+            label(input);
+            mul.wide.u32(back, stride, (12 - 4 * j) as u32);
+            sub.u64(from, row, back);
+            ld.global.nc.f32(h[j], [from]);
+            label(read);
         }
-        add.u32(e, tok, 3);
-        mad.lo.u32(e, e, stride, i);
-        mad.wide.u32(at, e, 4, a);
-        ld.global.nc.f32(v, [at]);
         for j in 0..4 {
             mov.f32(taps[j], 0.0);
         }
@@ -974,6 +985,15 @@ pub mod kernels {
             add.rn.f32(y, y, old);
         }
         st.global.f32([at], y);
+        if KEEP == 1 {
+            setp.ge.u32(past, i, quads);
+            if past {
+                ret();
+            }
+            mad.lo.u32(e, tok, quads, i);
+            mad.wide.u32(at, e, 16, hist);
+            st.global.v4.f32([at], (h[1], h[2], v, 0.0));
+        }
     }
 
     /// The K or V of `count` tokens of a batch, of kv head `ctaid.x` of 8, as [`prep`] has a token's: the token
