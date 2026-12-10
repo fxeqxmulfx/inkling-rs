@@ -393,12 +393,6 @@ pub mod kernels {
         for h in 0..2 {
             mov.f32(ss[h], 0.0);
         }
-        // Which of the three inputs the block's rows take: before `second`, before `third`, or from it on.
-        let ins: [pred; 3];
-        setp.lt.u32(ins[0], first, second);
-        setp.lt.u32(ins[1], first, third);
-        setp.ge.and.u32(ins[1], first, second, ins[1]);
-        setp.ge.u32(ins[2], first, third);
         setp.ge.u32(past, first, rows);
         if past {
             bra(summed);
@@ -468,33 +462,46 @@ pub mod kernels {
             }
             let (xt, xt1): (u32, u32);
             if h == 0 {
+                // Of the one of the three inputs that the block's rows take: the third from `third` on, the second
+                // from `second`, as `second` is no more than `third`, the first before. A load of each, under its own
+                // predicate, into the same registers, would wait for the one before.
                 mad.lo.u32(xt, z, zx, e);
                 mad.lo.u32(xt, token, tx, xt);
-                for j in 0..3 {
-                    setp.ge.u32(past, xt, xs);
+                for j in [2u32, 1, 0] {
+                    let xj: u32;
+                    if j == 2 {
+                        setp.lt.u32(past, first, third);
+                        if past {
+                            bra(not_this);
+                        }
+                    }
+                    if j == 1 {
+                        setp.lt.u32(past, first, second);
+                        if past {
+                            bra(not_this);
+                        }
+                    }
+                    mad.lo.u32(xj, zx, j, xt);
+                    setp.ge.u32(past, xj, xs);
                     if past {
                         bra(x_read);
                     }
-                    mad.wide.u32(at, xt, 32, x);
-                    if ins[j] {
-                        ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at]);
-                        ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at + 16]);
-                    }
+                    mad.wide.u32(at, xj, 32, x);
+                    ld.global.nc.v4.f32((xv[0], xv[1], xv[2], xv[3]), [at]);
+                    ld.global.nc.v4.f32((xv[4], xv[5], xv[6], xv[7]), [at + 16]);
                     setp.ge.u32(past, e1, quads);
                     if past {
-                        bra(next_input);
+                        bra(x_read);
                     }
-                    add.u32(xt1, xt, 1);
+                    add.u32(xt1, xj, 1);
                     setp.ge.u32(past, xt1, xs);
                     if past {
-                        bra(next_input);
+                        bra(x_read);
                     }
-                    if ins[j] {
-                        ld.global.nc.v4.f32((xv[8], xv[9], xv[10], xv[11]), [at + 32]);
-                        ld.global.nc.v4.f32((xv[12], xv[13], xv[14], xv[15]), [at + 48]);
-                    }
-                    label(next_input);
-                    add.u32(xt, xt, zx);
+                    ld.global.nc.v4.f32((xv[8], xv[9], xv[10], xv[11]), [at + 32]);
+                    ld.global.nc.v4.f32((xv[12], xv[13], xv[14], xv[15]), [at + 48]);
+                    bra(x_read);
+                    label(not_this);
                 }
                 label(x_read);
             } else {
@@ -527,32 +534,40 @@ pub mod kernels {
                 for i in 0..16 {
                     mov.f32(gv[i], 0.0);
                 }
-                mov.u32(gq, e);
-                for j in 0..3 {
+                for j in [2u32, 1, 0] {
+                    if j == 2 {
+                        setp.lt.u32(past, first, third);
+                        if past {
+                            bra(not_these);
+                        }
+                    }
+                    if j == 1 {
+                        setp.lt.u32(past, first, second);
+                        if past {
+                            bra(not_these);
+                        }
+                    }
+                    mad.lo.u32(gq, zg, j, e);
                     setp.ge.u32(past, gq, gs);
                     if past {
                         bra(g_loaded);
                     }
                     mad.wide.u32(at, gq, 32, g);
-                    if ins[j] {
-                        ld.global.nc.v4.f32((gv[0], gv[1], gv[2], gv[3]), [at]);
-                        ld.global.nc.v4.f32((gv[4], gv[5], gv[6], gv[7]), [at + 16]);
-                    }
+                    ld.global.nc.v4.f32((gv[0], gv[1], gv[2], gv[3]), [at]);
+                    ld.global.nc.v4.f32((gv[4], gv[5], gv[6], gv[7]), [at + 16]);
                     setp.ge.u32(past, e1, quads);
                     if past {
-                        bra(next_weights);
+                        bra(g_loaded);
                     }
                     add.u32(xt1, gq, 1);
                     setp.ge.u32(past, xt1, gs);
                     if past {
-                        bra(next_weights);
+                        bra(g_loaded);
                     }
-                    if ins[j] {
-                        ld.global.nc.v4.f32((gv[8], gv[9], gv[10], gv[11]), [at + 32]);
-                        ld.global.nc.v4.f32((gv[12], gv[13], gv[14], gv[15]), [at + 48]);
-                    }
-                    label(next_weights);
-                    add.u32(gq, gq, zg);
+                    ld.global.nc.v4.f32((gv[8], gv[9], gv[10], gv[11]), [at + 32]);
+                    ld.global.nc.v4.f32((gv[12], gv[13], gv[14], gv[15]), [at + 48]);
+                    bra(g_loaded);
+                    label(not_these);
                 }
                 label(g_loaded);
                 for i in 0..16 {
