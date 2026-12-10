@@ -31,15 +31,63 @@ struct Group {
     weights: [f32; 4],
 }
 
-/// Room for the work of a batch at a node, which it keeps from one batch to the next: the batch's picks, by expert;
-/// the tokens of each expert in groups of 4, and of 2 and 1 where fewer are left, 3 taken as 4; and of each class of
-/// groups, their inputs, `[groups][n np]`, and activations, `[groups][pairs np]`, in the layouts' order.
+/// Room for the work of a batch or of tokens each alone at a node, which it keeps from one to the next: the batch's
+/// picks, by expert; the tokens of each expert in groups of 4, and of 2 and 1 where fewer are left, 3 taken as 4; and
+/// of each class of groups, their inputs, `[groups][n np]`, and activations, `[groups][pairs np]`, in the layouts'
+/// order. Of tokens each alone, what [`Alone`] has.
 #[derive(Default)]
 pub struct Room {
     picks: Vec<(usize, usize, f32)>,
     groups: [Vec<Group>; 3],
     inputs: [Vec<f32>; 3],
     act: [Vec<f32>; 3],
+    alone: Alone,
+}
+
+/// The picks of tokens each alone, by expert: the numbers of the picks of each expert in turn, the first of each
+/// expert's and one past the last; as many rows of activations as the most of an expert's, for each expert; the row of
+/// each pick; and the first of each token's picks, and one past the last.
+#[derive(Default)]
+struct Alone {
+    by_expert: Vec<usize>,
+    experts: Vec<usize>,
+    most: usize,
+    row: Vec<usize>,
+    tokens: Vec<usize>,
+    act: Vec<f32>,
+}
+
+impl Alone {
+    /// The groups of `picks` of `tokens` tokens, each a token's number, an expert's and its weight, a token's after
+    /// those of the ones before it.
+    fn group(&mut self, picks: &[(usize, usize, f32)], tokens: usize) {
+        self.by_expert.clear();
+        self.by_expert.extend(0..picks.len());
+        self.by_expert.sort_by_key(|&i| (picks[i].1, i));
+        self.experts.clear();
+        for (i, &p) in self.by_expert.iter().enumerate() {
+            if i == 0 || picks[self.by_expert[i - 1]].1 != picks[p].1 {
+                self.experts.push(i);
+            }
+        }
+        self.experts.push(picks.len());
+        self.most = self.experts.windows(2).map(|run| run[1] - run[0]).max().unwrap_or(0);
+        // A pick's row is the `j`th of its expert's, the `g`th expert, whose first is row `g most`.
+        self.row.resize(picks.len(), 0);
+        for (g, run) in self.experts.windows(2).enumerate() {
+            for (j, &p) in self.by_expert[run[0]..run[1]].iter().enumerate() {
+                self.row[p] = g * self.most + j;
+            }
+        }
+        self.tokens.clear();
+        let mut at = 0;
+        for t in 0..=tokens {
+            while at < picks.len() && picks[at].0 < t {
+                at += 1;
+            }
+            self.tokens.push(at);
+        }
+    }
 }
 
 impl Room {
@@ -162,55 +210,74 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
         if m == 0 { &self.gate_up } else { &self.down }
     }
 
-    /// The node's part of a token's output from `experts`, each an expert's number and its weight: into `out`, the sum
-    /// of each's weight times its down rows, of the node's pairs, times their activations of the token's input `x`, in
-    /// the layouts' order. `act` is room for the activations, a node's pairs of each expert. It is two launches of
-    /// `grid`: of the gate and up rows and their activations, which a thread takes 8 pairs of one expert of at once,
-    /// and of down, which a thread takes 16 rows of, of all the experts, at once.
+    /// The node's parts of the outputs of tokens each alone, of inputs `x` `[tokens][n]` in the layouts' order, from
+    /// the experts that `picks` give, each a token's number, an expert's and its weight, a token's after those of the
+    /// ones before it: into `out` `[tokens][n]`, of each token the sum of its picks' weights times their down rows, of
+    /// the node's pairs, times their activations of its input, in the order of its picks, and 0 of a token of none.
+    /// Each token's is what a step of it alone gives, bit for bit. The input of a token of no pick is not read. It is
+    /// two launches of `grid`, in `room`: of the gate and up rows and their activations, which a thread takes 8 pairs
+    /// of one expert of at once, of each token that has it, so that the second reads the rows from the core's cache;
+    /// and of down, which a thread takes 16 rows of, of all the tokens, at once.
     pub fn step(
         &self,
         grid: Grid<'_>,
         x: &[f32],
-        experts: &[(usize, f32)],
-        act: &mut [f32],
+        picks: &[(usize, usize, f32)],
+        room: &mut Room,
         out: &mut [f32],
     ) -> Result<(), Error> {
         let (n, width) = (self.n, self.pairs.len());
         let (lw, ld) = (self.format.laid(n), self.format.laid(width));
+        let (tokens, count) = (x.len() / n, self.factors[0].len());
+        assert!(x.len() == tokens * n && out.len() == x.len(), "{} inputs and {} outputs of {n}", x.len(), out.len());
         assert!(
-            x.len() == n && out.len() == n && act.len() >= experts.len() * width,
-            "{n} of {} experts",
-            experts.len()
+            picks.iter().all(|&(t, e, _)| t < tokens && e < count) && picks.is_sorted_by_key(|&(t, ..)| t),
+            "picks of {tokens} tokens, each's after the ones before it, and {count} experts"
         );
-        let act = &mut act[..experts.len() * width];
-        let items = Items::new(experts.len() * width.div_ceil(BLOCK), Rows::new(act, width).by_tiles(1, BLOCK));
+        let alone = &mut room.alone;
+        alone.group(picks, tokens);
+        let Alone { by_expert, experts, most, row, tokens: of_token, act } = alone;
+        let most = *most;
+        act.resize((experts.len() - 1) * most * width, 0.0);
+        let given: Vec<usize> = (0..tokens).filter(|&t| of_token[t] < of_token[t + 1]).collect();
+        let mut slot = vec![0; tokens];
+        given.iter().enumerate().for_each(|(i, &t)| slot[t] = i);
+        let tiles = (experts.len() - 1) * width.div_ceil(BLOCK);
+        let items = Items::new(tiles, Rows::new(act, width).by_tiles(most, BLOCK));
+        let (by_expert, experts, slot) = (&*by_expert, &*experts, &slot);
         launch(grid, |_| {
             let mut gu = [0.0; 2 * BLOCK];
             let mut room = Vec::new();
-            let x = own(x, &mut room);
+            let x = own_rows(x, n, &given, &mut room);
             for (_, mut tile) in &items {
                 let (rows, pairs) = (tile.rows(), tile.columns());
-                let (e, _) = experts[rows.start];
-                let gu = &mut gu[..2 * pairs.len()];
-                self.format.rows(&self.gate_up[(e * 2 * width + 2 * pairs.start) * lw..], x, gu, 1, self.factors[0][e]);
-                situ(gu, tile.row_mut(rows.start).unwrap_or_default(), self.beta, self.lb);
+                let g = rows.start / most;
+                for (j, &p) in by_expert[experts[g]..experts[g + 1]].iter().enumerate() {
+                    let (t, e, _) = picks[p];
+                    let gu = &mut gu[..2 * pairs.len()];
+                    let w = &self.gate_up[(e * 2 * width + 2 * pairs.start) * lw..];
+                    self.format.rows(w, &x[slot[t] * n..][..n], gu, 1, self.factors[0][e]);
+                    situ(gu, tile.row_mut(rows.start + j).unwrap_or_default(), self.beta, self.lb);
+                }
             }
         })?;
-        let act = &*act;
-        let items = Items::new(n.div_ceil(ROWS), Rows::new(out, n).by_tiles(1, ROWS));
+        let (act, row, of_token) = (&*act, &*row, &*of_token);
+        let items = Items::new(n.div_ceil(ROWS), Rows::new(out, n).by_tiles(tokens, ROWS));
         launch(grid, |_| {
             let mut h = [0.0; ROWS];
             let mut room = Vec::new();
-            let act = own(act, &mut room);
+            let act = own_rows(act, act.len(), &[0], &mut room);
             for (_, mut tile) in &items {
                 let rows = tile.columns();
-                let mut sum = [0.0; ROWS];
-                for (a, &(e, weight)) in act.chunks_exact(width).zip(experts) {
-                    let h = &mut h[..rows.len()];
-                    self.format.rows(&self.down[(e * n + rows.start) * ld..], a, h, 1, self.factors[1][e] * weight);
-                    sum.iter_mut().zip(h).for_each(|(s, h)| *s += *h);
+                for t in tile.rows() {
+                    let mut sum = [0.0; ROWS];
+                    for (p, &(_, e, weight)) in picks.iter().enumerate().take(of_token[t + 1]).skip(of_token[t]) {
+                        let (a, h) = (&act[row[p] * width..][..width], &mut h[..rows.len()]);
+                        self.format.rows(&self.down[(e * n + rows.start) * ld..], a, h, 1, self.factors[1][e] * weight);
+                        sum.iter_mut().zip(h).for_each(|(s, h)| *s += *h);
+                    }
+                    tile.row_mut(t).unwrap_or_default().copy_from_slice(&sum[..rows.len()]);
                 }
-                tile.row_mut(0).unwrap_or_default().copy_from_slice(&sum[..rows.len()]);
             }
         })
     }
@@ -316,16 +383,18 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
     }
 }
 
-/// A thread's own copy of `values`, in `room`, from a cache line on. The threads of a launch that read the same
-/// values for each row, which the caller or other threads wrote last, had their loads of them cleared from the core
-/// again and again, as the lines went from one core to another: a token's down took 100 to 170 microseconds where it
-/// takes 20, as `act` lay.
-fn own<'r>(values: &[f32], room: &'r mut Vec<f32>) -> &'r [f32] {
+/// A thread's own copy of rows `rows` of `values`, rows of `width`, one after another, in `room`, from a cache line
+/// on. The threads of a launch that read the same values for each row, which the caller or other threads wrote last,
+/// had their loads of them cleared from the core again and again, as the lines went from one core to another: a
+/// token's down took 100 to 170 microseconds where it takes 20, as `act` lay.
+fn own_rows<'r>(values: &[f32], width: usize, rows: &[usize], room: &'r mut Vec<f32>) -> &'r [f32] {
     room.clear();
-    room.reserve(values.len() + LINE);
+    room.reserve(rows.len() * width + LINE);
     let at = room.as_ptr().align_offset(4 * LINE).min(LINE);
     room.resize(at, 0.0);
-    room.extend_from_slice(values);
+    for &r in rows {
+        room.extend_from_slice(&values[r * width..][..width]);
+    }
     &room[at..]
 }
 
@@ -427,14 +496,48 @@ mod tests {
                 let mut got = vec![0.0; n];
                 for range in split.windows(2) {
                     let node = Experts::new(&source, range[0]..range[1], |len| Ok::<_, ()>(vec![0; len])).unwrap();
-                    let (mut act, mut out) = (vec![f32::NAN; 8 * pairs], vec![f32::NAN; n]);
-                    node.step(Grid::new(1, 3), &ordered, &experts, &mut act, &mut out).unwrap();
+                    let (picks, mut out) = (experts.map(|(e, wt)| (0, e, wt)), vec![f32::NAN; n]);
+                    node.step(Grid::new(1, 3), &ordered, &picks, &mut Room::default(), &mut out).unwrap();
                     got.iter_mut().zip(&out).for_each(|(g, o)| *g += f64::from(*o));
                 }
                 let scale = want.iter().map(|w: &f64| w.abs()).fold(1.0, f64::max);
                 for (r, (got, want)) in got.iter().zip(&want).enumerate() {
                     assert!((got - want).abs() <= 1e-5 * scale, "{format:?} {split:?} row {r}: {got} {want}");
                 }
+            }
+        }
+    }
+
+    /// Tokens each alone, stepped at once, have each the output that a step of it alone gives, bit for bit, of each
+    /// format: of experts that several of them have, and 0 of a token of none, in a room that a step of other picks
+    /// left.
+    #[test]
+    fn tokens_stepped_at_once_have_each_its_own_output() {
+        let (n, pairs, tokens) = (128, 192, 4);
+        let picks = [(0, 1, 0.3), (0, 3, -0.7), (2, 3, 0.5), (2, 0, 0.125), (2, 1, -0.2), (3, 1, 0.25)];
+        for format in [Format::Nvfp4, Format::Mxfp8] {
+            let layer = Layer::new(format, n, pairs);
+            let source = layer.source(format, n, pairs);
+            let mut x = vec![f32::NAN; tokens * n];
+            for (t, x) in x.chunks_exact_mut(n).enumerate().filter(|&(t, _)| t != 1) {
+                let raw: Vec<f32> = floats(50 + t as u64, n).iter().map(|x| x / 16.0).collect();
+                order(&[&raw], x);
+            }
+            let node = Experts::new(&source, 64..192, |len| Ok::<_, ()>(vec![0; len])).unwrap();
+            let (mut room, mut all) = (Room::default(), vec![f32::NAN; tokens * n]);
+            node.step(Grid::new(1, 3), &x[..2 * n], &picks[..2], &mut room, &mut all[..2 * n]).unwrap();
+            node.step(Grid::new(1, 3), &x, &picks, &mut room, &mut all).unwrap();
+            for t in 0..tokens {
+                let mine: Vec<_> = picks.iter().filter(|p| p.0 == t).map(|&(_, e, wt)| (0, e, wt)).collect();
+                let mut one = vec![f32::NAN; n];
+                match mine.is_empty() {
+                    true => one.fill(0.0),
+                    false => {
+                        node.step(Grid::new(1, 2), &x[t * n..][..n], &mine, &mut Room::default(), &mut one).unwrap()
+                    }
+                }
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&all[t * n..][..n]), bits(&one), "{format:?} token {t}");
             }
         }
     }

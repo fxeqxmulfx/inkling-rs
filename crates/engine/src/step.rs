@@ -2284,7 +2284,7 @@ impl Memory {
 
     /// The experts of a token, after the router: the cache's on the GPU, each node's part of the others, and their sum,
     /// convolved, onto the stream. Of `t` tokens each alone, each token's so: the GPU's of all at once, the token along
-    /// x, the nodes' of one after another, and their sums, then convolved as a batch's are.
+    /// x, the nodes' of all at once too, and their sums, then convolved as a batch's are.
     fn token_experts(
         &mut self,
         g: &mut Graph<'static>,
@@ -2403,11 +2403,11 @@ impl Memory {
                 Ok(())
             });
         }
-        // Each node's part of the others, of each token in turn.
+        // Each node's part of the others, of the tokens at once, each token's as of it alone.
         for (p, &(place, threads)) in cpus.iter().enumerate() {
             let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
             let uses = (p == 0).then(|| given.uses.clone());
-            let (mut ordered, mut act) = (vec![0.0; n], vec![0.0; USED * node.pairs().len()]);
+            let (room, mut picks, mut ordered) = (m.rooms[p].clone(), vec![], vec![0.0; tn]);
             let access = (
                 m.xn_host.part(..tn),
                 m.ids_host.part(..t * USED),
@@ -2418,26 +2418,23 @@ impl Memory {
                 if let Some(uses) = &uses {
                     uses.add(ip, ids, &held.all());
                 }
-                let tokens = xn.chunks_exact(n).zip(ids.as_chunks::<USED>().0.iter().zip(wts.as_chunks::<USED>().0));
-                for ((xn, (ids, wts)), out) in tokens.zip(out.chunks_exact_mut(n)) {
-                    let mut misses = [(0, 0.0); USED];
-                    let mut count = 0;
-                    for (&id, &wt) in ids.iter().zip(wts) {
-                        if held.get(id as usize) == NONE && count < USED {
-                            misses[count] = (id as usize, wt);
-                            count += 1;
-                        }
+                picks.clear();
+                let tokens = xn.chunks_exact(n).zip(ids.as_chunks::<USED>().0).zip(wts.as_chunks::<USED>().0);
+                for (i, ((xn, ids), wts)) in tokens.enumerate() {
+                    let first = picks.len();
+                    let misses = ids.iter().zip(wts).filter(|&(&id, _)| held.get(id as usize) == NONE);
+                    picks.extend(misses.map(|(&id, &wt)| (i, id as usize, wt)));
+                    if picks.len() > first {
+                        order(&[xn], &mut ordered[i * n..(i + 1) * n]);
                     }
-                    // A token whose experts the GPU all has gives a part of 0, with no launch to wake the node's
-                    // threads.
-                    if count == 0 {
-                        out.fill(0.0);
-                        continue;
-                    }
-                    order(&[xn], &mut ordered);
-                    node.step(place.grid(1, threads).spin(NODE_SPIN), &ordered, &misses[..count], &mut act, out)?;
                 }
-                Ok(())
+                // Tokens whose experts the GPU all has give parts of 0, with no launch to wake the node's threads.
+                if picks.is_empty() {
+                    out.fill(0.0);
+                    return Ok(());
+                }
+                let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
+                Ok(node.step(place.grid(1, threads).spin(NODE_SPIN), &ordered, &picks, &mut room, out)?)
             });
         }
         // Their sum, convolved, onto the stream: of a token, in one launch; of tokens each alone, the sums as one
