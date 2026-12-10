@@ -1666,8 +1666,8 @@ impl Memory {
 
     /// The attention of a visit: K and V of the tokens into its slot's caches, the queries and relative states clipped,
     /// the attention, and the output's projection and convolution onto the stream. Of a token, the relative biases,
-    /// the partials of its keys and their merge, and of tokens `alone` each so, one after another; of a batch,
-    /// `flash`.
+    /// the partials of its keys and their merge, and of tokens `alone` each so, the K and V of each after the one's
+    /// before; of a batch, `flash`.
     fn attention(
         &mut self,
         g: &mut Graph<'static>,
@@ -1702,60 +1702,64 @@ impl Memory {
         // A token's projections, k's and v's after q's, and of tokens each alone, each token's after the one's before.
         let of = |i: usize, r: &Range<usize>| i * all + r.start..i * all + r.end;
         if alone {
-            // A token's in one launch, which takes the relative biases straight from the relative states: of tokens
-            // each alone, a launch each, one after another, as the rings of K and V go on, and their history.
+            // The tokens' in one launch, which takes the relative biases straight from the relative states, and the K
+            // and V of each token after the one's before, as the rings of K and V go on, and their history.
             let (drafts, lk) = (m.drafts(), m.rings_k.len());
-            for i in 0..t {
-                let row = move |pos: &[u32]| (cap - 1 - (pos.first().map_or(0, |&p| p as usize) + i) % cap) as u32;
-                let (k, w, kv) = (given.kernels.clone(), given.weights.clone(), m.kv.clone());
-                let at = |rows: &Rows, part: usize| {
-                    rows.parts.get(part).map_or(0..0, |p| of(i, &(rows.at.start + p.start..rows.at.start + p.end)))
-                };
-                let (has_kt, has_vt) = (l.k.parts.len() > 1, l.v.parts.len() > 1);
-                let heads = (
-                    m.pos.part(..),
-                    (m.qproj.part(at(&l.k, 0)), m.qproj.part(at(&l.k, 1))),
-                    (m.qproj.part(at(&l.v, 0)), m.qproj.part(at(&l.v, 1))),
-                );
-                let rings = (m.rings_k.part_mut(ring.clone()), m.rings_v.part_mut(ring.clone()));
-                let hist = if drafts { i * lk + ring.start..i * lk + ring.end } else { 0..ring.len() };
-                let hists = (m.hist_k.part_mut(hist.clone()), m.hist_v.part_mut(hist));
-                let (q, bias) = (m.q.part_mut(i * nh..(i + 1) * nh), m.bias.part_mut(i * eh..(i + 1) * eh));
-                let queries = (post(i..i + 1), m.qproj.part(of(i, &qp)), m.qproj.part(of(i, &rp)), q, bias);
-                let access = ((heads, rings), hists, queries);
-                gpu.call(
-                    g,
-                    access,
-                    move |(
-                        ((pos, (kh, kt), (vh, vt)), (mut kr, mut vr)),
-                        (mut kd, mut vd),
-                        (post, qx, rx, mut q, mut bias),
-                    )|
-                          -> Done {
-                        if extent > 1024 {
-                            return Err(format!(
-                                "relative biases of {extent} distances; the engine takes 1024 at most"
-                            )
-                            .into());
-                        }
-                        let (l, ([kc, vc], at)) = (&w.layers[ip], kv.caches(il)?);
-                        let (mut kc, mut vc) = (kc.borrow_mut(), vc.borrow_mut());
-                        let (mut kc, mut vc) = (part_mut(&mut kc, at.clone())?, part_mut(&mut vc, at)?);
-                        let none = || w.no_taps.part(..).ok_or("no taps");
-                        let kt = if has_kt { kt } else { none()? };
-                        let vt = if has_vt { vt } else { none()? };
-                        let (g, row) = (grid([11, HEADS, 1], [128, 1, 1]), row(pos));
-                        let (kc, vc, (kw, vw)) = (&mut kc, &mut vc, (&l.k_conv, &l.v_conv));
-                        let (qs, rs, rproj) = (&l.q_clip, &l.rel_clip, &l.rel_proj);
-                        let (e32, clips) = (extent as u32, (qk_clip, rel_clip));
-                        k.vector.prep(
-                            g, &kh, &kt, kw, &mut kr, &mut kd, kc, &vh, &vt, vw, &mut vr, &mut vd, vc, &qx, qs, &rx,
-                            rs, &post, &mut q, rproj, &mut bias, row, e32, cscale, clips.0, clips.1, eps,
-                        )?;
-                        Ok(())
-                    },
-                );
-            }
+            let (k, w, kv) = (given.kernels.clone(), given.weights.clone(), m.kv.clone());
+            let tokens = |r: &Range<usize>| of(0, r).start..of(t - 1, r).end;
+            let at = |rows: &Rows, part: usize| {
+                rows.parts.get(part).map_or(0..0, |p| tokens(&(rows.at.start + p.start..rows.at.start + p.end)))
+            };
+            let (has_kt, has_vt) = (l.k.parts.len() > 1, l.v.parts.len() > 1);
+            let heads = (
+                m.pos.part(..),
+                (m.qproj.part(at(&l.k, 0)), m.qproj.part(at(&l.k, 1))),
+                (m.qproj.part(at(&l.v, 0)), m.qproj.part(at(&l.v, 1))),
+            );
+            let rings = (m.rings_k.part_mut(ring.clone()), m.rings_v.part_mut(ring.clone()));
+            // Of tokens whose step keeps the rings after each, a token's after the one's before; else the last's.
+            let (hist, slots) = match drafts {
+                true => (ring.start..(t - 1) * lk + ring.end, lk / ring.len()),
+                false => (0..ring.len(), 0),
+            };
+            let hists = (m.hist_k.part_mut(hist.clone()), m.hist_v.part_mut(hist));
+            let (q, bias) = (m.q.part_mut(..t * nh), m.bias.part_mut(..t * eh));
+            let queries = (post(0..t), m.qproj.part(tokens(&qp)), m.qproj.part(tokens(&rp)), q, bias);
+            let access = ((heads, rings), hists, queries);
+            let strides = [all, if has_kt { all } else { 0 }, if has_vt { all } else { 0 }, slots].map(|s| s as u32);
+            gpu.call(
+                g,
+                access,
+                move |(
+                    ((pos, (kh, kt), (vh, vt)), (mut kr, mut vr)),
+                    (mut kd, mut vd),
+                    (post, qx, rx, mut q, mut bias),
+                )|
+                      -> Done {
+                    if extent > 1024 {
+                        return Err(
+                            format!("relative biases of {extent} distances; the engine takes 1024 at most").into()
+                        );
+                    }
+                    let (l, ([kc, vc], at)) = (&w.layers[ip], kv.caches(il)?);
+                    let (mut kc, mut vc) = (kc.borrow_mut(), vc.borrow_mut());
+                    let (mut kc, mut vc) = (part_mut(&mut kc, at.clone())?, part_mut(&mut vc, at)?);
+                    let none = || w.no_taps.part(..).ok_or("no taps");
+                    let kt = if has_kt { kt } else { none()? };
+                    let vt = if has_vt { vt } else { none()? };
+                    let g = grid([11, HEADS, t], [128, 1, 1]);
+                    let row = (cap - 1 - pos.first().map_or(0, |&p| p as usize) % cap) as u32;
+                    let (kc, vc, (kw, vw)) = (&mut kc, &mut vc, (&l.k_conv, &l.v_conv));
+                    let (qs, rs, rproj) = (&l.q_clip, &l.rel_clip, &l.rel_proj);
+                    let ([stride, ks, vs, hs], e32, clips) = (strides, extent as u32, (qk_clip, rel_clip));
+                    k.vector.prep(
+                        g, &kh, &kt, kw, &mut kr, &mut kd, kc, &vh, &vt, vw, &mut vr, &mut vd, vc, &qx, qs, &rx, rs,
+                        &post, &mut q, rproj, &mut bias, t32, stride, ks, vs, hs, row, cap as u32, e32, cscale,
+                        clips.0, clips.1, eps,
+                    )?;
+                    Ok(())
+                },
+            );
             if let (Some(far), Some(j)) = (&mut m.far, full) {
                 far.keep(g, gpu, &given.kernels, &m.kv, &m.pos, il, j, t);
             }

@@ -419,15 +419,20 @@ pub mod kernels {
         st.global.f32([at], y);
     }
 
-    /// The attention's inputs of a token, a launch of a grid `[11][24]` of blocks of 128, each `ctaid.x` a part of the
-    /// work for head `ctaid.y`. Blocks `ctaid.x < 8` the relative bias of each distance `d` from `128 ctaid.x` below
-    /// `extent`, at most 1024, and head `h`, `bias[d][h] = r[h] . rproj[.][d]`: `r` the head's 16 floats of `rx` times
-    /// `rs`, clipped to the norm `rclip`, times `post`, and `rproj` the BF16 profiles `[16][extent]`. Block 8 the
-    /// head's 128 floats of `qx` times `qs`, clipped to the norm `clip`, times `post`, into `q`. Block 9 the K of kv
-    /// head `ctaid.y < 8`, a thread a channel of its 128: the short convolution of `kproj` `[1024]` with its ring
-    /// `kring` and weights `kw`, `[1024][4]`, and the head's 4 taps `ktaps` `[8][4]`, times `cscale`, clipped to the
-    /// norm `clip`, into row `row` of `kcache` `[.][1024]` as f16, the token's input joining the ring, which `khist`
-    /// is given as well; block 10 its V so, over its rms with `eps`.
+    /// The attention's inputs of `tokens` tokens each alone, a launch of a grid `[11][24][tokens]` of blocks of 128,
+    /// each `ctaid.x` a part of the work for head `ctaid.y`, of token `ctaid.z` where the work is a token's. A token's
+    /// rows of `kproj`, `vproj`, `qx` and `rx` are `stride` floats past the one's before, and of `ktaps` and `vtaps`
+    /// `kstride` and `vstride`, 0 where the tokens share their taps. Blocks `ctaid.x < 8` the relative bias of each
+    /// distance `d` from `128 ctaid.x` below `extent`, at most 1024, and head `h`, `bias[d][h] = r[h] . rproj[.][d]`:
+    /// `r` the head's 16 floats of `rx` times `rs`, clipped to the norm `rclip`, times the token's `post`, and `rproj`
+    /// the BF16 profiles `[16][extent]`, a token's biases `24 extent` floats past the one's before. Block 8 the head's
+    /// 128 floats of `qx` times `qs`, clipped to the norm `clip`, times `post`, into the token's of `q`,
+    /// `[tokens][24][128]`. Block 9 of token 0 the K of kv head `ctaid.y < 8` of each token in turn, a thread a channel
+    /// of its 128: the short convolution of `kproj` `[1024]` with its ring `kring` and weights `kw`, `[1024][4]`, and
+    /// the head's 4 taps `ktaps` `[8][4]`, times `cscale`, clipped to the norm `clip`, into the row of `kcache`
+    /// `[rows][1024]` of the token's position as f16: token 0's `row`, and down, round from `rows - 1` past row 0. The
+    /// token's input joins the ring, which `khist` is given as well, `[tokens][slots][1024][4]` of rings, or the last
+    /// token's alone where `slots` is 0. Block 10 its V so, over its rms with `eps`.
     pub extern "ptx-kernel" fn prep(
         kproj: *const f32,
         ktaps: *const f32,
@@ -449,7 +454,13 @@ pub mod kernels {
         q: *mut f32,
         rproj: *const u16,
         bias: *mut f32,
+        tokens: u32,
+        stride: u32,
+        kstride: u32,
+        vstride: u32,
+        slots: u32,
         row: u32,
+        rows: u32,
         extent: u32,
         cscale: f32,
         clip: f32,
@@ -457,15 +468,20 @@ pub mod kernels {
         eps: f32,
     ) {
         let sums: shared<[f32; 128]>;
-        let (bx, by, t, base, i, e, k, mine): (u32, u32, u32, u32, u32, u32, u32, u32);
+        let (bx, by, bz, t, base, i, e, k, mine): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let (role, inside): (pred, pred);
         let at: u64;
         mov.u32(bx, ctaid.x);
         mov.u32(by, ctaid.y);
+        mov.u32(bz, ctaid.z);
         mov.u32(t, tid.x);
         mov.u32(base, sums);
         setp.lt.u32(inside, t, 128);
         setp.ge.u32(role, by, 24);
+        if role {
+            ret();
+        }
+        setp.ge.u32(role, bz, tokens);
         if role {
             ret();
         }
@@ -476,7 +492,7 @@ pub mod kernels {
             bra(queries);
         }
         {
-            let (d, bits): (u32, u32);
+            let (d, bits, own): (u32, u32, u32);
             let past: pred;
             mad.lo.u32(d, bx, 128, t);
             setp.ge.u32(past, d, extent);
@@ -487,7 +503,8 @@ pub mod kernels {
             let pr: u16;
             for j in 0..16 {
                 mad.lo.u32(e, by, 16, j as u32);
-                mad.wide.u32(at, e, 4, rx);
+                mad.lo.u32(own, bz, stride, e);
+                mad.wide.u32(at, own, 4, rx);
                 ld.global.nc.f32(rv[j], [at]);
                 mad.wide.u32(at, e, 4, rs);
                 ld.global.nc.f32(sv, [at]);
@@ -504,7 +521,8 @@ pub mod kernels {
             div.rn.f32(f, rclip, f);
             min.f32(f, f, 1.0);
             max.f32(f, f, 0.0);
-            ld.global.nc.f32(p, [post]);
+            mad.wide.u32(at, bz, 4, post);
+            ld.global.nc.f32(p, [at]);
             mul.rn.f32(f, f, p);
             mov.f32(sum, 0.0);
             for j in 0..16 {
@@ -519,6 +537,8 @@ pub mod kernels {
                 fma.rn.f32(sum, sv, pv, sum);
             }
             mad.lo.u32(e, d, 24, by);
+            mul.lo.u32(own, extent, 24);
+            mad.lo.u32(e, bz, own, e);
             mad.wide.u32(at, e, 4, bias);
             st.global.f32([at], sum);
             ret();
@@ -534,7 +554,8 @@ pub mod kernels {
             mad.lo.u32(i, by, 128, t);
             mov.f32(v, 0.0);
             mov.f32(sc, 0.0);
-            mad.wide.u32(at, i, 4, qx);
+            mad.lo.u32(e, bz, stride, i);
+            mad.wide.u32(at, e, 4, qx);
             if inside {
                 ld.global.nc.f32(v, [at]);
             }
@@ -560,46 +581,49 @@ pub mod kernels {
             div.rn.f32(f, clip, f);
             min.f32(f, f, 1.0);
             max.f32(f, f, 0.0);
-            ld.global.nc.f32(p, [post]);
+            mad.wide.u32(at, bz, 4, post);
+            ld.global.nc.f32(p, [at]);
             mul.rn.f32(f, f, p);
             mul.rn.f32(v, v, f);
-            mad.wide.u32(at, i, 4, q);
+            mad.lo.u32(e, bz, 3072, i);
+            mad.wide.u32(at, e, 4, q);
             if inside {
                 st.global.f32([at], v);
             }
             ret();
         }
+        // K and V, of each token in turn, by the blocks of token 0.
         label(keys);
+        setp.gt.u32(role, bx, 10);
+        if role {
+            ret();
+        }
+        setp.ge.u32(role, by, 8);
+        if role {
+            ret();
+        }
+        setp.ge.u32(role, bz, 1);
+        if role {
+            ret();
+        }
         setp.gt.u32(role, bx, 9);
         if role {
             bra(values);
         }
         // The K of kv head `by`.
-        setp.ge.u32(role, by, 8);
-        if role {
-            ret();
-        }
         {
             let (y, x, sq, v, f, z): (f32, f32, f32, f32, f32, f32);
             let (tp, h, wt): ([f32; 4], [f32; 3], [f32; 4]);
+            let (j, r): (u32, u32);
+            let past: pred;
             mad.lo.u32(i, by, 128, t);
-            for j in 0..4 {
-                mad.lo.u32(e, by, 4, j as u32);
-                mad.wide.u32(at, e, 4, ktaps);
-                ld.global.nc.f32(tp[j], [at]);
+            for n in 0..4 {
+                mov.f32(wt[n], 0.0);
             }
-            mov.f32(x, 0.0);
-            for j in 0..4 {
-                mov.f32(wt[j], 0.0);
-            }
-            for j in 0..3 {
-                mov.f32(h[j], 0.0);
+            for n in 0..3 {
+                mov.f32(h[n], 0.0);
             }
             mov.f32(z, 0.0);
-            mad.wide.u32(at, i, 4, kproj);
-            if inside {
-                ld.global.nc.f32(x, [at]);
-            }
             mad.wide.u32(at, i, 16, kw);
             if inside {
                 ld.global.nc.v4.f32((wt[0], wt[1], wt[2], wt[3]), [at]);
@@ -607,6 +631,24 @@ pub mod kernels {
             mad.wide.u32(at, i, 16, kring);
             if inside {
                 ld.global.v4.f32((h[0], h[1], h[2], z), [at]);
+            }
+            mov.u32(j, 0);
+            label(key_tokens);
+            setp.ge.u32(past, j, tokens);
+            if past {
+                bra(keys_done);
+            }
+            for n in 0..4 {
+                mad.lo.u32(e, by, 4, n as u32);
+                mad.lo.u32(e, j, kstride, e);
+                mad.wide.u32(at, e, 4, ktaps);
+                ld.global.nc.f32(tp[n], [at]);
+            }
+            mov.f32(x, 0.0);
+            mad.lo.u32(e, j, stride, i);
+            mad.wide.u32(at, e, 4, kproj);
+            if inside {
+                ld.global.nc.f32(x, [at]);
             }
             conv(y, x, h, wt, tp, cscale);
             mul.rn.f32(sq, y, y);
@@ -617,8 +659,8 @@ pub mod kernels {
             }
             bar.sync(0);
             mov.f32(sq, 0.0);
-            for j in 0..4 {
-                ld.shared.f32(v, [base + 128 * j]);
+            for n in 0..4 {
+                ld.shared.f32(v, [base + 128 * n]);
                 add.rn.f32(sq, sq, v);
             }
             // clip / (|k| + 1e-6), at most 1.
@@ -630,52 +672,63 @@ pub mod kernels {
             mul.rn.f32(y, y, f);
             let half: f16;
             cvt.rn.f16.f32(half, y);
-            mad.lo.u32(e, row, 1024, i);
+            // The row of the token's position: the rows go down from token 0's, and past row 0 on from the last.
+            setp.gt.u32(past, j, row);
+            if past {
+                bra(key_wrapped);
+            }
+            sub.u32(r, row, j);
+            mad.lo.u32(e, r, 1024, i);
             mad.wide.u32(at, e, 2, kcache);
             if inside {
                 st.global.b16([at], half);
             }
+            bra(key_stored);
+            label(key_wrapped);
+            add.u32(r, row, rows);
+            sub.u32(r, r, j);
+            mad.lo.u32(e, r, 1024, i);
+            mad.wide.u32(at, e, 2, kcache);
+            if inside {
+                st.global.b16([at], half);
+            }
+            label(key_stored);
+            mov.f32(h[0], h[1]);
+            mov.f32(h[1], h[2]);
+            mov.f32(h[2], x);
+            mul.lo.u32(e, j, slots);
+            mul.lo.u32(e, e, 4096);
+            mad.lo.u32(e, i, 4, e);
+            mad.wide.u32(at, e, 4, khist);
+            if inside {
+                st.global.v4.f32([at], (h[0], h[1], h[2], z));
+            }
+            // Each thread's sum of the round is read before the next round's.
+            bar.sync(0);
+            add.u32(j, j, 1);
+            bra(key_tokens);
+            label(keys_done);
             mad.wide.u32(at, i, 16, kring);
             if inside {
-                st.global.v4.f32([at], (h[1], h[2], x, z));
+                st.global.v4.f32([at], (h[0], h[1], h[2], z));
             }
-            mad.wide.u32(at, i, 16, khist);
-            if inside {
-                st.global.v4.f32([at], (h[1], h[2], x, z));
-            }
-            ret();
-        }
-        label(values);
-        setp.gt.u32(role, bx, 10);
-        if role {
             ret();
         }
         // The V of kv head `by`.
-        setp.ge.u32(role, by, 8);
-        if role {
-            ret();
-        }
+        label(values);
         {
             let (y, x, sq, v, f, z): (f32, f32, f32, f32, f32, f32);
             let (tp, h, wt): ([f32; 4], [f32; 3], [f32; 4]);
+            let (j, r): (u32, u32);
+            let past: pred;
             mad.lo.u32(i, by, 128, t);
-            for j in 0..4 {
-                mad.lo.u32(e, by, 4, j as u32);
-                mad.wide.u32(at, e, 4, vtaps);
-                ld.global.nc.f32(tp[j], [at]);
+            for n in 0..4 {
+                mov.f32(wt[n], 0.0);
             }
-            mov.f32(x, 0.0);
-            for j in 0..4 {
-                mov.f32(wt[j], 0.0);
-            }
-            for j in 0..3 {
-                mov.f32(h[j], 0.0);
+            for n in 0..3 {
+                mov.f32(h[n], 0.0);
             }
             mov.f32(z, 0.0);
-            mad.wide.u32(at, i, 4, vproj);
-            if inside {
-                ld.global.nc.f32(x, [at]);
-            }
             mad.wide.u32(at, i, 16, vw);
             if inside {
                 ld.global.nc.v4.f32((wt[0], wt[1], wt[2], wt[3]), [at]);
@@ -683,6 +736,24 @@ pub mod kernels {
             mad.wide.u32(at, i, 16, vring);
             if inside {
                 ld.global.v4.f32((h[0], h[1], h[2], z), [at]);
+            }
+            mov.u32(j, 0);
+            label(value_tokens);
+            setp.ge.u32(past, j, tokens);
+            if past {
+                bra(values_done);
+            }
+            for n in 0..4 {
+                mad.lo.u32(e, by, 4, n as u32);
+                mad.lo.u32(e, j, vstride, e);
+                mad.wide.u32(at, e, 4, vtaps);
+                ld.global.nc.f32(tp[n], [at]);
+            }
+            mov.f32(x, 0.0);
+            mad.lo.u32(e, j, stride, i);
+            mad.wide.u32(at, e, 4, vproj);
+            if inside {
+                ld.global.nc.f32(x, [at]);
             }
             conv(y, x, h, wt, tp, cscale);
             mul.rn.f32(sq, y, y);
@@ -693,8 +764,8 @@ pub mod kernels {
             }
             bar.sync(0);
             mov.f32(sq, 0.0);
-            for j in 0..4 {
-                ld.shared.f32(v, [base + 128 * j]);
+            for n in 0..4 {
+                ld.shared.f32(v, [base + 128 * n]);
                 add.rn.f32(sq, sq, v);
             }
             // 1 / sqrt(mean(v²) + eps).
@@ -705,18 +776,44 @@ pub mod kernels {
             mul.rn.f32(y, y, f);
             let half: f16;
             cvt.rn.f16.f32(half, y);
-            mad.lo.u32(e, row, 1024, i);
+            // The row of the token's position: the rows go down from token 0's, and past row 0 on from the last.
+            setp.gt.u32(past, j, row);
+            if past {
+                bra(value_wrapped);
+            }
+            sub.u32(r, row, j);
+            mad.lo.u32(e, r, 1024, i);
             mad.wide.u32(at, e, 2, vcache);
             if inside {
                 st.global.b16([at], half);
             }
+            bra(value_stored);
+            label(value_wrapped);
+            add.u32(r, row, rows);
+            sub.u32(r, r, j);
+            mad.lo.u32(e, r, 1024, i);
+            mad.wide.u32(at, e, 2, vcache);
+            if inside {
+                st.global.b16([at], half);
+            }
+            label(value_stored);
+            mov.f32(h[0], h[1]);
+            mov.f32(h[1], h[2]);
+            mov.f32(h[2], x);
+            mul.lo.u32(e, j, slots);
+            mul.lo.u32(e, e, 4096);
+            mad.lo.u32(e, i, 4, e);
+            mad.wide.u32(at, e, 4, vhist);
+            if inside {
+                st.global.v4.f32([at], (h[0], h[1], h[2], z));
+            }
+            bar.sync(0);
+            add.u32(j, j, 1);
+            bra(value_tokens);
+            label(values_done);
             mad.wide.u32(at, i, 16, vring);
             if inside {
-                st.global.v4.f32([at], (h[1], h[2], x, z));
-            }
-            mad.wide.u32(at, i, 16, vhist);
-            if inside {
-                st.global.v4.f32([at], (h[1], h[2], x, z));
+                st.global.v4.f32([at], (h[0], h[1], h[2], z));
             }
         }
     }
