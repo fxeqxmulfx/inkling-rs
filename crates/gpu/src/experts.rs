@@ -467,11 +467,12 @@ pub mod kernels {
     /// `UP` and of 32 else, and its `y` `8 outs` floats on, each as one token's. A thread loads its expert's slot and
     /// index at once, and the codes once it has the slot, beside the expert's factor.
     ///
-    /// A thread loads the codes and scales of 3 runs before it uses any, and only the bytes of its own rows, past L1,
-    /// which keeps the input. With `UP`, thread `(x, y)` has rows `2y` and `2y + 1`, the gate and up rows of the warp's
-    /// pair `y`, and runs `x` and every 8th after, so that a row of 72 runs is 9 a lane and the input of a run serves 2
-    /// rows. Else thread `(x, y)` has row `x` and runs `y` and every 4th after, so that a row of 36 runs is 9 a lane,
-    /// and the warp reads 4 runs of each of its 8 rows at once.
+    /// A thread loads the codes and scales of 3 runs before it uses any, and only the bytes of its own rows: the codes
+    /// past L1, which keeps the input and the scales, a sector of which serves 2 to 4 loads of the warp's. With `UP`,
+    /// thread `(x, y)` has rows `2y` and `2y + 1`, the gate and up rows of the warp's pair `y`, and runs `x` and every
+    /// 8th after, so that a row of 72 runs is 9 a lane and the input of a run serves 2 rows. Else thread `(x, y)` has
+    /// row `x` and runs `y` and every 4th after, so that a row of 36 runs is 9 a lane, and the warp reads 4 runs of
+    /// each of its 8 rows at once.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn nvfp4<const UP: usize>(
         codes: *const u32,
@@ -596,7 +597,7 @@ pub mod kernels {
                     mov.u16(sc[2 * u + r], 0);
                     if has[u] {
                         ld.global.nc.L1__no_allocate.v4.u32((w[v], w[v + 1], w[v + 2], w[v + 3]), [at]);
-                        ld.global.nc.L1__no_allocate.u16(sc[2 * u + r], [at_s]);
+                        ld.global.nc.u16(sc[2 * u + r], [at_s]);
                     }
                 }
             }
@@ -659,7 +660,7 @@ pub mod kernels {
                 mov.u16(sc[u], 0);
                 if has[u] {
                     ld.global.nc.L1__no_allocate.v4.u32((w[4 * u], w[4 * u + 1], w[4 * u + 2], w[4 * u + 3]), [at]);
-                    ld.global.nc.L1__no_allocate.u16(sc[u], [at_s]);
+                    ld.global.nc.u16(sc[u], [at_s]);
                 }
             }
             mad.lo.u32(xe, k, xstride, q);
