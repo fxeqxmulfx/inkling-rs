@@ -4,17 +4,19 @@
 #[kernite_macros::kernels]
 pub mod kernels {
     /// The attention of a batch of `tokens` at positions `pos` on, of query head `3 ctaid.x + j` of kv head `ctaid.x`, by
-    /// the softmax of each key's score as it comes, of tiles of 16 queries by 16 keys. A block is a warp, `[4][8]`, lane
-    /// `tid.x + 4 tid.y`, whose 16 queries are tokens `8 ctaid.y + i` and `8 (ctaid.y + nctaid.y) + i`, `i < 8`, as the
-    /// rows of `mma`'s tiles have them: the scores are `Q K^T` of each 16 keys, and the output `V^T P^T`, of 8 tiles of
-    /// 16 dimensions, so that P is the second's operand as the first leaves it.
+    /// the softmax of each key's score as it comes, of tiles of 16 queries by 16 keys. A block is a warp, `[4][2][4]`,
+    /// lane `c + 4 g` of `c = tid.x` and `g = tid.y + 2 tid.z`, whose 16 queries are tokens `16 ctaid.y + i`, `i < 16`,
+    /// the rows of `mma`'s tiles: the scores are `Q K^T` of each 16 keys, and the output `V^T P^T`, of 8 tiles of 16
+    /// dimensions, so that P is the second's operand as the first leaves it. The warp puts each 16 keys' V in shared
+    /// memory, 8 bytes at a time, which `ldmatrix` takes back transposed: loaded a value at a time, V took a third of
+    /// the kernel's time.
     ///
     /// `q` `[tokens][24][128]` are the queries, `r` `[tokens][24][16]` their relative states, and `qp` `[tokens][4
     /// qstride]` has the sinks at `sinks` and the gates at `4 gates` of each token's floats. The caches `k` and `v`
     /// `[cap][8][128]` are f16, the row of position `p` `cap - 1 - p % cap`, which hold the batch's keys and those
-    /// before. A block reads the keys back from that of its last token, `P = pos + 8 (ctaid.y + nctaid.y) + 7`, to its
-    /// first token's window or to position 0, `cap` at most, from P's row to the cache's end and then from its start: the
-    /// cache holds them, `window + 8 nctaid.y + 7` or `P + 1`. `window` is a sliding window's, or `cap` for one of all
+    /// before. A block reads the keys back from that of its last token, `P = pos + 16 ctaid.y + 15`, to its first
+    /// token's window or to position 0, `cap` at most, from P's row to the cache's end and then from its start: the
+    /// cache holds them, `window + 15` or `P + 1`. `window` is a sliding window's, or `cap` for one of all
     /// positions. A key at distance `d` from a query, 0 to `window - 1`, scores `scale q . k - sink`, plus `r . proj[pad
     /// + d]`, `proj` the BF16 profiles `[pad + extent][16]` as words, the first `pad` rows 0, `16 nctaid.y` at least,
     /// and 0 past them; the others none, as the keys of the positions after the batch's that a block reads. A term of
@@ -45,14 +47,23 @@ pub mod kernels {
         merged: u32,
         scale: f32,
     ) {
-        let (c, g, h, kvh, y, ny, e, total, tmax): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let (c, g, h, kvh, y, e, total, tmax): (u32, u32, u32, u32, u32, u32, u32, u32);
         let (past, inside): (pred, pred);
         let at: u64;
+        // V's 16 keys of a tile, as 256 rows of 8 dimensions of a key: lane L has rows `L + 32 u`, of key `L % 8 + 8
+        // (u % 2)` and dimensions `8 (L / 8 + 4 (u / 2))` on.
+        let vs: shared<[u32; 1024], 16>;
+        let (gy, gz, kl, mine): (u32, u32, u32, u32);
         mov.u32(c, tid.x);
-        mov.u32(g, tid.y);
+        mov.u32(gy, tid.y);
+        mov.u32(gz, tid.z);
+        mad.lo.u32(g, gz, 2, gy);
+        mad.lo.u32(kl, gy, 4, c);
+        mad.lo.u32(mine, gz, 8, kl);
+        mov.u32(e, vs);
+        mad.lo.u32(mine, mine, 16, e);
         mov.u32(kvh, ctaid.x);
         mov.u32(y, ctaid.y);
-        mov.u32(ny, nctaid.y);
         setp.ge.u32(past, kvh, 8);
         if past {
             ret();
@@ -65,14 +76,11 @@ pub mod kernels {
         // The queries of rows g and g + 8, `qt[0]` and `qt[1]`, and how far each is before the block's last token.
         let qt: [u32; 2];
         let off: [f32; 2];
-        shl.b32(qt[0], y, 3);
+        shl.b32(qt[0], y, 4);
         add.u32(qt[0], qt[0], g);
-        add.u32(qt[1], y, ny);
-        shl.b32(qt[1], qt[1], 3);
-        add.u32(qt[1], qt[1], g);
-        add.u32(tmax, y, ny);
-        shl.b32(tmax, tmax, 3);
-        add.u32(tmax, tmax, 7);
+        add.u32(qt[1], qt[0], 8);
+        shl.b32(tmax, y, 4);
+        add.u32(tmax, tmax, 15);
         setp.gt.u32(past, tmax, pad);
         if past {
             ret();
@@ -160,9 +168,9 @@ pub mod kernels {
             mov.f32(o[i], 0.0);
         }
         // P's row, `t - 1 - P` for the least multiple `t` of `cap` past P: key `i` back from P is at row `row0 + i`, less
-        // `cap` past the cache's end. The keys go back to the first query's window, `pos + 8 ctaid.y + 1 - window`, or
+        // `cap` past the cache's end. The keys go back to the first query's window, `pos + 16 ctaid.y + 1 - window`, or
         // to position 0, `cap` at most: `ft` of them, as a float.
-        let (row0, newest, kb, key, ce, cv, lap, wide, known): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let (row0, newest, kb, key, ce, cv8, lap, wide, known): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let (ft, fo, fw): (f32, f32, f32);
         add.u32(newest, pos, tmax);
         mov.u32(lap, cap);
@@ -185,7 +193,7 @@ pub mod kernels {
         }
         sub.u32(row0, lap, newest);
         sub.u32(row0, row0, 1);
-        shl.b32(e, y, 3);
+        shl.b32(e, y, 4);
         add.u32(e, e, pos);
         cvt.rn.f32.u32(fo, e);
         add.rn.f32(fo, fo, 1.0);
@@ -198,11 +206,9 @@ pub mod kernels {
         cvt.rn.f32.u32(fw, cap);
         min.f32(ft, ft, fw);
         mul.lo.u32(ce, cap, 512);
-        shl.b32(cv, ce, 1);
-        // The keys of the first query's window, `8 nctaid.y + 7 + window`, and of the positions to P's.
-        shl.b32(wide, ny, 3);
-        add.u32(wide, wide, 7);
-        add.u32(wide, wide, window);
+        mul.lo.u32(cv8, cap, 256);
+        // The keys of the first query's window, `15 + window`, and of the positions to P's.
+        add.u32(wide, window, 15);
         add.u32(known, newest, 1);
         // Two runs of rows: from P's to the cache's end, `ca` of them, keys 0 on; then from its start to P's, keys `ca`
         // on. A run's keys past it are -inf.
@@ -236,6 +242,32 @@ pub mod kernels {
             setp.ge.u32(past, first, known);
             if past {
                 bra(run_done);
+            }
+            // V's 16 keys from `kb`, of the lane's rows, 8 bytes at a time, 0 past the cache: loaded with K's, so that
+            // the warp waits for both at once.
+            let vp: [b16; 64];
+            for u in 0..8 {
+                let (vrow, d8): (u32, u32);
+                add.u32(vrow, kb, kl);
+                add.u32(vrow, vrow, (8 * (u % 2)) as u32);
+                if run == 0 {
+                    add.u32(vrow, vrow, row0);
+                }
+                add.u32(d8, gz, (4 * (u / 2)) as u32);
+                for half in 0..2 {
+                    let p = 8 * u + 4 * half;
+                    for i in 0..4 {
+                        mov.b16(vp[p + i], 0);
+                    }
+                    mad.lo.u32(e, vrow, 256, half as u32);
+                    mad.lo.u32(e, kvh, 32, e);
+                    mad.lo.u32(e, d8, 2, e);
+                    setp.lt.u32(inside, e, cv8);
+                    mad.wide.u32(at, e, 8, v);
+                    if inside {
+                        ld.global.nc.v4.b16((vp[p], vp[p + 1], vp[p + 2], vp[p + 3]), [at]);
+                    }
+                }
             }
             // The scores of the 16 keys from `kb`: `s[4 nt + 2 w + p]` of row g + 8w and key `kb + 8 nt + 2c + p`.
             let s: [f32; 8];
@@ -275,14 +307,14 @@ pub mod kernels {
                 }
             }
             // The biases of distance d, row `ki + qt + pk` of `proj`: none where the tile's nearest key and query, its
-            // first key and the warp's first query, are further apart than the profiles go, `first + 8 y - tmax >=
+            // first key and the warp's first query, are further apart than the profiles go, `first + 16 y - tmax >=
             // extent`, as most are of a long prompt's later batches.
             let biases: [f32; 8];
             for i in 0..8 {
                 mov.f32(biases[i], 0.0);
             }
             let (nearest, far): (u32, pred);
-            mad.lo.u32(nearest, y, 8, first);
+            mad.lo.u32(nearest, y, 16, first);
             add.u32(e, extent, tmax);
             setp.ge.u32(far, nearest, e);
             if far {
@@ -404,46 +436,61 @@ pub mod kernels {
                     cvt.rn.f16x2.f32(pb[2 * n + nt], s[4 * nt + 2 * n + 1], s[4 * nt + 2 * n]);
                 }
             }
-            // V^T, as the first: dimensions g and g + 8 of each 16, of keys 2c, 2c + 1, and 8 after.
-            let vkey: [u32; 4];
-            for j in 0..4 {
-                add.u32(vkey[j], kb, (8 * (j / 2) + j % 2) as u32);
-                mad.lo.u32(vkey[j], c, 2, vkey[j]);
+            // V's 16 keys from `kb`, into the lane's rows of shared memory. A lane of a block of more than [4][2][4]
+            // has none.
+            setp.ge.u32(past, c, 4);
+            if past {
+                bra(staged);
             }
-            for mt in 0..8 {
-                let va: [f16x2; 4];
-                for hh in 0..2 {
-                    for kh in 0..2 {
-                        let pair: [f16; 2];
-                        for p in 0..2 {
-                            let (row, col): (u32, u32);
-                            mov.b16(pair[p], 0);
-                            mad.lo.u32(col, kvh, 128, g);
-                            add.u32(col, col, (16 * mt + 8 * hh) as u32);
-                            if run == 0 {
-                                add.u32(row, row0, vkey[2 * kh + p]);
-                            } else {
-                                mov.u32(row, vkey[2 * kh + p]);
-                            }
-                            mad.lo.u32(e, row, 1024, col);
-                            setp.lt.u32(inside, e, cv);
-                            mad.wide.u32(at, e, 2, v);
-                            if inside {
-                                ld.global.nc.b16(pair[p], [at]);
-                            }
-                        }
-                        mov.b32(va[2 * kh + hh], (pair[0], pair[1]));
+            setp.ge.u32(past, gy, 2);
+            if past {
+                bra(staged);
+            }
+            setp.ge.u32(past, gz, 4);
+            if past {
+                bra(staged);
+            }
+            for u in 0..8 {
+                let p = 8 * u;
+                st.shared.v4.b16([mine + 512 * u as u32], (vp[p], vp[p + 1], vp[p + 2], vp[p + 3]));
+                st.shared.v4.b16([mine + (512 * u + 8) as u32], (vp[p + 4], vp[p + 5], vp[p + 6], vp[p + 7]));
+            }
+            label(staged);
+            bar.sync(0);
+            // V^T, as the first operand: of tile mt, dimensions g and g + 8 of its 16, of keys 2c, 2c + 1 and 8 after.
+            // `ldmatrix` of rows `64 mu` on gives, transposed, matrix m of keys 0 to 7 and dimensions `8 (m + 4 mu)`
+            // on, the rows of lanes `8 m` on; of rows `64 mu + 32` on, of keys 8 to 15: those of tile `2 mu + m / 2`.
+            for mu in 0..4 {
+                let (lo, hi): ([f16x2; 4], [f16x2; 4]);
+                ldmatrix
+                    .sync
+                    .aligned
+                    .m8n8
+                    .x4
+                    .trans
+                    .shared
+                    .b16((lo[0], lo[1], lo[2], lo[3]), [mine + (1024 * mu) as u32]);
+                ldmatrix
+                    .sync
+                    .aligned
+                    .m8n8
+                    .x4
+                    .trans
+                    .shared
+                    .b16((hi[0], hi[1], hi[2], hi[3]), [mine + (1024 * mu + 512) as u32]);
+                for z in 0..2 {
+                    let mt = 2 * mu + z;
+                    for n in 0..2 {
+                        mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
+                            (o[8 * mt + 4 * n], o[8 * mt + 4 * n + 1], o[8 * mt + 4 * n + 2], o[8 * mt + 4 * n + 3]),
+                            (lo[2 * z], lo[2 * z + 1], hi[2 * z], hi[2 * z + 1]),
+                            (pb[2 * n], pb[2 * n + 1]),
+                            (o[8 * mt + 4 * n], o[8 * mt + 4 * n + 1], o[8 * mt + 4 * n + 2], o[8 * mt + 4 * n + 3]),
+                        );
                     }
                 }
-                for n in 0..2 {
-                    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
-                        (o[8 * mt + 4 * n], o[8 * mt + 4 * n + 1], o[8 * mt + 4 * n + 2], o[8 * mt + 4 * n + 3]),
-                        (va[0], va[1], va[2], va[3]),
-                        (pb[2 * n], pb[2 * n + 1]),
-                        (o[8 * mt + 4 * n], o[8 * mt + 4 * n + 1], o[8 * mt + 4 * n + 2], o[8 * mt + 4 * n + 3]),
-                    );
-                }
             }
+            bar.sync(0);
             add.u32(kb, kb, 16);
             bra(each_block);
             label(run_done);
@@ -546,12 +593,9 @@ pub mod kernels {
         // Each times the sigmoid of its gate, 1 / (1 + exp(-x)).
         mul.lo.u32(total, tokens, qstride);
         for n in 0..2 {
-            // Token `8 (y + n ny) + g`, as the stores below have it.
+            // Token `16 y + g + 8 n`, as the stores below have it.
             let t: u32;
-            mul.lo.u32(t, ny, n as u32);
-            add.u32(t, t, y);
-            shl.b32(t, t, 3);
-            add.u32(t, t, g);
+            mov.u32(t, qt[n]);
             for mt in 0..8 {
                 let gv: [f32; 4];
                 for i in 0..4 {
@@ -582,10 +626,15 @@ pub mod kernels {
         mad.lo.u32(first, first, size, c);
         mov.u32(e, nctaid.x);
         mul.lo.u32(wx, size, e);
+        // Tokens `16 ctaid.y + g` and 8 after, of a block of [4][2][4], `g = gy + 2 gz`: rows g and g + 8.
         mov.u32(tok, ctaid.y);
-        mov.u32(size, ntid.y);
-        mad.lo.u32(tok, tok, size, g);
-        mul.lo.u32(wy, size, ny);
+        mov.u32(size, ntid.z);
+        mul.lo.u32(tok, tok, size);
+        shl.b32(tok, tok, 1);
+        add.u32(tok, tok, gz);
+        mov.u32(e, ntid.y);
+        mad.lo.u32(tok, tok, e, gy);
+        mul.lo.u32(wy, size, e);
         mov.u32(nr, 0);
         let off: u32;
         mul.lo.u32(off, j, 256);
@@ -638,7 +687,8 @@ pub mod kernels {
     /// score is `scale q . k - sink`, as `flash`'s of a key past the relative profiles. They join each query's softmax
     /// in `acc` and `ml`, or start it where `fresh` is 1: the sums of the values weighed, `[tokens][3072]`, as `flash`
     /// writes its output, and the most score and the sum of the exps, `[3][tokens][32][2]`, of head `3 kvh + j` at `4
-    /// kvh` to `4 kvh + 3` of a token's 32, the same at each. The blocks, their queries and their tiles are `flash`'s.
+    /// kvh` to `4 kvh + 3` of a token's 32, the same at each. The tiles are `flash`'s, and a block is a warp, `[4][8]`,
+    /// lane `tid.x + 4 tid.y`, whose 16 queries are tokens `8 ctaid.y + i` and `8 (ctaid.y + nctaid.y) + i`, `i < 8`.
     pub extern "ptx-kernel" fn far(
         q: *const f32,
         qp: *const f32,
@@ -1238,6 +1288,7 @@ mod tests {
             (cuda.upload(&heads(&kh[1024 * 1024..])).unwrap(), cuda.upload(&heads(&vh[1024 * 1024..])).unwrap());
         let (mut acc, mut ml) = (cuda.alloc::<f32>(t * 3072).unwrap(), cuda.alloc::<f32>(t * 192).unwrap());
         let g = Grid { blocks: [8, t.div_ceil(16) as u32, 1], threads: [4, 8, 1], shared: 0 };
+        let gf = Grid { threads: [4, 2, 4], ..g };
         for j in 0..3 {
             let at = [t, pos, 1, 0, 1, 0, window, 24, 0, j, 1].map(|x| x as u32);
             k.far(
@@ -1252,7 +1303,7 @@ mod tests {
             for j in 0..3 {
                 let at = [t, pos, cap, window, 1024, 32, 24, 0, 48, j, merged].map(|x| x as u32);
                 k.flash(
-                    g, &qg, &rg, &qpg, &kc, &vc, &proj, &acc, &ml, &mut out, at[0], at[1], at[2], at[3], at[4], at[5],
+                    gf, &qg, &rg, &qpg, &kc, &vc, &proj, &acc, &ml, &mut out, at[0], at[1], at[2], at[3], at[4], at[5],
                     at[6], at[7], at[8], at[9], at[10], scale,
                 )
                 .unwrap();

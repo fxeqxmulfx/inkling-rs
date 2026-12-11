@@ -2041,7 +2041,7 @@ impl Memory {
                     let (kc, vc) = (part(&kc, at.clone())?, part(&vc, at)?);
                     let first = pos.first().map_or(0, |&p| p as usize);
                     let merged = u32::from(host.is_some_and(|h| h.before(first + t - 1, cap) > 0));
-                    let g = grid([KV_HEADS, t.div_ceil(16), 1], [4, 8, 1]);
+                    let g = grid([KV_HEADS, t.div_ceil(16), 1], [4, 2, 4]);
                     let [first, cap, window, extent, pad] = [first, cap, window, extent, pad].map(|x| x as u32);
                     let [qstride, sinks, gates] = [qrows / 4, sp.start, gp.start / 4].map(|x| x as u32);
                     Ok(k.prefill.flash(
