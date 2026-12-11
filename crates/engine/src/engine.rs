@@ -2,15 +2,17 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use ik_cpu::Matrix;
 use ik_model::checkpoint::Checkpoint;
 use ik_model::config::Hp;
 use ik_model::decoder::{Decoder, Result, Reuse};
+use ik_model::vision::{Picture, Pictures, VisionHp, VisionWeights};
 use ik_model::{DraftHp, DraftWeights};
 use kernite_cuda::Cuda;
 use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
@@ -23,6 +25,7 @@ use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS
 use crate::step::stream::{ROUND, Stream};
 use crate::step::{Given, Kernels, MMA_ROWS, Memory, Saved, Want, full_rows, node_rows};
 use crate::text;
+use crate::vision::Tower;
 use crate::weights::{Loader, SKETCH_COLS, SKETCH_STEP, Sketch};
 
 /// How the engine is made.
@@ -135,6 +138,9 @@ pub struct Engine {
     cycles: (usize, usize),
     pace: Pace,
     wrote: bool,
+    /// The shape of the model's vision tower, where it has one, and the tower, made at the first picture.
+    vision: Option<VisionHp>,
+    tower: Option<Tower>,
 }
 
 /// The positions of the drafter's context at most, of a sequence's last: its layer of full attention's.
@@ -295,6 +301,11 @@ impl Engine {
         let ck = Checkpoint::open(dir)?;
         let hp = Hp::from_config(&ck.config)?;
         shape::check(&hp)?;
+        let processor = ck.text("processor_config.json").ok().and_then(|t| serde_json::from_str(&t).ok());
+        let vision = VisionHp::from_config(&ck.config, processor.as_ref())?;
+        if let Some(v) = vision.as_ref().filter(|v| v.n_out != hp.n_embd) {
+            return Err(format!("a vision tower of rows of {}, of a model of {}", v.n_out, hp.n_embd));
+        }
         let cuda = Cuda::new().map_err(text)?;
         let free = cuda.memory().map_err(text)?.0;
         let batch = options.batch.unwrap_or(match free >> 30 {
@@ -505,6 +516,7 @@ impl Engine {
             qkv,
             wo,
             embed: Arc::new(embed),
+            pictures: Arc::new(RwLock::new(Pictures::new(hp.n_embd))),
             uses: Arc::new(Uses::new(hp.n_phys)),
             stream: stream.map(|stream| Rc::new(RefCell::new(stream))),
             draft,
@@ -544,6 +556,8 @@ impl Engine {
             cycles: (0, 0),
             pace: Pace::new(),
             wrote: false,
+            vision,
+            tower: None,
         })
     }
 
@@ -1010,4 +1024,49 @@ impl Decoder for Engine {
         self.ahead.clear();
         Ok(())
     }
+
+    /// The ids of a picture's rows, which the GPU's tower works out between steps: of the tower's weights, read from
+    /// the checkpoint at the first picture, the GPU holds a layer's at a time. Where the GPU's memory does not hold
+    /// what the tower takes beside the cache of experts, the cache gives back its least used experts for it, and reads
+    /// them again after.
+    fn picture(&mut self, bytes: &[u8]) -> Result<Range<u32>> {
+        let hp = self.vision.clone().ok_or("this model takes no pictures")?;
+        let key = Pictures::key(bytes);
+        let (pictures, failed) =
+            (self.given.pictures.clone(), |_| "a thread that held the pictures failed".to_string());
+        if let Some(ids) = pictures.write().map_err(failed)?.find(key) {
+            return Ok(ids);
+        }
+        let picture = Picture::decode(bytes)?.planned(&hp);
+        let (cells, patches) = (picture.cells(&hp), picture.patches(&hp));
+        if self.tower.is_none() {
+            let w = VisionWeights::read(&self.ck, &hp)?;
+            self.tower = Some(Tower::new(&self.given.cuda, &hp, &w)?);
+        }
+        let cuda = self.given.cuda.clone();
+        let need = self.tower.as_ref().map_or(0, |t| t.bytes(cells.0 * cells.1)) + MARGIN;
+        let lent = cuda.memory().map_err(text)?.0 < need;
+        if lent {
+            self.land(true)?;
+            self.graph.clear_pages();
+            self.batched = None;
+            let cached =
+                Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
+            let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
+            give(&cuda, &self.hp, &mut cached, &self.given.uses, need)?;
+        }
+        let tower = self.tower.as_ref().ok_or("no tower")?;
+        let rows = tower.encode(&cuda, &self.given.kernels, cells, &patches);
+        if lent {
+            let cached =
+                Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
+            let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
+            let given = (&*self.given.uses, &mut self.stage, self.given.stream.as_deref());
+            take(&cuda, (&self.hp, &self.ck), &mut cached, given, (self.reserve, self.most))?;
+        }
+        pictures.write().map_err(failed)?.put(key, rows?)
+    }
 }
+
+/// The bytes of the GPU's memory that a picture's tower leaves free beside what it takes, at least.
+const MARGIN: usize = 32 << 20;

@@ -32,3 +32,4 @@ pub mod draft;
 pub mod experts;
 pub mod prefill;
 pub mod vector;
+pub mod vision;

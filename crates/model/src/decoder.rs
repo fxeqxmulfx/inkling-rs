@@ -1,6 +1,8 @@
 //! What a server needs of an engine: a sequence of tokens that each token fed joins, which gives the logits of the
 //! token after, and goes back to the end of the last prompt, or to a checkpoint.
 
+use std::ops::Range;
+
 use crate::sampler::argmax;
 
 /// What an engine's calls give: an error's words.
@@ -51,6 +53,15 @@ pub trait Decoder {
 
     /// Starts a new sequence.
     fn reset(&mut self) -> Result<()>;
+
+    /// The ids that stand in for an image pad token of the picture whose file is `bytes`, a PNG, JPEG, GIF or WebP:
+    /// one for each of its cells, past the vocabulary's, each fed as a token is. A picture that the decoder holds
+    /// already has the ids it had, so that a prompt that has it again reuses the sequence. A decoder of a model that
+    /// sees no pictures refuses.
+    fn picture(&mut self, bytes: &[u8]) -> Result<Range<u32>> {
+        let _ = bytes;
+        Err("this model takes no pictures".into())
+    }
 }
 
 /// What of a prompt a sequence of `tokens` has, whose last prompt ended at `saved`.

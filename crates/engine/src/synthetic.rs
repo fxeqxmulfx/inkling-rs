@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use ik_cpu::{Format, mxfp8, nvfp4};
 use ik_model::config::Hp;
 use ik_model::reference::{Expert, Mat, Numbers, Weights};
+use ik_model::vision::{self, VisionHp, VisionWeights};
 use ik_model::{DraftHp, DraftWeights};
 
 /// The denominator of an NVFP4 matrix's factor, as ModelOpt has it: the largest E2M1 times the largest E4M3.
@@ -345,6 +346,72 @@ impl Synthetic {
     }
 }
 
+impl Synthetic {
+    /// Writes a vision tower of [`VisionHp::small`] from `seed` beside the checkpoint that [`write`](Synthetic::write)
+    /// wrote to `dir`: its tensors in vision.safetensors, an index of both files, and the vision_config of
+    /// config.json. The tower's shape and weights, as the checkpoint has them.
+    pub fn write_vision(&self, dir: &Path, seed: u64) -> std::io::Result<(VisionHp, VisionWeights)> {
+        let hp = VisionHp::small(self.hp.n_embd);
+        let mut w = VisionWeights::random(&hp, seed);
+        let (mut t, e, f) = (Tensors::new(), hp.n_embd, hp.n_ff);
+        let embed = |s: &str| vision::tensor(&format!("backbone.embeddings.{s}"));
+        dense(&mut t, embed("patch_embedding.weight"), &mut w.patch);
+        bf16s(&mut t, embed("position_embedding"), &[hp.grid * hp.grid, e], &mut w.pos);
+        bf16s(&mut t, embed("class_embedding"), &[e], &mut w.class);
+        bf16s(&mut t, embed("cls_position_embedding"), &[e], &mut w.class_pos);
+        let [pre_w, pre_b] = &mut w.pre;
+        bf16s(&mut t, vision::tensor("backbone.ln_pre.weight"), &[e], pre_w);
+        bf16s(&mut t, vision::tensor("backbone.ln_pre.bias"), &[e], pre_b);
+        for (i, l) in w.layers.iter_mut().enumerate() {
+            let p = |s: &str| vision::layer_tensor(i, s);
+            for (name, [weight, bias]) in [("ln_1", &mut l.ln1), ("ln_2", &mut l.ln2)] {
+                bf16s(&mut t, p(&format!("{name}.weight")), &[e], weight);
+                bf16s(&mut t, p(&format!("{name}.bias")), &[e], bias);
+            }
+            bf16s(&mut t, p("ls_1.gamma"), &[e], &mut l.ls1);
+            bf16s(&mut t, p("ls_2.gamma"), &[e], &mut l.ls2);
+            for (j, s) in ["q", "k", "v"].iter().enumerate() {
+                let mut rows = l.qkv.w[j * e * e..(j + 1) * e * e].to_vec();
+                bf16s(&mut t, p(&format!("self_attn.{s}_proj.weight")), &[e, e], &mut rows);
+                let mut b = l.qkv_b[j * e..(j + 1) * e].to_vec();
+                bf16s(&mut t, p(&format!("self_attn.{s}_proj.bias")), &[e], &mut b);
+            }
+            dense(&mut t, p("self_attn.out_proj.weight"), &mut l.out);
+            bf16s(&mut t, p("self_attn.out_proj.bias"), &[e], &mut l.out_b);
+            dense(&mut t, p("mlp.c_fc.weight"), &mut l.fc);
+            bf16s(&mut t, p("mlp.c_fc.bias"), &[f], &mut l.fc_b);
+            dense(&mut t, p("mlp.c_proj.weight"), &mut l.proj);
+            bf16s(&mut t, p("mlp.c_proj.bias"), &[e], &mut l.proj_b);
+        }
+        dense(&mut t, vision::tensor("proj_in.weight"), &mut w.proj_in);
+        dense(&mut t, vision::tensor("proj_out.weight"), &mut w.proj_out);
+        let mut map = serde_json::Map::new();
+        for (names, file) in [(&self.tensors, "model.safetensors"), (&t, "vision.safetensors")] {
+            map.extend(names.keys().map(|name| (name.clone(), file.into())));
+        }
+        let index = serde_json::json!({ "weight_map": map });
+        std::fs::write(dir.join("model.safetensors.index.json"), index.to_string())?;
+        std::fs::write(dir.join("vision.safetensors"), safetensors(&t))?;
+        let mut config = config(&self.hp);
+        config["vision_config"] = serde_json::json!({
+            "model_type": "inkling2_vision",
+            "projector_bias": false,
+            "hidden_size": e,
+            "num_attention_heads": hp.n_head,
+            "num_hidden_layers": hp.n_layer,
+            "mlp_ratio": f as f64 / e as f64,
+            "native_patch_size": hp.patch,
+            "adapter_merge_size": hp.merge,
+            "posemb_grid_size": hp.grid,
+            "layer_norm_eps": hp.eps,
+            "projection_hidden_dim": hp.n_mid,
+            "text_hidden_size": hp.n_out,
+        });
+        std::fs::write(dir.join("config.json"), config.to_string())?;
+        Ok((hp, w))
+    }
+}
+
 /// A drafter of a model of `hp` of the GPU's kernels' heads at small sizes: 2 kv heads of 3 queries each, of 128
 /// values; a window of 6 positions, and blocks of 8.
 pub fn draft_hp(hp: &Hp) -> DraftHp {
@@ -651,6 +718,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A PNG of `w` by `h` pixels of a pattern of `seed`'s.
+    fn png(w: u32, h: u32, seed: u32) -> Vec<u8> {
+        let picture = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x * 7 + seed * 31) as u8, (y * 5 + x * seed) as u8, (x ^ y ^ seed) as u8])
+        });
+        let mut bytes = std::io::Cursor::new(vec![]);
+        picture.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+
+    /// A prompt that has pictures between its tokens gives the reference's logits, of the GPU's tower's rows, which
+    /// are the reference's to some 0.3%: two pictures of 2 by 2 cells and 1 by 3, and a token after them. A picture
+    /// sent again keeps its ids, and another in its place moves the logits, as the reference's: by 0.59 of 1.4. It
+    /// runs where a GPU is.
+    #[test]
+    fn a_prompt_with_pictures_gives_the_references_logits() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(5);
+        let dir = Scratch::new("vision");
+        s.write(&dir.0).unwrap();
+        let (vhp, vw) = s.write_vision(&dir.0, 9).unwrap();
+        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 128).seeing(vhp, &vw);
+        let mut engine = Engine::load(&dir.0, &Options { ctx: 128, ..Options::default() }).unwrap();
+        let (a, b, c) = (png(70, 50, 1), png(30, 90, 2), png(70, 50, 3));
+        let mut prompt = vec![3, 17];
+        for (picture, cells) in [(&a, 4), (&b, 3)] {
+            let ids = engine.picture(picture).unwrap();
+            assert_eq!((ids.clone(), ids.len()), (reference.picture(picture).unwrap(), cells));
+            prompt.extend(ids);
+            prompt.extend([9, 42]);
+        }
+        assert_eq!(engine.picture(&a).unwrap(), prompt[2]..prompt[2] + 4);
+        let want = [reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.decode(5).unwrap()];
+        let got = [engine.feed(&prompt, &mut |_, _| {}).unwrap().0, engine.decode(5).unwrap()];
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            let (worst, most) = apart(got, want);
+            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
+        }
+        let other = engine.picture(&c).unwrap();
+        assert_eq!(reference.picture(&c).unwrap(), other);
+        let swapped: Vec<u32> = [&prompt[..2], &other.collect::<Vec<_>>(), &prompt[6..]].concat();
+        let want_moved = reference.feed(&swapped, &mut |_, _| {}).unwrap().0;
+        let moved = engine.feed(&swapped, &mut |_, _| {}).unwrap().0;
+        let ((worst, most), (by, _)) = (apart(&moved, &want_moved), apart(&want_moved, &want[0]));
+        assert!(worst <= PROMPT * most.max(1.0), "logits of another picture: {worst} apart");
+        assert!(by > 2.0 * PROMPT * most.max(1.0), "another picture moves the logits by {by} alone");
     }
 
     /// Tokens each alone, in one step, give the logits that each gives decoded alone, bit for bit: after a prompt, of

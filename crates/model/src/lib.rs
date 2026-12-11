@@ -9,6 +9,7 @@ pub mod draft;
 pub mod reference;
 pub mod sampler;
 pub mod tokenizer;
+pub mod vision;
 
 pub use checkpoint::{Checkpoint, Dtype, Tensor};
 pub use config::{Hp, Step};
@@ -16,3 +17,4 @@ pub use decoder::{Decoder, Reuse};
 pub use draft::{Draft, DraftHp, DraftWeights};
 pub use sampler::{Sampler, SamplingParams};
 pub use tokenizer::Tokenizer;
+pub use vision::{Picture, Pictures, VisionHp, VisionWeights};

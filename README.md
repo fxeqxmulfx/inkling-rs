@@ -65,6 +65,10 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 
 - `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh`, `max`.
   `chat_template_kwargs.enable_thinking: false` is `none`.
+- Images, in a user's or a tool's message: a content part of type `image_url` or `input_image` whose URL is a data URL
+  of base64, or of type `image` whose `source` is base64, of a PNG, JPEG, GIF or WebP. The server fetches no URL. A
+  picture is a token for each cell of 40 by 40 pixels, 10609 cells at most (103 squared), past which it is scaled down;
+  a picture sent again has the same tokens, so that a chat's next turn reuses the sequence.
 - As in llama-server, no `max_tokens` (or 0, -1) generates until the context is full.
 - Sampling: a request's `temperature`, `top_k` (0 = all), `top_p`, `min_p`, `repeat_penalty`, `presence_penalty`,
   `frequency_penalty`, `repeat_last_n`, `seed`; otherwise the server's, set by `--temp`, `--top-k`, `--top-p`,
@@ -150,6 +154,13 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   model's own shape: attention, mixes, controllers, experts, the drafter), `ik-cpu` (the CPU kernels of the experts),
   `ik-engine` (the engine) and `ik-server`. The dense products, the rms norms and the vocabulary head's most likely
   token are kernite-dense's kernels.
+- Images: the vision tower, 23 layers of width 1024 over a picture's patches of 20 by 20 pixels, then a product of each
+  cell's 4 patches to a row of the text model's width, which stands in for an image pad token's embedding, as it is.
+  The GPU runs it between steps, its rows at once (in runs of 2048 through the products): the products are
+  kernite-dense's `gemm`, and the attention, of q, k and v in f16, `mma` of tiles of 16 queries by 16 keys. The host
+  holds the tower's weights, which it reads at the first picture, and the GPU each layer's while it works it, so that
+  the cache of experts keeps its memory, or gives back what a big picture needs. On this PC a picture of 1024 by 768
+  pixels, 520 cells, takes some 0.2 s, and its prompt of 548 tokens 0.4 s more.
 - A step is one graph of kernite-graph's calls: the GPU's kernels and copies, on its null stream, and a call at each
   NUMA node, a kernite-cpu grid of the node's cores, for its part of the experts that the GPU's cache does not hold.
   Each call waits for the calls before it that write what it reads or read what it writes, and for no other. A step is
@@ -301,7 +312,8 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 whose logits the engine gives as the reference does, decoded and prefilled, with its experts on the GPU, on the nodes
 and on both, as its caches of full attention grow and shrink, and as the nodes hold the positions past their rings;
 and of a drafter of its shape, whose cycles decode greedy decoding's tokens, and whose guesses on the GPU are the
-reference's.
+reference's; and of a vision tower of its shape, whose rows the GPU's tower gives to 1% of the reference's, and whose
+pictures in a prompt give the reference's logits.
 
 `ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--long N] [--slots N] [--nodes N]
 [--outputs N] [--qkv N] [--head N] [--ring N] [--draft N]` prefills a chat's question, or the first `--depth` tokens of
@@ -315,8 +327,8 @@ and that a malformed tool call in the history is accepted.
 
 ## Limits
 
-One sequence at a time: requests are served in order. No image input. The longest sequence is fixed at start
-(`--ctx`).
+One sequence at a time: requests are served in order. Images come as base64, not URLs. The longest sequence is fixed
+at start (`--ctx`).
 
 ## License
 

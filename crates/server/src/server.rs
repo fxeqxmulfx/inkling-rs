@@ -656,6 +656,39 @@ fn prepare(tok: &Tokenizer, ch: &ChatIn, rendered: &[u32], seqs: &compact::Seque
     Ok((rendered.to_vec(), turn, h, false))
 }
 
+/// `prompt` with each image pad token in it replaced by the ids of its picture's rows, which `eng` works out: the pads
+/// are those of the chat's last images, in order, as a prompt that goes on from a stored sequence has its earlier
+/// pictures' ids already, and so does a compacted chat's of the messages it keeps. Also `turn`, a position of the
+/// prompt, where it is after the ids.
+fn pictured(
+    eng: &mut dyn Decoder,
+    tok: &Tokenizer,
+    ch: &ChatIn,
+    prompt: Vec<u32>,
+    turn: Option<usize>,
+) -> Result<(Vec<u32>, Option<usize>), String> {
+    let Some(pad) = tok.token_id(chat::IMAGE_PAD) else { return Ok((prompt, turn)) };
+    let pads = prompt.iter().filter(|&&t| t == pad).count();
+    if pads == 0 {
+        return Ok((prompt, turn));
+    }
+    let images = chat::images(&ch.messages);
+    let first = images.len().checked_sub(pads).ok_or("the prompt has more image pad tokens than images")?;
+    let (mut images, mut out, mut moved) = (images[first..].iter(), Vec::with_capacity(prompt.len()), turn);
+    for (i, t) in prompt.into_iter().enumerate() {
+        if t != pad {
+            out.push(t);
+            continue;
+        }
+        let ids = eng.picture(&chat::image_bytes(images.next().ok_or("an image pad token of no image")?)?)?;
+        if turn.is_some_and(|turn| i < turn) {
+            moved = moved.map(|m| m + ids.len() - 1);
+        }
+        out.extend(ids);
+    }
+    Ok((out, moved))
+}
+
 /// The scheduler: owns the engine, runs the jobs in order, and keeps the cached sequence for the next prompt.
 pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
     let end_sampling = tok.token_id(chat::END_SAMPLING);
@@ -690,7 +723,9 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
         // the prompt: the continuation of a stored sequence (a tool result after a reply of this server), or as
         // rendered; and where the current turn starts
         let (prompt, mut turn, hashes, hit) = match &job.chat {
-            Some(ch) => match prepare(&tok, ch, &job.prompt, &seqs) {
+            Some(ch) => match prepare(&tok, ch, &job.prompt, &seqs)
+                .and_then(|(p, t, h, hit)| pictured(&mut *eng, &tok, ch, p, t).map(|(p, t)| (p, t, h, hit)))
+            {
                 Ok((p, t, h, hit)) => (p, t, Some(h), hit),
                 Err(e) => {
                     let _ = job.tx.send(Event::Error(e));
@@ -732,7 +767,12 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
             // a chat longer than the context, before its current turn: its older messages summarized
             let th = std::time::Instant::now();
             let (prompt, summarized) = if over {
-                match compact_history(&mut *eng, &tok, &job, &mut summaries) {
+                let compacted =
+                    compact_history(&mut *eng, &tok, &job, &mut summaries).and_then(|c| match (c, &job.chat) {
+                        (Some((p, n)), Some(ch)) => Ok(Some((pictured(&mut *eng, &tok, ch, p, None)?.0, n))),
+                        (c, _) => Ok(c),
+                    });
+                match compacted {
                     Ok(Some((p, n))) => {
                         turn = None;
                         (p, n)

@@ -24,8 +24,11 @@
 //!   `β tanh(g / β) σ(g) λ tanh(u / λ)`, its down rows the output, weighted by its sigmoid over the 8's sum. Their sum
 //!   goes through a short convolution and onto the stream.
 
+use std::ops::Range;
+
 use crate::config::{Hp, Step};
 use crate::decoder::{Decoder, Reuse};
+use crate::vision::{PICTURES, Picture, Pictures, VisionHp, VisionWeights, encode};
 
 /// A matrix of f32, `rows` of `cols`.
 #[derive(Clone, Debug)]
@@ -203,13 +206,21 @@ pub struct Run<'w> {
     ctx: usize,
     /// The end of the last prompt and the checkpoint, each its position and the sequence there.
     saved: [Option<(usize, Sequence)>; 2],
+    /// The vision tower, where the model has one, and the rows of the pictures it worked out.
+    vision: Option<(VisionHp, &'w VisionWeights)>,
+    pictures: Pictures,
 }
 
 impl<'w> Run<'w> {
     /// A sequence of `model` of `ctx` tokens at most.
     pub fn new(model: Model<'w>, ctx: usize) -> Run<'w> {
-        let seq = Sequence::new(&model.hp);
-        Run { model, seq, tokens: vec![], ctx, saved: [None, None] }
+        let (seq, pictures) = (Sequence::new(&model.hp), Pictures::new(model.hp.n_embd));
+        Run { model, seq, tokens: vec![], ctx, saved: [None, None], vision: None, pictures }
+    }
+
+    /// The run, of a model whose vision tower is of shape `hp` and weights `w`.
+    pub fn seeing(self, hp: VisionHp, w: &'w VisionWeights) -> Run<'w> {
+        Run { vision: Some((hp, w)), ..self }
     }
 
     /// Goes back to `saved`: the sequence and its tokens there, and of what is saved past them, nothing.
@@ -237,8 +248,15 @@ impl Decoder for Run<'_> {
         if self.tokens.len() >= self.ctx {
             return Err(format!("the sequence has {} tokens, the most it may", self.ctx));
         }
+        let logits = match token {
+            PICTURES.. => {
+                let row = self.pictures.row(token).ok_or_else(|| format!("id {token} is of no picture held"))?;
+                self.model.step_from(&mut self.seq, row.to_vec())
+            }
+            _ => self.model.step(&mut self.seq, token),
+        };
         self.tokens.push(token);
-        Ok(self.model.step(&mut self.seq, token))
+        Ok(logits)
     }
 
     fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize), String> {
@@ -290,6 +308,18 @@ impl Decoder for Run<'_> {
         self.tokens.clear();
         self.saved = [None, None];
         Ok(())
+    }
+
+    /// The ids of a picture's rows, which [`encode`] works out.
+    fn picture(&mut self, bytes: &[u8]) -> Result<Range<u32>, String> {
+        let (hp, w) = self.vision.clone().ok_or("this model takes no pictures")?;
+        let key = Pictures::key(bytes);
+        if let Some(ids) = self.pictures.find(key) {
+            return Ok(ids);
+        }
+        let picture = Picture::decode(bytes)?.planned(&hp);
+        let cells = picture.cells(&hp);
+        self.pictures.put(key, encode(&hp, w, cells, &picture.patches(&hp)))
     }
 }
 
@@ -387,11 +417,21 @@ impl Model<'_> {
         self.tapped(seq, token, &[]).0
     }
 
+    /// The logits after a token whose first state is `x`, a picture's row say, at the end of `seq`, which it joins.
+    pub fn step_from(&self, seq: &mut Sequence, x: Vec<f32>) -> Vec<f32> {
+        self.tapped_from(seq, x, &[]).0
+    }
+
     /// The logits after `token`, at the end of `seq`, which it joins, and the taps of `targets`, as a drafter has them:
     /// of a visit, its input, the current stream as it starts; of the visits' count, the output normed.
     pub fn tapped(&self, seq: &mut Sequence, token: u32, targets: &[usize]) -> (Vec<f32>, Vec<Vec<f32>>) {
+        let x = rms_norm(self.w.embed.row(token as usize), Some(&self.w.tok_norm), self.hp.eps);
+        self.tapped_from(seq, x, targets)
+    }
+
+    /// [`tapped`](Model::tapped) of a token whose first state is `x`: its embedding normed, or a picture's row.
+    fn tapped_from(&self, seq: &mut Sequence, x: Vec<f32>, targets: &[usize]) -> (Vec<f32>, Vec<Vec<f32>>) {
         let (hp, w) = (&self.hp, self.w);
-        let x = rms_norm(w.embed.row(token as usize), Some(&w.tok_norm), hp.eps);
         let mut s = Streams { x, blocks: vec![] };
         let (mut prelude, mut prelude_blocks, mut bank, mut pass_out) = (vec![], 0, vec![], vec![]);
         let (schedule, mut taps) = (hp.schedule(), vec![vec![]; targets.len()]);

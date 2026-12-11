@@ -23,11 +23,12 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use ik_cpu::{Experts, Matrix, Room, order};
 use ik_model::config::Hp;
+use ik_model::vision::{PICTURES, Pictures};
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part, Plain};
 use kernite_graph::{Common, CpuPlace, Gpu, Graph, Mem, QueuePlace, Read};
 use kernite_graph_engine::Near;
@@ -52,6 +53,7 @@ pub struct Kernels {
     pub experts: ik_gpu::experts::kernels::Kernels,
     pub prefill: ik_gpu::prefill::kernels::Kernels,
     pub draft: ik_gpu::draft::kernels::Kernels,
+    pub vision: ik_gpu::vision::kernels::Kernels,
 }
 
 impl Kernels {
@@ -63,6 +65,7 @@ impl Kernels {
             experts: ik_gpu::experts::kernels::Kernels::load(cuda).map_err(text)?,
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda).map_err(text)?,
             draft: ik_gpu::draft::kernels::Kernels::load(cuda).map_err(text)?,
+            vision: ik_gpu::vision::kernels::Kernels::load(cuda).map_err(text)?,
         })
     }
 }
@@ -86,6 +89,8 @@ pub struct Given {
     pub wo: Vec<Vec<Arc<Matrix<Near<u16>>>>>,
     /// The embedding, BF16 `[vocab][n]`, which the host has.
     pub embed: Arc<Vec<u16>>,
+    /// The rows of the pictures that the sequence may read, which stand in for the embedding's of their ids.
+    pub pictures: Arc<RwLock<Pictures>>,
     /// How often the routing chose each expert, which the first node counts.
     pub uses: Arc<experts::Uses>,
     /// What the GPU streams a batch's experts with, where its cache does not hold them all.
@@ -151,7 +156,7 @@ const NVFP4_THREADS: [usize; 3] = [8, 4, EXPERT_ROWS / 8];
 const MXFP8_THREADS: [usize; 3] = [16, 2, EXPERT_ROWS / 8];
 
 /// A grid of the GPU's.
-fn grid(blocks: [usize; 3], threads: [usize; 3]) -> Grid {
+pub(crate) fn grid(blocks: [usize; 3], threads: [usize; 3]) -> Grid {
     Grid { blocks: blocks.map(|b| b as u32), threads: threads.map(|t| t as u32), shared: 0 }
 }
 
@@ -1437,10 +1442,17 @@ impl Memory {
         let (n32, t32, tn) = (n as u32, t as u32, t * n);
         let (visits, _, last) = visits(hp)?;
         let count = visits.len();
-        // The embeddings of the tokens, at node 0.
+        // The embeddings of the tokens, at node 0, and of a picture's ids its rows.
         let (embed, cpu0) = (given.embed.clone(), cpus.first().ok_or("an engine of no node")?.0);
+        let pictures = given.pictures.clone();
         cpu0.call(g, (m.token.part(..t), m.embedded.part_mut(..tn)), move |(tokens, x)| -> Done {
             for (&token, x) in tokens.iter().zip(x.chunks_exact_mut(n)) {
+                if token >= PICTURES {
+                    let held = pictures.read().map_err(|_| "a thread that held the pictures failed")?;
+                    let row = held.row(token).ok_or_else(|| format!("id {token} is of no picture held"))?;
+                    x.copy_from_slice(row);
+                    continue;
+                }
                 let row = token as usize;
                 let row =
                     embed.get(row * n..(row + 1) * n).ok_or_else(|| format!("token {row} is past the embedding"))?;
@@ -1469,6 +1481,20 @@ impl Memory {
         let (k, w) = (given.kernels.clone(), given.weights.clone());
         gpu.call(g, (m.embedded.part(..tn), m.stack.part_mut(..tn)), move |(x, mut y)| -> Done {
             Ok(k.dense.rms_norm(norms(t), &x, &w.tok_norm, &mut y, n32, t32, n32, eps)?)
+        });
+        // A picture's rows go in as they are, not normed: of a step that has one.
+        let k = given.kernels.clone();
+        let access = (m.token.part(..t), m.embedded.part(..tn), m.stack.part_mut(..tn));
+        gpu.call(g, access, move |(tokens, x, mut y)| -> Done {
+            let mut first = 0;
+            for run in tokens.chunk_by(|a, b| (*a >= PICTURES) == (*b >= PICTURES)) {
+                if run.first().is_some_and(|&token| token >= PICTURES) {
+                    let g = grid([run.len(), 1, 1], [256, 1, 1]);
+                    k.vision.raw_rows(g, &x, &mut y, n32, first as u32, t32)?;
+                }
+                first += run.len();
+            }
+            Ok(())
         });
         for (visit, v) in visits.into_iter().enumerate() {
             let l = &given.weights.layers[v.ip];

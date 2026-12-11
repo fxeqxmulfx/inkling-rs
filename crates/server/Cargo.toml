@@ -12,6 +12,7 @@ ampere = ["ik-engine/ampere"]
 blackwell = ["ik-engine/blackwell"]
 
 [dependencies]
+base64 = "0.22"
 ik-engine = { path = "../engine", default-features = false }
 ik-model = { path = "../model" }
 rustix = { version = "1", features = ["process", "thread"] }

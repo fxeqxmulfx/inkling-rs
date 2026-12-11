@@ -13,6 +13,42 @@ pub const CONTENT_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 pub const CONTENT_XML: &str = "<|content_xml|>";
 pub const END_MESSAGE: &str = "<|end_message|>";
 pub const END_SAMPLING: &str = "<|content_model_end_sampling|>";
+pub const CONTENT_IMAGE: &str = "<|content_image|>";
+/// What the template writes of an image, which the rows of its picture stand in for.
+pub const IMAGE_PAD: &str = "<|unused_200054|>";
+
+/// Whether `ty` is the type of an image part of a message's content.
+fn is_image(ty: &str) -> bool {
+    matches!(ty, "image" | "input_image" | "image_url")
+}
+
+/// The image parts of `messages`' contents, in the order the template renders them.
+pub fn images(messages: &[Value]) -> Vec<&Map<String, Value>> {
+    let parts = messages.iter().filter_map(|m| m.get("content")?.as_array()).flatten();
+    parts.filter_map(Value::as_object).filter(|p| p.get("type").and_then(Value::as_str).is_some_and(is_image)).collect()
+}
+
+/// The file of an image part: of a data URL of base64, OpenAI's `image_url` (a string, or an object with a `url`),
+/// or of an Anthropic `source` of base64. The server fetches no URL.
+pub fn image_bytes(part: &Map<String, Value>) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let url = part.get("image_url").and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)));
+    let data = match (url, part.get("source")) {
+        (Some(url), _) => match url.strip_prefix("data:").and_then(|d| d.split_once(";base64,")) {
+            Some((_, data)) => data,
+            None => {
+                return Err("an image's URL: the server fetches none, send the image as a data URL of base64".into());
+            }
+        },
+        (None, Some(source)) => match source.get("type").and_then(Value::as_str) {
+            Some("base64") => source.get("data").and_then(Value::as_str).ok_or("an image's source has no data")?,
+            _ => return Err("an image's source: the server fetches none, send it as base64".into()),
+        },
+        (None, None) => return Err("an image part with no image_url or source".into()),
+    };
+    let data: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| format!("an image's base64: {e}"))
+}
 
 fn effort_value(effort: Option<&Value>) -> Result<f64, String> {
     let num = match effort {
@@ -90,7 +126,7 @@ pub fn render_from(
     tools: Option<&Value>,
     effort: Option<&Value>,
 ) -> Result<String, String> {
-    let mut out = String::new();
+    let (mut out, mut pictures) = (String::new(), 0);
     if let Some(Value::Array(tools)) = tools.filter(|_| start == 0)
         && !tools.is_empty()
     {
@@ -171,8 +207,12 @@ pub fn render_from(
                                     let t = po.get("text").and_then(Value::as_str).unwrap_or("");
                                     out += &format!("{header}{CONTENT_TEXT}{t}{END_MESSAGE}");
                                 }
-                                "image" | "input_image" | "image_url" => {
-                                    return Err("image input is not supported by this engine yet".into());
+                                ty if is_image(ty) => {
+                                    if role != "user" && role != "tool" {
+                                        return Err("Image content is only supported for user and tool messages".into());
+                                    }
+                                    out += &format!("{header}{CONTENT_IMAGE}{IMAGE_PAD}{END_MESSAGE}");
+                                    pictures += 1;
                                 }
                                 "audio" | "input_audio" | "audio_url" => {
                                     return Err("Inkling 2 does not accept audio input".into());
@@ -205,6 +245,10 @@ pub fn render_from(
     }
     if !effort_done {
         out += &effort_message(effort);
+    }
+    // Each image pad is an image's, which its picture's rows stand in for: text may not spell one.
+    if out.matches(IMAGE_PAD).count() != pictures {
+        return Err(format!("a message's text spells the image pad token {IMAGE_PAD}"));
     }
     Ok(out)
 }
@@ -339,6 +383,33 @@ fn tool_args(buf: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An image part renders as the template renders it, an image pad between its tags, of a user's or a tool's
+    /// message alone; its file is that of its data URL or its source of base64, and text that spells the pad, or a
+    /// URL that is not data, is refused.
+    #[test]
+    fn an_image_renders_as_its_pad_and_its_file_is_its_base64() {
+        let url = "data:image/png;base64,iVBO Rw0K Ggo=";
+        let png = serde_json::json!({"type": "image_url", "image_url": {"url": url}});
+        let source = serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/png",
+            "data": "AAEC"}});
+        let m = vec![
+            serde_json::json!({"role": "user", "content": [{"type": "text", "text": "what is it?"}, png, source]}),
+        ];
+        let p = render(&m, None, None).unwrap();
+        let pad = format!("{MESSAGE_USER}{CONTENT_IMAGE}{IMAGE_PAD}{END_MESSAGE}");
+        assert_eq!(p.matches(&pad).count(), 2, "{p}");
+        let parts = images(&m);
+        let files: Vec<Vec<u8>> = parts.iter().map(|p| image_bytes(p).unwrap()).collect();
+        assert_eq!(files, [vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10], vec![0, 1, 2]]);
+        let assistant = vec![serde_json::json!({"role": "assistant", "content": [{"type": "image_url",
+            "image_url": "data:image/png;base64,AAEC"}]})];
+        assert!(render(&assistant, None, None).is_err());
+        let spelled = vec![serde_json::json!({"role": "user", "content": format!("a {IMAGE_PAD}")})];
+        assert!(render(&spelled, None, None).unwrap_err().contains("spells the image pad"));
+        let url = serde_json::json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}});
+        assert!(image_bytes(url.as_object().unwrap()).unwrap_err().contains("fetches none"));
+    }
 
     #[test]
     fn renders_and_parses() {

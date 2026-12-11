@@ -9,6 +9,7 @@ mod shape;
 mod step;
 #[cfg(test)]
 mod synthetic;
+mod vision;
 mod weights;
 
 pub use engine::{Engine, Options};

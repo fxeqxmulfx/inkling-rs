@@ -158,6 +158,9 @@ fn site(
 ) -> server::Site {
     let d = &sampling;
     let template = ck.text("chat_template.jinja").unwrap_or_default();
+    // A checkpoint with a vision tower takes images: the engine refuses one whose tower it does not run.
+    let sees = ck.config.get("vision_config").is_some();
+    let inputs = if sees { json!(["text", "image"]) } else { json!(["text"]) };
     let props = json!({
         "default_generation_settings": {
             "n_ctx": n_ctx,
@@ -177,7 +180,7 @@ fn site(
         "total_slots": 1,
         "model_alias": name,
         "model_path": path,
-        "modalities": {"vision": false, "video": false, "audio": false},
+        "modalities": {"vision": sees, "video": false, "audio": false},
         "endpoint_slots": false,
         "endpoint_props": false,
         "endpoint_metrics": false,
@@ -202,7 +205,7 @@ fn site(
         "models": [{"name": name, "model": name, "type": "model", "capabilities": ["completion"], "details": {"format": "safetensors"}}],
         "data": [{
             "id": name, "aliases": [name], "tags": [], "object": "model", "owned_by": "inkling-rs", "created": created,
-            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            "architecture": {"input_modalities": inputs, "output_modalities": ["text"]},
             "meta": {"n_ctx": n_ctx, "n_ctx_train": 1048576, "n_vocab": hp.n_vocab, "n_embd": hp.n_embd}
         }]
     });
