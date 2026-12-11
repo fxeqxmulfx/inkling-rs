@@ -26,7 +26,7 @@ pub mod kernels {
     /// A block takes token `ctaid.x`, of the `tokens` there are: token `i`'s inputs are `i tx` runs on in `x` and
     /// `i tx2` in `x2`, of the `xs` and `xs2` runs that the two have, and its products `i ty` floats on in `y`, of
     /// which a product's rows past `ty` are not written. Its sums, `(1 + P / 2) R`, are 64 at most.
-    #[instances((2, 0), (8, 0), (32, 0), (2, 1), (8, 1), (32, 1), (2, 2))]
+    #[instances((2, 0), (4, 0), (8, 0), (32, 0), (2, 1), (4, 1), (8, 1), (32, 1), (4, 2))]
     pub extern "ptx-kernel" fn gemv<const R: usize, const P: usize>(
         w: *const u32,
         x: *const f32,

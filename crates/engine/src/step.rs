@@ -239,10 +239,11 @@ const ONE: u32 = u32::MAX;
 
 /// The rows from which on a matrix's products are `gemv_mma`'s, of a block for each 16 rows and 8 tokens, on the
 /// tensor cores, which takes 8 tokens as fast as one; of fewer, whose blocks are too few to keep the GPU's reads in
-/// flight, `gemv`'s, of a block for each 2 rows and token, which takes one token in less time: on this PC, of 128 rows
+/// flight, `gemv`'s, of a block for each 4 rows and token, which takes one token in less time: on this PC, of 128 rows
 /// of 2304, 2.3 us where `gemv_mma` takes 3.9, of 1536 rows 9.9 us where it takes 10.4, and of 8 tokens 33.5 where it
 /// takes 10.4. Which a matrix's are does not hang on the count of tokens, so that each token's products are the same,
-/// bit for bit, of any count.
+/// bit for bit, of any count. Of 4 rows a block, a token's take as long as of 2, and 8 tokens' a third less: of the
+/// router, 128 rows of 2304, 3.00 us where 2 rows took 2.95, and of 8 tokens 4.21 where they took 6.17.
 pub(crate) const MMA_ROWS: usize = 256;
 
 /// The warps of a block of `gemv_mma` of `k` columns: 8 of 4608 at most, else 16, as many as keep the GPU's reads in
@@ -270,8 +271,11 @@ fn tokens_product<const P: usize>(
         return Err(format!("inputs from rows {s2} and {s3} on, which are not multiples of 16").into());
     }
     if d.rows < MMA_ROWS {
-        let b = grid([tokens.count, d.rows.div_ceil(2), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
-        kd.gemv::<2, P>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n)?;
+        if !d.rows.is_multiple_of(4) {
+            return Err(format!("a product of {} rows, which `gemv` takes 4 at a time", d.rows).into());
+        }
+        let b = grid([tokens.count, d.rows.div_ceil(4), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
+        kd.gemv::<4, P>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n)?;
         return Ok(());
     }
     let b = grid([d.rows.div_ceil(16), tokens.count.div_ceil(8), 1], [4, 8, mma_warps(d.k)]);
@@ -2683,10 +2687,10 @@ impl Memory {
                 let down =
                     c.down.w.part(first * downs..(first + count) * downs).ok_or("controllers past the layer's")?;
                 let quads = (n / 8) as u32;
-                let block = grid([t, GATES / 2, count], [32 * (2 * n).div_ceil(256).min(16), 1, 1]);
+                let block = grid([t, GATES / 4, count], [32 * (2 * n).div_ceil(256).min(16), 1, 1]);
                 let [rows, zx, zx2, xs, xs2] = [GATES, step * tn / 8, tn / 8, ins * tn / 8, count * tn / 8];
                 let [rows, zx, zx2, xs, xs2, products] = [rows, zx, zx2, xs, xs2, count].map(|x| x as u32);
-                Ok(k.dense.gemv::<2, 2>(
+                Ok(k.dense.gemv::<4, 2>(
                     block,
                     &down,
                     &x,
