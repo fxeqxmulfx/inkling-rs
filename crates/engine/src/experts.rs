@@ -687,12 +687,16 @@ impl Uses {
 
     /// Counts the choice of experts `ids` of layer `ip`, of which the cache holds those that `held` gives a slot.
     pub fn add(&self, ip: usize, ids: &[u32], held: &[u32]) {
-        let mut hits = 0;
+        // Counted here first, so that each expert's count takes one atomic add of a batch's choices.
+        let (mut hits, mut of) = (0, [0u32; EXPERTS]);
         for &id in ids {
-            if let Some(count) = self.counts.get(ip).and_then(|l| l.get(id as usize)) {
-                count.fetch_add(1, Ordering::Relaxed);
+            if let Some(count) = of.get_mut(id as usize) {
+                *count += 1;
             }
             hits += u64::from(held.get(id as usize).is_some_and(|&slot| slot != NONE));
+        }
+        for (count, &more) in self.counts.get(ip).into_iter().flatten().zip(&of).filter(|(_, more)| **more > 0) {
+            count.fetch_add(more, Ordering::Relaxed);
         }
         self.chosen.fetch_add(ids.len() as u64, Ordering::Relaxed);
         self.held.fetch_add(hits, Ordering::Relaxed);

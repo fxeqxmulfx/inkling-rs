@@ -122,7 +122,7 @@ pub mod kernels {
     /// that has none, into `places`. The first two into `ids_h` and `wts_h` too, and the token's input to the experts,
     /// `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, a multiple of 8, or `x` itself where
     /// `normed` is not 0, into `x_n`; into `x_h` too, memory that the host reads, where one of the 8 has no slot, for
-    /// the experts that the CPUs have. And into `x_w` again, its
+    /// the experts that the CPUs have, if `host` is not 0: a batch's go there by [`to_host`]. And into `x_w` again, its
     /// runs of 4 in the order that [`nvfp4`]'s gate and up read: the first 4 of each run of 32 in turn, then the second
     /// 4 of each, and on to the eighth.
     ///
@@ -149,6 +149,7 @@ pub mod kernels {
         scale: f32,
         eps: f32,
         normed: u32,
+        host: u32,
     ) {
         // Keys at 0, sigmoids at 512, ranks at 1024, slots at 1536; and each thread's sum of squares.
         let words: shared<[u32; 512], 16>;
@@ -348,6 +349,9 @@ pub mod kernels {
                 or.b32(mask, mask, fl[u]);
             }
         }
+        let sends: pred;
+        setp.ne.u32(sends, host, 0);
+        selp.u32(mask, mask, 0, sends);
         setp.ne.u32(away, mask, 0);
         // Each round's runs as the thread fetched them: normed, into `x_n`, `x_h` and `x_w`; and the next round's.
         label(copying);
@@ -391,6 +395,52 @@ pub mod kernels {
         fetch(x, g, token, quads, runs, q, xn, gn, xw, gw, into);
         bra(copying);
         label(copied);
+    }
+
+    /// Of token `ctaid.x` of `tokens`, one of whose 8 experts `places` `[tokens][8]` gives no slot, `u32::MAX`: its
+    /// input `x_n` `[tokens][quads]`, runs of 4 floats, into `x_h`, memory that the host reads, for the experts that
+    /// the CPUs have. Each warp stores 32 runs one after another, 512 bytes, which the bus moves at its speed: where
+    /// [`route`] stores them, each thread 8 runs in turn, a warp's store is of 16 bytes 128 apart, at under half.
+    pub extern "ptx-kernel" fn to_host(places: *const u32, x_n: *const f32, x_h: *mut f32, tokens: u32, quads: u32) {
+        let (t, st, token, base, i, e, most): (u32, u32, u32, u32, u32, u32, u32);
+        let p: [u32; 8];
+        let v: [f32; 4];
+        let (at, at_h): (u64, u64);
+        let (past, held): (pred, pred);
+        mov.u32(t, tid.x);
+        mov.u32(st, ntid.x);
+        mov.u32(token, ctaid.x);
+        setp.ge.u32(past, token, tokens);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, token, 32, places);
+        ld.global.nc.v4.u32((p[0], p[1], p[2], p[3]), [at]);
+        mad.lo.u32(e, token, 8, 4);
+        mad.wide.u32(at, e, 4, places);
+        ld.global.nc.v4.u32((p[4], p[5], p[6], p[7]), [at]);
+        mov.u32(most, p[0]);
+        for j in 1..8 {
+            max.u32(most, most, p[j]);
+        }
+        setp.ne.u32(held, most, 0xFFFF_FFFF);
+        if held {
+            ret();
+        }
+        mul.lo.u32(base, token, quads);
+        mov.u32(i, t);
+        label(runs);
+        setp.ge.u32(past, i, quads);
+        if past {
+            ret();
+        }
+        add.u32(e, base, i);
+        mad.wide.u32(at, e, 16, x_n);
+        mad.wide.u32(at_h, e, 16, x_h);
+        ld.global.nc.v4.f32((v[0], v[1], v[2], v[3]), [at]);
+        st.global.v4.f32([at_h], (v[0], v[1], v[2], v[3]));
+        add.u32(i, i, st);
+        bra(runs);
     }
 
     /// `part + a c0 + b c1`, into `part`, of the E2M1 codes `c0` and `c1` at bits 12..9 of the halves of `sh`, each
@@ -3017,7 +3067,8 @@ mod tests {
     /// `route` of 3 tokens, each with 2 of its 8 experts in no slot but the second's, of inputs of 256, 2304 and 4608
     /// values, the last of two rounds of a block's runs, raw and normed: the 8 of the greatest keys in order, their
     /// weights and slots, and the input normed to within 2e-6 of an f64's; `x_w` its runs of 4 in their order, and
-    /// `x_h` it, where one of the 8 has no slot, bit for bit; and the host's copies the same. It runs where a GPU is.
+    /// `x_h` it, where one of the 8 has no slot, bit for bit, or `to_host` after it where it writes none to the host;
+    /// and the host's copies the same. It runs where a GPU is.
     #[test]
     fn route_picks_the_8_and_lays_the_input_out_for_the_experts() {
         let Ok(cuda) = Cuda::new() else {
@@ -3034,7 +3085,7 @@ mod tests {
         };
         let (tokens, scale, eps) = (3usize, 2.5f32, 1e-6f32);
         for n in [256usize, 2304, 4608] {
-            for normed in [0u32, 1] {
+            for (normed, host) in [(0u32, 1u32), (1, 1), (1, 0), (0, 0)] {
                 let (quads, runs) = (n / 4, n / 32);
                 let logits: Vec<f32> = (0..tokens * 128).map(|_| 4.0 * unit()).collect();
                 let bias: Vec<f32> = (0..128).map(|_| 0.1 * unit()).collect();
@@ -3092,8 +3143,14 @@ mod tests {
                     scale,
                     eps,
                     normed,
+                    host,
                 )
                 .unwrap();
+                if host == 0 {
+                    assert!(x_h.read().unwrap().iter().all(|h| h.is_nan()), "{n} values: x_h written");
+                    let grid = Grid { blocks: [tokens as u32, 1, 1], threads: [128, 1, 1], shared: 0 };
+                    k.to_host(grid, &places, &x_n, &mut x_h, t32, q32).unwrap();
+                }
                 let (ids, wts) = (ids.read().unwrap(), wts.read().unwrap());
                 let slots: Vec<u32> = ids.iter().map(|&e| held[e as usize]).collect();
                 assert_eq!(places.read().unwrap(), slots, "{n} values, normed {normed}");

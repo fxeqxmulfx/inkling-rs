@@ -1309,13 +1309,26 @@ fn group(
     pairs: &mut Vec<(u32, u32)>,
     first: usize,
 ) -> std::result::Result<usize, String> {
-    pairs.clear();
-    for (p, &id) in ids.iter().enumerate() {
-        if let Some(&slot) = slot_of.get(id as usize).filter(|&&slot| slot != NONE) {
-            pairs.push((slot, p as u32));
+    // The pairs by slot, each slot's in the order of `ids`: sorted by counting, in two passes.
+    let slot = |id: u32| slot_of.get(id as usize).copied().filter(|&slot| slot != NONE);
+    let slots = slot_of.iter().filter(|&&slot| slot != NONE).max().map_or(0, |&most| most as usize + 1);
+    let mut at = vec![0; slots + 1];
+    for &id in ids {
+        if let Some(slot) = slot(id) {
+            at[slot as usize + 1] += 1;
         }
     }
-    pairs.sort_unstable();
+    for s in 1..=slots {
+        at[s] += at[s - 1];
+    }
+    pairs.clear();
+    pairs.resize(at[slots], (0, 0));
+    for (p, &id) in ids.iter().enumerate() {
+        if let Some(slot) = slot(id) {
+            pairs[at[slot as usize]] = (slot, p as u32);
+            at[slot as usize] += 1;
+        }
+    }
     let count: usize = pairs.chunk_by(|a, b| a.0 == b.0).map(|run| run.len().div_ceil(32)).sum();
     let end = first + count;
     if 2 * end > items.len() || 32 * end > toks.len() || rows.len() < ids.len() {
@@ -2266,7 +2279,7 @@ impl Memory {
                     gemv_normed(&k, &l.router, &x, norm, &mut logits, eps, Tokens::of(t, n, e))?;
                     k.experts.route(
                         g, &logits, bias, table, &x, norm, &mut ids, &mut wts, &mut slots, &mut xn, &mut xh, &mut xw,
-                        &mut ih, &mut wh, t32, quads, scale, eps, 0,
+                        &mut ih, &mut wh, t32, quads, scale, eps, 0, 1,
                     )?
                 }
                 false => {
@@ -2274,7 +2287,7 @@ impl Memory {
                     product(&k, &l.router, &normed, &mut logits, t)?;
                     k.experts.route(
                         g, &logits, bias, table, &normed, norm, &mut ids, &mut wts, &mut slots, &mut xn, &mut xh,
-                        &mut xw, &mut ih, &mut wh, t32, quads, scale, eps, 1,
+                        &mut xw, &mut ih, &mut wh, t32, quads, scale, eps, 1, 0,
                     )?
                 }
             }
@@ -2284,6 +2297,13 @@ impl Memory {
             m.token_experts(g, given, gpu, cpus, v, t);
             return Ok(());
         }
+        // The input of the tokens that the nodes have experts of, to the host, while node 0 groups the others'.
+        let k = given.kernels.clone();
+        let access = (m.places.part(..t * USED), m.xn.part(..tn), m.xn_host.part_mut(..tn));
+        gpu.call(g, access, move |(places, xn, mut xh)| -> Done {
+            let quads = (n / 4) as u32;
+            Ok(k.experts.to_host(grid([t, 1, 1], [128, 1, 1]), &places, &xn, &mut xh, t32, quads)?)
+        });
         // The cache's experts, in items that the host groups; and those that the GPU streams, chosen by what each part
         // costs, in rounds of items after them.
         let (held, slots) = (given.cached[ip].borrow().held.clone(), given.cached[ip].borrow().slots);
@@ -2784,6 +2804,45 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `group` lays the pairs out by slot, each slot's in the order of the batch, as sorting the pairs does: of batches
+    /// at random, of slots that hold all experts, some, none, and the few of a round of streamed experts, from an item
+    /// on, whose rows of `toks` are `u32::MAX` where an item has fewer than 32 pairs.
+    #[test]
+    fn group_lays_the_pairs_out_by_slot_as_a_sort_does() {
+        let mut r = ik_model::reference::Numbers::new(5);
+        for (tokens, slots, first) in [(1, 128, 0), (7, 40, 0), (300, 100, 2), (2048, 6, 5), (64, 0, 0)] {
+            let ids: Vec<u32> = (0..tokens * USED).map(|_| (r.word() >> 40) as u32 % 128).collect();
+            let mut slot_of = vec![NONE; 128];
+            for (e, slot) in slot_of.iter_mut().enumerate().filter(|(e, _)| e % 3 != 1) {
+                *slot = ((e * 7) % 128) as u32;
+            }
+            slot_of.iter_mut().filter(|slot| **slot as usize >= slots).for_each(|slot| *slot = NONE);
+            let room = 2 * tokens * USED + 64;
+            let (mut items, mut toks, mut rows) = (vec![7; 2 * room], vec![7; 32 * room], vec![NONE; ids.len()]);
+            let mut pairs = vec![];
+            let count = group(&ids, &slot_of, (&mut items, &mut toks, &mut rows), &mut pairs, first).unwrap();
+            let mut sorted: Vec<(u32, u32)> = (0..ids.len())
+                .filter_map(|p| Some((slot_of[ids[p] as usize], p as u32)).filter(|(slot, _)| *slot != NONE))
+                .collect();
+            sorted.sort_unstable();
+            assert_eq!(pairs, sorted, "{tokens} tokens, {slots} slots");
+            let chunks: Vec<&[(u32, u32)]> =
+                sorted.chunk_by(|a, b| a.0 == b.0).flat_map(|run| run.chunks(32)).collect();
+            assert_eq!(count, chunks.len());
+            for (y, chunk) in chunks.iter().enumerate() {
+                assert_eq!(items[2 * (first + y)..2 * (first + y) + 2], [chunk[0].0, ids[chunk[0].1 as usize]]);
+                for i in 0..32 {
+                    let row = 32 * first + 8 * (y + i / 8 * count) + i % 8;
+                    let want = chunk.get(i).map_or(u32::MAX, |&(_, p)| p / USED as u32);
+                    assert_eq!(toks[row], want, "item {y}, pair {i}");
+                    if let Some(&(_, p)) = chunk.get(i) {
+                        assert_eq!(rows[p as usize], row as u32);
+                    }
+                }
+            }
+        }
+    }
 
     /// The screened vocabulary head gives each token the most likely token of the full head's logits soft capped, as
     /// `argmax` gives it, bit for bit: of 8 tokens, 3 and 1; of inputs at random, of one of the head's rows, which a
