@@ -2676,7 +2676,7 @@ impl Memory {
                             let live = at.start + live.start..at.start + live.end;
                             Ok(c.copy(&mut w, &cache.part(live).ok_or(rows)?)?)
                         }),
-                    }
+                    };
                 }
                 done += count;
             }
