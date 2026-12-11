@@ -274,23 +274,29 @@ pub mod kernels {
                     );
                 }
             }
-            // Each score scaled, less the sink, plus the bias, or -inf where the key is past the run, after the query, or
-            // out of its window.
+            // The biases of distance d, row `ki + qt + pk` of `proj`: none where the tile's nearest key and query, its
+            // first key and the warp's first query, are further apart than the profiles go, `first + 8 y - tmax >=
+            // extent`, as most are of a long prompt's later batches.
+            let biases: [f32; 8];
+            for i in 0..8 {
+                mov.f32(biases[i], 0.0);
+            }
+            let (nearest, far): (u32, pred);
+            mad.lo.u32(nearest, y, 8, first);
+            add.u32(e, extent, tmax);
+            setp.ge.u32(far, nearest, e);
+            if far {
+                bra(biased);
+            }
             for nt in 0..2 {
                 for p in 0..2 {
-                    let (ki, kd, d): (u32, f32, f32);
+                    let ki: u32;
                     add.u32(ki, first, (8 * nt + p) as u32);
                     mad.lo.u32(ki, c, 2, ki);
-                    cvt.rn.f32.u32(kd, ki);
                     for w in 0..2 {
                         let x = 4 * nt + 2 * w + p;
-                        let (keep, near): (pred, pred);
-                        let (di, bias): (s32, f32);
-                        mul.rn.f32(s[x], s[x], scale);
-                        sub.rn.f32(s[x], s[x], sink[w]);
-                        sub.rn.f32(d, kd, off[w]);
-                        cvt.rzi.s32.f32(di, d);
-                        // The bias of distance d, row `ki + qt + pk` of `proj`.
+                        let near: pred;
+                        let bias: f32;
                         mov.f32(bias, 0.0);
                         let pw: [u32; 8];
                         for i in 0..8 {
@@ -318,7 +324,28 @@ pub mod kernels {
                             mov.b32(f, bits);
                             fma.rn.f32(bias, f, rel[16 * w + 2 * i + 1], bias);
                         }
-                        add.rn.f32(s[x], s[x], bias);
+                        mov.f32(biases[x], bias);
+                    }
+                }
+            }
+            label(biased);
+            // Each score scaled, less the sink, plus the bias, or -inf where the key is past the run, after the query,
+            // or out of its window.
+            for nt in 0..2 {
+                for p in 0..2 {
+                    let (ki, kd, d): (u32, f32, f32);
+                    add.u32(ki, first, (8 * nt + p) as u32);
+                    mad.lo.u32(ki, c, 2, ki);
+                    cvt.rn.f32.u32(kd, ki);
+                    for w in 0..2 {
+                        let x = 4 * nt + 2 * w + p;
+                        let keep: pred;
+                        let di: s32;
+                        mul.rn.f32(s[x], s[x], scale);
+                        sub.rn.f32(s[x], s[x], sink[w]);
+                        sub.rn.f32(d, kd, off[w]);
+                        cvt.rzi.s32.f32(di, d);
+                        add.rn.f32(s[x], s[x], biases[x]);
                         setp.lt.f32(keep, kd, fend);
                         setp.ge.and.s32(keep, di, 0, keep);
                         setp.lt.and.s32(keep, di, window, keep);
