@@ -319,10 +319,11 @@ fn screened_head(
     if !fits || tokens.x != d.k || count > ALONE {
         return Err(format!("a screen of {count} tokens of a head of {} rows of {}", d.rows, d.k).into());
     }
-    kd.sketch_input(grid([count, 1, 1], [quads.next_multiple_of(32), 1, 1]), x, g, xq, xs, q, eps)?;
+    kd.sketch_input(grid([count, 1, 1], [quads.next_multiple_of(32), 1, 1]), x, g, xq, xs, q, eps, 1)?;
     let (block, supers) = (grid([tiles, 1, 1], [4, 8, 9]), (d.k / 128) as u32);
-    let (codes, v32) = (&sketch.codes, vocab as u32);
-    kd.screen(block, codes, &sketch.s, &sketch.e, &*xq, &*xs, lo, hi, rs, v32, supers, supers / 9, t32, n)?;
+    let (sk, v32, rounds) = ((&sketch.codes, &sketch.s, &sketch.e), vocab as u32, supers / 9);
+    // Of the head's tokens, no `mids`, nor how sure the drafter is.
+    kd.screen::<0>(block, sk.0, sk.1, sk.2, &*xq, &*xs, lo, hi, rs, v32, supers, rounds, t32, n, y, &*xs, 0.0)?;
     k.vector.limit(grid([1, 1, 1], [1024, 1, 1]), &*lo, &*hi, &*xs, keep, t32, n, cap)?;
     let b = grid([tiles, count.div_ceil(8), 1], [4, 8, 8]);
     let xs = (count as u32 - 1) * tx + q;
@@ -1748,12 +1749,14 @@ impl Memory {
             Ok(dc.commit(&k, &taps, first(pos), (first(kept), t))?)
         });
         let (k, w, c, dc) = (given.kernels.clone(), given.weights.clone(), given.cuda.clone(), d.clone());
-        let (eps, rows) = (given.hp.eps, given.weights.unembed.rows.min(given.hp.n_vocab) / 32 * 32);
+        let (eps, rows, cap) =
+            (given.hp.eps, given.weights.unembed.rows.min(given.hp.n_vocab) / 32 * 32, given.hp.softcap);
         let outs = (m.picks.part_mut(..guesses), m.sure.part_mut(..guesses));
         let access = ((m.kept.part(..), m.pos.part(..)), m.anchor.part(..), outs);
         gpu.call(g, access, move |((kept, pos), x, (mut picks, mut sure))| -> Done {
             let next = *kept.get(2).ok_or("no token after those kept")?;
-            let (head, at) = ((&w.unembed.w, rows), first(pos) + first(kept));
+            let screen = w.guessed.as_ref().map(|sketch| (sketch, cap));
+            let (head, at) = ((&w.unembed.w, rows, screen), first(pos) + first(kept));
             let outs = (&mut picks, &mut sure, SURE);
             Ok(dc.guess(&k, &c, (&w.tok_norm, eps), &x, head, next, outs, at, guesses)?)
         });

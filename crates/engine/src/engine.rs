@@ -430,6 +430,17 @@ impl Engine {
         let sketches = n <= SKETCH_COLS && n.is_multiple_of(SKETCH_STEP);
         if rows == vocab && vocab >= MMA_ROWS && sketches && room >= head + sketched {
             weights.sketch = Some(Sketch::of(&cuda, &kernels.dense, &weights.unembed)?);
+            // A drafter's guesses read the head's rows of its tokens: of those, a sketch of their own, in their order,
+            // where each is of the rows the guesses read and the GPU has room for it and, while it is made, the rows.
+            let tokens = draft::guessed(hp.n_vocab, hp.n_vocab_padded);
+            let (count, below) = (tokens.len(), rows.min(hp.n_vocab) / 32 * 32);
+            let guessed = count.next_multiple_of(16) * n * 3 / 4 + count * 8 + 2 * count * n;
+            let all_below = tokens.iter().all(|&t| (t as usize) < below);
+            if draft.is_some() && all_below && room >= head + sketched + guessed {
+                let words: Vec<u16> =
+                    tokens.iter().flat_map(|&t| &all[t as usize * n..(t as usize + 1) * n]).copied().collect();
+                weights.guessed = Some(Sketch::of(&cuda, &kernels.dense, &loader.head(&words)?)?);
+            }
         }
         let mut head = vec![];
         if rows < vocab {

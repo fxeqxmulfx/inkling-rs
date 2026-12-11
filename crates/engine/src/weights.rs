@@ -155,8 +155,10 @@ pub struct Weights {
     pub out_norm: Buffer<f32>,
     /// The vocabulary head's first rows, as many as the GPU's memory has room for: the nodes have the others.
     pub unembed: Dense,
-    /// The head's sketch, where the GPU has all of the head and room for it beside.
+    /// The head's sketch, where the GPU has all of the head and room for it beside; and of a drafter's, the sketch of
+    /// the head's rows of the tokens its guesses may be, in their order.
     pub sketch: Option<Sketch>,
+    pub guessed: Option<Sketch>,
     /// The weights of a norm that has none, 1s, `[n]`, and the taps of a layer that has none, 0s, `[8][4]`.
     pub ones: Buffer<f32>,
     pub no_taps: Buffer<f32>,
@@ -395,6 +397,7 @@ impl Loader<'_> {
             out_norm: self.vector("model.llm.norm.weight", &[n])?,
             unembed: self.head(&[])?,
             sketch: None,
+            guessed: None,
             ones: self.upload(&vec![1.0; n])?,
             no_taps: self.upload(&[0.0; KV_HEADS * 4])?,
             pad: self.pad,

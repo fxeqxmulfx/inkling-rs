@@ -1090,11 +1090,12 @@ pub mod kernels {
     }
 
     /// Each token's input as [`screen`] takes it, of `x` `[tokens][8 quads]`: `z = x g / sqrt(mean(x²) + eps)`, as
-    /// [`gemv_mma`] norms it of `P = 1`, in two parts of whole numbers of 8 bits, `z ~ h a + l b`, `h` the greatest
-    /// magnitude of `z` over 127, `a` `z / h` rounded to the nearest, `l = h / 254`, and `b` what `h a` leaves of `z`
-    /// over `l`, rounded so: into `xq` `[tokens][quads][2][2]`, of each run the words of `a`, then of `b`, 4 a word,
-    /// the first in the low byte; and `h`, `l` and `(1 + 2^-6) |z|` into the first 3 of `xs` `[tokens][4]`. A block a
-    /// token, `ctaid.x`, of a thread a run, 288 runs at most, which the block's whole warps cover.
+    /// [`gemv_mma`] norms it of `P = 1`, or where `normed` is 0 `x` itself, whatever `g` holds, in two parts of whole
+    /// numbers of 8 bits, `z ~ h a + l b`, `h` the greatest magnitude of `z` over 127, `a` `z / h` rounded to the
+    /// nearest, `l = h / 254`, and `b` what `h a` leaves of `z` over `l`, rounded so: into `xq` `[tokens][quads][2][2]`,
+    /// of each run the words of `a`, then of `b`, 4 a word, the first in the low byte; and `h`, `l` and
+    /// `(1 + 2^-6) |z|` into the first 3 of `xs` `[tokens][4]`. A block a token, `ctaid.x`, of a thread a run, 288 runs
+    /// at most, which the block's whole warps cover.
     pub extern "ptx-kernel" fn sketch_input(
         x: *const f32,
         g: *const f32,
@@ -1102,6 +1103,7 @@ pub mod kernels {
         xs: *mut f32,
         quads: u32,
         eps: f32,
+        normed: u32,
     ) {
         let red: shared<[f32; 1024]>;
         let (t, token, i, base, mine, size): (u32, u32, u32, u32, u32, u32);
@@ -1128,6 +1130,13 @@ pub mod kernels {
         if has {
             ld.global.nc.v4.f32((gv[0], gv[1], gv[2], gv[3]), [at]);
             ld.global.nc.v4.f32((gv[4], gv[5], gv[6], gv[7]), [at + 16]);
+        }
+        let raw: pred;
+        setp.eq.u32(raw, normed, 0);
+        if raw {
+            for k in 0..8 {
+                mov.f32(gv[k], 1.0);
+            }
         }
         // The block's sum of the squares, through shared memory, the warps' in order.
         let (ss, got, v, sq, f): (f32, f32, f32, f32, f32);
@@ -1161,6 +1170,9 @@ pub mod kernels {
         div.rn.f32(sq, ss, f);
         add.rn.f32(sq, sq, eps);
         sqrt.rn.f32(sq, sq);
+        if raw {
+            mov.f32(sq, 1.0);
+        }
         // `z`, its squares and its greatest magnitude, of the block through shared memory again.
         let (zz, most, mag): (f32, f32, f32);
         mov.f32(zz, 0.0);
@@ -1278,8 +1290,16 @@ pub mod kernels {
     /// of their `b`. The sums are whole numbers, exact in any order, and each lane adds the 9 warps' through shared
     /// memory. The lane then has the bounds of rows `g` and `g + 8` of tokens `2 c` and `2 c + 1`, whose greatest the
     /// lanes of a warp meet in by shuffles, and lane `c + 4 g` of `g` below 2 of warp 0 writes token `2 c + g`'s.
+    ///
+    /// Of `M = 1`, a drafter's: each row's `p` of token 0 too, below `n`, into `mids` `[n]`, which lane `c + 4 g` of
+    /// `c` below 2 of warp 0 writes of row `g + 8 c`, lane `4 g` giving lane `1 + 4 g` row `g + 8`'s by a shuffle; and
+    /// where `sure[0]`, how sure the drafter is of the guesses before, is below `least`, the block reads no sketch and
+    /// no input, and writes nothing: none of its bounds is wanted. The block's first thread reads `sure[0]` and puts
+    /// whether it is below in shared memory, where the others read it, so that they end alike, before the warps'
+    /// `mma`. `M = 0` reads neither `sure` nor `least`, and writes no `mids`.
+    #[instances(0, 1)]
     #[allow(clippy::too_many_arguments)]
-    pub extern "ptx-kernel" fn screen(
+    pub extern "ptx-kernel" fn screen<const M: usize>(
         codes: *const u32,
         s: *const f32,
         e: *const f32,
@@ -1293,6 +1313,9 @@ pub mod kernels {
         rounds: u32,
         tiles: u32,
         tokens: u32,
+        mids: *mut f32,
+        sure: *const f32,
+        least: f32,
     ) {
         let (lc, lg, warp, lane, tile, sp, i, jv, base, r): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let (past, has_x): (pred, pred);
@@ -1304,6 +1327,38 @@ pub mod kernels {
         mov.u32(lg, tid.y);
         mov.u32(warp, tid.z);
         mov.u32(tile, ctaid.x);
+        // Of a drafter, whether it has stopped, which the first thread works out and the block's threads then read
+        // alike from shared memory, as a whole number: where it has, they all end.
+        if M == 1 {
+            let seen: shared<[u32; 1]>;
+            let (so_far, zero, flag): (f32, u32, u32);
+            let (below, stop): (pred, pred);
+            mov.u32(zero, 0);
+            mad.wide.u32(at, zero, 4, sure);
+            setp.ge.u32(past, lc, 1);
+            if past {
+                bra(seen_stored);
+            }
+            setp.ge.u32(past, lg, 1);
+            if past {
+                bra(seen_stored);
+            }
+            setp.ge.u32(past, warp, 1);
+            if past {
+                bra(seen_stored);
+            }
+            ld.global.nc.f32(so_far, [at]);
+            setp.lt.f32(below, so_far, least);
+            selp.u32(flag, 1, 0, below);
+            st.shared.u32([seen], flag);
+            label(seen_stored);
+            bar.sync(0);
+            ld.shared.u32(flag, [seen]);
+            setp.ne.u32(stop, flag, 0);
+            if stop {
+                bra(finished);
+            }
+        }
         let has_tile: pred;
         setp.lt.u32(has_tile, tile, tiles);
         mad.lo.u32(lane, lg, 4, lc);
@@ -1448,7 +1503,7 @@ pub mod kernels {
         }
         // Of tokens `2 c` and `2 c + 1`, each row's bounds, of sum `2 rr + tt` of the lane's, and their greatest of
         // the two rows, from -inf, so that a bound that is not a number is not taken.
-        let (low, high): ([f32; 2], [f32; 2]);
+        let (low, high, mid): ([f32; 2], [f32; 2], [f32; 2]);
         for tt in 0..2u32 {
             let (token, has): (u32, pred);
             let (xh, xl, xn, xw): (f32, f32, f32, f32);
@@ -1472,6 +1527,9 @@ pub mod kernels {
                 mul.rn.f32(p, xh, fa);
                 fma.rn.f32(p, xl, fb, p);
                 mul.rn.f32(p, scale[rr as usize], p);
+                if tt == 0 {
+                    mov.f32(mid[rr as usize], p);
+                }
                 mul.rn.f32(bnd, bound[rr as usize], xn);
                 mul.rn.f32(bnd, bnd, 1.000_976_6);
                 sub.rn.f32(l, p, bnd);
@@ -1493,6 +1551,40 @@ pub mod kernels {
                 shfl.sync.bfly.b32(got, high[tt as usize], apart, 31, 0xffffffff);
                 max.f32(high[tt as usize], high[tt as usize], got);
             }
+        }
+        if M == 1 {
+            // Row `g + 8 c` of token 0, of `c` below 2: row `g + 8`'s from lane `4 g`.
+            let (src, row, got, v): (u32, u32, f32, f32);
+            let second: pred;
+            sub.u32(src, lane, lc);
+            shfl.sync.idx.b32(got, mid[1], src, 31, 0xffffffff);
+            setp.ge.u32(second, lc, 1);
+            selp.f32(v, got, mid[0], second);
+            setp.ge.u32(past, lc, 2);
+            if past {
+                bra(mid_written);
+            }
+            setp.ge.u32(past, lg, 8);
+            if past {
+                bra(mid_written);
+            }
+            setp.ge.u32(past, warp, 1);
+            if past {
+                bra(mid_written);
+            }
+            setp.ge.u32(past, tile, tiles);
+            if past {
+                bra(mid_written);
+            }
+            mad.lo.u32(row, lc, 8, lg);
+            mad.lo.u32(row, tile, 16, row);
+            setp.ge.u32(past, row, n);
+            if past {
+                bra(mid_written);
+            }
+            mad.wide.u32(at, row, 4, mids);
+            st.global.f32([at], v);
+            label(mid_written);
         }
         // Lane `c + 4 g` of `g` below 2 writes the tile's of token `2 c + g`.
         let (one, lw, hw, token): (pred, f32, f32, u32);
@@ -1525,6 +1617,7 @@ pub mod kernels {
         st.global.f32([at], lw);
         mad.wide.u32(at, i, 4, hi);
         st.global.f32([at], hw);
+        label(finished);
     }
 }
 

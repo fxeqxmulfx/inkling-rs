@@ -924,7 +924,9 @@ pub mod kernels {
     /// of 8 floats, into `y[r]`; of a token not below `rows`, minus infinity. A warp a token, `ctaid.x ntid.y + tid.y`:
     /// lane `tid.x` sums its runs, the `tid.x`th and every 32nd after, 4 at once, which the lanes add up by shuffles,
     /// and the first lane writes the sum. Blocks of `[32, .]` threads. Where `sure[0]`, how sure the drafter is of the
-    /// guesses before, as [`sure`] keeps it, is below `least`, it writes nothing: none of these logits is wanted.
+    /// guesses before, as [`sure`] keeps it, is below `least`, it writes nothing: none of these logits is wanted. Nor
+    /// does it write `y[r]` of a token below the rows where `r / 16` is below `tiles` and `keep[r / 16]` is 0, of a
+    /// tile that a screen has ruled out, whose logits the screen has written.
     #[allow(clippy::too_many_arguments)]
     pub extern "ptx-kernel" fn head(
         w: *const u32,
@@ -936,9 +938,11 @@ pub mod kernels {
         count: u32,
         rows: u32,
         quads: u32,
+        keep: *const u32,
+        tiles: u32,
     ) {
         let (lane, r, token, q, e, run): (u32, u32, u32, u32, u32, u32);
-        let (past, out, stop): (pred, pred, pred);
+        let (past, out, stop, left): (pred, pred, pred, pred);
         let has: [pred; 4];
         let sums: [f32; 4];
         let (at, at_x, at_sure): (u64, u64, u64);
@@ -948,6 +952,7 @@ pub mod kernels {
         mov.u32(e, ntid.y);
         mov.u32(q, tid.y);
         mad.lo.u32(r, r, e, q);
+        setp.lt.u32(left, lane, 0);
         for j in 0..4 {
             mov.f32(sums[j], 0.0);
         }
@@ -968,6 +973,20 @@ pub mod kernels {
         ld.global.nc.u32(token, [at]);
         setp.ge.u32(out, token, rows);
         if out {
+            bra(summed);
+        }
+        let (tile, kept): (u32, u32);
+        mov.u32(kept, 1);
+        shr.u32(tile, r, 4);
+        setp.ge.u32(past, tile, tiles);
+        if past {
+            bra(marked);
+        }
+        mad.wide.u32(at, tile, 4, keep);
+        ld.global.nc.u32(kept, [at]);
+        label(marked);
+        setp.eq.u32(left, kept, 0);
+        if left {
             bra(summed);
         }
         mov.u32(q, lane);
@@ -1032,6 +1051,9 @@ pub mod kernels {
         }
         if out {
             mov.f32(sum, f32::NEG_INFINITY);
+        }
+        if left {
+            ret();
         }
         mad.wide.u32(at, r, 4, y);
         st.global.f32([at], sum);
