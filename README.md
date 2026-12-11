@@ -146,8 +146,10 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 ## Design
 
 - Crates: `ik-model` (the configuration, the checkpoint read by plain reads, the tokenizer, the sampler, and the
-  model's forward pass in plain Rust, the reference the kernels are checked against), `ik-gpu` (the GPU kernels),
-  `ik-cpu` (the CPU kernels of the experts), `ik-engine` (the engine) and `ik-server`.
+  model's forward pass in plain Rust, the reference the kernels are checked against), `ik-gpu` (the GPU kernels of the
+  model's own shape: attention, mixes, controllers, experts, the drafter), `ik-cpu` (the CPU kernels of the experts),
+  `ik-engine` (the engine) and `ik-server`. The dense products, the rms norms and the vocabulary head's most likely
+  token are kernite-dense's kernels.
 - A step is one graph of kernite-graph's calls: the GPU's kernels and copies, on its null stream, and a call at each
   NUMA node, a kernite-cpu grid of the node's cores, for its part of the experts that the GPU's cache does not hold.
   Each call waits for the calls before it that write what it reads or read what it writes, and for no other. A step is

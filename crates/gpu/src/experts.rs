@@ -188,9 +188,10 @@ pub mod kernels {
         shr.b32(runs, quads, 3);
         mov.u32(q, t);
         fetch(x, g, token, quads, runs, q, xn, gn, xw, gw, into);
-        // The token's input normed, its squares summed 4 values at a time, `ntid.x` apart, as `rms_norm` sums them,
-        // 16 a round, whose loads the thread makes before it takes any; then runs of 4 floats, 8 a round, `8 q` to
-        // `8 q + 7` of each thread's `q`, `tid.x` and every `ntid.x` after, of `quads` a multiple of 8.
+        // The token's input normed, its squares summed 4 values at a time, `ntid.x` apart, as kernite-dense's
+        // `rms_norm` sums them, 16 a round, whose loads the thread makes before it takes any; then runs of 4 floats, 8
+        // a round, `8 q` to `8 q + 7` of each thread's `q`, `tid.x` and every `ntid.x` after, of `quads` a multiple of
+        // 8.
         let (size, n, i): (u32, u32, u32);
         let run: [f32; 16];
         let (ss, f, v): (f32, f32, f32);
@@ -1334,10 +1335,10 @@ pub mod kernels {
         mov.b32(h, m);
     }
 
-    /// The sums of a block of `group_nvfp4`'s or `group_mxfp8`'s, `acc`, traded into `out` as `gemm` trades its: with
-    /// `UP`, first the SITU of each gate and up, rows g and g + 8 of tile `2 j + h`, into `acc[8 n + 4 j + 2 h + p]`, of
-    /// pair 2c + p of tile n; then each lane takes 4 values of pair g of each tile, `out[4 v + i]`, of lane `g / 2 + 4
-    /// ((4c + i) % 8)`.
+    /// The sums of a block of `group_nvfp4`'s or `group_mxfp8`'s, `acc`, traded into `out` as kernite-dense's `gemm`
+    /// trades its: with `UP`, first the SITU of each gate and up, rows g and g + 8 of tile `2 j + h`, into `acc[8 n + 4
+    /// j + 2 h + p]`, of pair 2c + p of tile n; then each lane takes 4 values of pair g of each tile, `out[4 v + i]`,
+    /// of lane `g / 2 + 4 ((4c + i) % 8)`.
     fn trade<const UP: usize>(acc: [f32; 64], out: [f32; 64], beta: f32, lb: f32) {
         let (c, g, src, odd, e): (u32, u32, u32, u32, u32);
         let (upper, odd_p): (pred, pred);
@@ -1385,16 +1386,16 @@ pub mod kernels {
     /// into the SITU of each, else its expert's rows times its row of `x` `[tokens][32 groups]`; into the pair's row of
     /// `y`, `quads` runs of 4 floats. The matrix has `8 quads` rows with `UP`, `4 quads` else, of `32 groups` values.
     ///
-    /// A block is a warp, `[4][8]`, as `gemm`'s, of an item of 32 pairs of one expert: item `ctaid.y` has slot
-    /// `items[2 ctaid.y]` and expert `items[2 ctaid.y + 1]`, and the pairs of rows `8 (ctaid.y + n nctaid.y) + i` of `y`,
-    /// `n < 4` and `i < 8`, the rows of `x` without `UP`, whose tokens `toks` has with it; a slot not below `slots` and
-    /// a token not below `tokens` sum 0. Of the matrix, a block has 4 tiles of 16 rows, `ctaid.x + m nctaid.x`; with
-    /// `UP`, tile `2 j + h` has the gate rows of the 8 intermediates from `16 (ctaid.x + j nctaid.x) + 8 h`, then their
-    /// up rows, so that a lane has the gate and the up of its pairs. The products take each run of 32 values of a row in
-    /// an order of their own, lane `tid.x`'s being values `8 tid.x` to `8 tid.x + 7`, a word of codes under one scale.
-    /// A scale, two to a `u16`, is the f16 of its value times 2^6, which times a code's value times 2^-14 is exact; the
-    /// sums are times the expert's factor of `factors` `[128]` and 2^8 after. The lanes then trade the sums, as `gemm`'s,
-    /// until each has 4 of a pair's, which it writes.
+    /// A block is a warp, `[4][8]`, as kernite-dense's `gemm`'s, of an item of 32 pairs of one expert: item `ctaid.y`
+    /// has slot `items[2 ctaid.y]` and expert `items[2 ctaid.y + 1]`, and the pairs of rows `8 (ctaid.y + n nctaid.y) +
+    /// i` of `y`, `n < 4` and `i < 8`, the rows of `x` without `UP`, whose tokens `toks` has with it; a slot not below
+    /// `slots` and a token not below `tokens` sum 0. Of the matrix, a block has 4 tiles of 16 rows, `ctaid.x + m
+    /// nctaid.x`; with `UP`, tile `2 j + h` has the gate rows of the 8 intermediates from `16 (ctaid.x + j nctaid.x) +
+    /// 8 h`, then their up rows, so that a lane has the gate and the up of its pairs. The products take each run of 32
+    /// values of a row in an order of their own, lane `tid.x`'s being values `8 tid.x` to `8 tid.x + 7`, a word of
+    /// codes under one scale. A scale, two to a `u16`, is the f16 of its value times 2^6, which times a code's value
+    /// times 2^-14 is exact; the sums are times the expert's factor of `factors` `[128]` and 2^8 after. The lanes then
+    /// trade the sums, as kernite-dense's `gemm`'s, until each has 4 of a pair's, which it writes.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn group_nvfp4<const UP: usize>(
         codes: *const u32,
@@ -1669,16 +1670,17 @@ pub mod kernels {
     /// into the SITU of each, else its expert's rows times its row of `x` `[tokens][32 groups]`; into the pair's row of
     /// `y`, `quads` runs of 4 floats. The matrix has `8 quads` rows with `UP`, `4 quads` else, of `32 groups` values.
     ///
-    /// A block is a warp, `[4][8]`, as `gemm`'s, of an item of 32 pairs of one expert: item `ctaid.y` has slot
-    /// `items[2 ctaid.y]` and expert `items[2 ctaid.y + 1]`, and the pairs of rows `8 (ctaid.y + n nctaid.y) + i` of `y`,
-    /// `n < 4` and `i < 8`, the rows of `x` without `UP`, whose tokens `toks` has with it; a slot not below `slots` and
-    /// a token not below `tokens` sum 0. Of the matrix, a block has 4 tiles of 16 rows, `ctaid.x + m nctaid.x`; with
-    /// `UP`, tile `2 j + h` has the gate rows of the 8 intermediates from `16 (ctaid.x + j nctaid.x) + 8 h`, then their
-    /// up rows, so that a lane has the gate and the up of its pairs. The products take each run of 32 values of a row in
-    /// an order of their own, lane `tid.x`'s being values `8 tid.x` to `8 tid.x + 7`, two words of codes.
-    /// The codes are f16 of their values times 2^-8, exactly, and the scale of each run of a row, UE8M0, times 2^8, is
-    /// each tile's sums' factor after its two steps; the sums are times the expert's factor of `factors` `[128]` after.
-    /// The lanes then trade the sums, as `gemm`'s, until each has 4 of a pair's, which it writes.
+    /// A block is a warp, `[4][8]`, as kernite-dense's `gemm`'s, of an item of 32 pairs of one expert: item `ctaid.y`
+    /// has slot `items[2 ctaid.y]` and expert `items[2 ctaid.y + 1]`, and the pairs of rows `8 (ctaid.y + n nctaid.y) +
+    /// i` of `y`, `n < 4` and `i < 8`, the rows of `x` without `UP`, whose tokens `toks` has with it; a slot not below
+    /// `slots` and a token not below `tokens` sum 0. Of the matrix, a block has 4 tiles of 16 rows, `ctaid.x + m
+    /// nctaid.x`; with `UP`, tile `2 j + h` has the gate rows of the 8 intermediates from `16 (ctaid.x + j nctaid.x) +
+    /// 8 h`, then their up rows, so that a lane has the gate and the up of its pairs. The products take each run of 32
+    /// values of a row in an order of their own, lane `tid.x`'s being values `8 tid.x` to `8 tid.x + 7`, two words of
+    /// codes. The codes are f16 of their values times 2^-8, exactly, and the scale of each run of a row, UE8M0, times
+    /// 2^8, is each tile's sums' factor after its two steps; the sums are times the expert's factor of `factors`
+    /// `[128]` after. The lanes then trade the sums, as kernite-dense's `gemm`'s, until each has 4 of a pair's, which
+    /// it writes.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn group_mxfp8<const UP: usize>(
         codes: *const u32,

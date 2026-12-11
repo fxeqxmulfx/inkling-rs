@@ -28,3 +28,4 @@ kernite-cuda = { path = "../../../../kgen/.claude/worktrees/sm120/crates/cuda" }
 kernite-cpu = { path = "../../../../kgen/.claude/worktrees/sm120/crates/cpu" }
 kernite-graph = { path = "../../../../kgen/.claude/worktrees/sm120/crates/graph" }
 kernite-graph-engine = { path = "../../../../kgen/.claude/worktrees/sm120/crates/graph-engine" }
+kernite-dense = { path = "../../../../kgen/.claude/worktrees/sm120/crates/dense" }

@@ -48,7 +48,7 @@ use far::Far;
 pub struct Kernels {
     pub vector: ik_gpu::vector::kernels::Kernels,
     pub attention: ik_gpu::attention::kernels::Kernels,
-    pub dense: ik_gpu::dense::kernels::Kernels,
+    pub dense: kernite_dense::kernels::Kernels,
     pub experts: ik_gpu::experts::kernels::Kernels,
     pub prefill: ik_gpu::prefill::kernels::Kernels,
     pub draft: ik_gpu::draft::kernels::Kernels,
@@ -59,7 +59,7 @@ impl Kernels {
         Ok(Kernels {
             vector: ik_gpu::vector::kernels::Kernels::load(cuda).map_err(text)?,
             attention: ik_gpu::attention::kernels::Kernels::load(cuda).map_err(text)?,
-            dense: ik_gpu::dense::kernels::Kernels::load(cuda).map_err(text)?,
+            dense: kernite_dense::kernels::Kernels::load(cuda).map_err(text)?,
             experts: ik_gpu::experts::kernels::Kernels::load(cuda).map_err(text)?,
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda).map_err(text)?,
             draft: ik_gpu::draft::kernels::Kernels::load(cuda).map_err(text)?,
@@ -170,7 +170,7 @@ fn norms(tokens: usize) -> Grid {
 /// sleep, once its core has gone idle, costs the visit about 100 us.
 pub(crate) const NODE_SPIN: Duration = Duration::from_millis(30);
 
-/// The tokens of a product of tokens each alone, as [`gemv`](ik_gpu::dense::kernels) takes them: how many, and in
+/// The tokens of a product of tokens each alone, as [`gemv`](kernite_dense::kernels) takes them: how many, and in
 /// floats how far apart their inputs are in `x` and in `x2`, and their products in `y`.
 #[derive(Clone, Copy, Debug)]
 struct Tokens {
@@ -197,7 +197,7 @@ impl Tokens {
     }
 }
 
-/// The dense product of tokens each alone, `y = d x`, as [`gemv`](ik_gpu::dense::kernels) has it, of `x` as it is.
+/// The dense product of tokens each alone, `y = d x`, as [`gemv`](kernite_dense::kernels) has it, of `x` as it is.
 fn gemv(k: &Kernels, d: &Dense, x: &impl Reads<f32>, y: &mut impl Writes<f32>, tokens: Tokens) -> Done {
     gemv_of::<0>(k, d, x, x, x, y, 0.0, tokens)
 }
@@ -296,7 +296,7 @@ type Screen<'a, U, F> = (&'a mut U, &'a mut F, &'a mut F, &'a mut F, &'a mut U);
 
 /// The logits of the rows of the vocabulary head `d`, all of it, that may hold the most likely token of any of
 /// `tokens`, of their outputs `x` normed by its rms, `eps` and the weights `g`, as [`gemv_normed`] has them, bit for
-/// bit, before the soft cap `cap`, of a vocabulary of the first `vocab` rows: [`sketch_input`](ik_gpu::dense::kernels)
+/// bit, before the soft cap `cap`, of a vocabulary of the first `vocab` rows: [`sketch_input`](kernite_dense::kernels)
 /// parts each token's input normed into two of 8 bits, `screen` bounds each tile of 16 rows' logits by the head's
 /// `sketch`, `limit` keeps the tiles of the rows whose logits capped may be the greatest of a token's, and `gemv_mma`
 /// sums only those tiles' rows.
@@ -324,7 +324,7 @@ fn screened_head(
     let (sk, v32, rounds) = ((&sketch.codes, &sketch.s, &sketch.e), vocab as u32, supers / 9);
     // Of the head's tokens, no `mids`, nor how sure the drafter is.
     kd.screen::<0>(block, sk.0, sk.1, sk.2, &*xq, &*xs, lo, hi, rs, v32, supers, rounds, t32, n, y, &*xs, 0.0)?;
-    k.vector.limit(grid([1, 1, 1], [1024, 1, 1]), &*lo, &*hi, &*xs, keep, t32, n, cap)?;
+    k.dense.limit(grid([1, 1, 1], [1024, 1, 1]), &*lo, &*hi, &*xs, keep, t32, n, cap)?;
     let b = grid([tiles, count.div_ceil(8), 1], [4, 8, 8]);
     let xs = (count as u32 - 1) * tx + q;
     kd.gemv_mma::<8, 1, 1>(b, &d.w, x, x, g, y, rs, q, eps, 0, 0, xs, 0, 1, ONE, ONE, 0, q, tx, tx, ty, n, &*keep)?;
@@ -1259,7 +1259,7 @@ fn rows_product(
 ) -> Done {
     let w = d.w.part(at.start * d.k / 2..at.end * d.k / 2).ok_or("rows past the matrix's")?;
     let g = grid([at.len().div_ceil(64), tokens.div_ceil(32), 1], [4, 8, 1]);
-    Ok(k.prefill.gemm(g, &w, x, y, (at.len() / 4) as u32, (d.k / 2) as u32, tokens as u32)?)
+    Ok(k.dense.gemm(g, &w, x, y, (at.len() / 4) as u32, (d.k / 2) as u32, tokens as u32)?)
 }
 
 /// The keys of a token at position `pos` of a cache of `cap` rows and a window of `window`: the runs of their rows, to
@@ -1468,7 +1468,7 @@ impl Memory {
         });
         let (k, w) = (given.kernels.clone(), given.weights.clone());
         gpu.call(g, (m.embedded.part(..tn), m.stack.part_mut(..tn)), move |(x, mut y)| -> Done {
-            Ok(k.vector.rms_norm(norms(t), &x, &w.tok_norm, &mut y, n32, t32, n32, eps)?)
+            Ok(k.dense.rms_norm(norms(t), &x, &w.tok_norm, &mut y, n32, t32, n32, eps)?)
         });
         for (visit, v) in visits.into_iter().enumerate() {
             let l = &given.weights.layers[v.ip];
@@ -1563,7 +1563,7 @@ impl Memory {
                     let norm = if swa { 0..n } else { j * n..(j + 1) * n };
                     gpu.call(g, (src, m.normed.part_mut(j * tn..(j + 1) * tn)), move |(x, mut y)| -> Done {
                         let norm = w.layers[ip].in_norms.part(norm.clone()).ok_or("a norm past the layer's")?;
-                        Ok(k.vector.rms_norm(norms(t), &x, &norm, &mut y, n32, t32, n32, eps)?)
+                        Ok(k.dense.rms_norm(norms(t), &x, &norm, &mut y, n32, t32, n32, eps)?)
                     });
                 }
                 if !at_nodes.is_empty() {
@@ -1596,7 +1596,7 @@ impl Memory {
         for (at, _) in m.tapped.iter().enumerate().filter(|&(_, &target)| target == count) {
             let (k, w) = (given.kernels.clone(), given.weights.clone());
             gpu.call(g, (m.out.part(..tn), m.taps.part_mut(at * tn..(at + 1) * tn)), move |(x, mut y)| -> Done {
-                Ok(k.vector.rms_norm(norms(t), &x, &w.out_norm, &mut y, n32, t32, n32, eps)?)
+                Ok(k.dense.rms_norm(norms(t), &x, &w.out_norm, &mut y, n32, t32, n32, eps)?)
             });
         }
         // A step of a prompt but its last makes no logits; of tokens each alone, each token's, `vocab` floats apart. The
@@ -1624,7 +1624,7 @@ impl Memory {
             if rows < vocab {
                 return Ok(());
             }
-            Ok(k.vector.softcap(each(heads * vocab, 1), &mut y, (heads * vocab) as u32, cap)?)
+            Ok(k.dense.softcap(each(heads * vocab, 1), &mut y, (heads * vocab) as u32, cap)?)
         });
         if rows < vocab {
             let (k, w) = (given.kernels.clone(), given.weights.clone());
@@ -1635,7 +1635,7 @@ impl Memory {
                     if nothing(want) {
                         return Ok(());
                     }
-                    Ok(k.vector.rms_norm(norms(1), &x, &w.out_norm, &mut y, n32, 1, n32, eps)?)
+                    Ok(k.dense.rms_norm(norms(1), &x, &w.out_norm, &mut y, n32, 1, n32, eps)?)
                 },
             );
             for (p, &(place, threads)) in cpus.iter().enumerate() {
@@ -1661,7 +1661,7 @@ impl Memory {
                 if nothing(want) {
                     return Ok(());
                 }
-                Ok(k.vector.softcap(each(vocab, 1), &mut y, vocab as u32, cap)?)
+                Ok(k.dense.softcap(each(vocab, 1), &mut y, vocab as u32, cap)?)
             });
         }
         // Of a step that wants the most likely token alone, its index, and not the logits; of each token's: of the
@@ -1675,9 +1675,9 @@ impl Memory {
             let (block, quads) = (grid([heads, 1, 1], [1024, 1, 1]), (padded / 4) as u32);
             if screens {
                 let tiles = (padded / 16) as u32;
-                return Ok(k.vector.best(block, &logits, &keep, &mut most, tiles, quads, vocab as u32, cap)?);
+                return Ok(k.dense.best(block, &logits, &keep, &mut most, tiles, quads, vocab as u32, cap)?);
             }
-            Ok(k.vector.argmax(block, &logits, quads, vocab as u32, &mut most)?)
+            Ok(k.dense.argmax(block, &logits, quads, vocab as u32, &mut most)?)
         });
         let c = given.cuda.clone();
         let access = (m.want.part(..), m.logits.part(..heads * padded), m.logits_host.part_mut(..heads * padded));
@@ -2244,7 +2244,7 @@ impl Memory {
                     )?
                 }
                 false => {
-                    k.vector.rms_norm(norms(t), &x, norm, &mut normed, n32, t32, n32, eps)?;
+                    k.dense.rms_norm(norms(t), &x, norm, &mut normed, n32, t32, n32, eps)?;
                     product(&k, &l.router, &normed, &mut logits, t)?;
                     k.experts.route(
                         g, &logits, bias, table, &normed, norm, &mut ids, &mut wts, &mut slots, &mut xn, &mut xh,
@@ -2721,19 +2721,19 @@ impl Memory {
             });
         } else {
             gpu.call(g, (src, m.both.part_mut(..2 * tn)), move |(x, mut y)| -> Done {
-                Ok(k.vector.rms_norm(norms(t), &x, &w.ones, &mut y, n32, t32, 2 * n32, eps)?)
+                Ok(k.dense.rms_norm(norms(t), &x, &w.ones, &mut y, n32, t32, 2 * n32, eps)?)
             });
             let (k, w) = (given.kernels.clone(), given.weights.clone());
             let access = (m.msgs.part(first * tn..(first + 1) * tn), m.both.part_mut(n..2 * tn));
             gpu.call(g, access, move |(x, mut y)| -> Done {
-                Ok(k.vector.rms_norm(norms(t), &x, &w.ones, &mut y, n32, t32, 2 * n32, eps)?)
+                Ok(k.dense.rms_norm(norms(t), &x, &w.ones, &mut y, n32, t32, 2 * n32, eps)?)
             });
             let (k, w) = (given.kernels.clone(), given.weights.clone());
             gpu.call(g, (m.both.part(..2 * tn), m.gates.part_mut(..t * GATES)), move |(x, mut y)| -> Done {
                 let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
                 let down = c.down.w.part(first * downs..(first + 1) * downs).ok_or("a controller past the layer's")?;
                 let g = grid([GATES.div_ceil(64), t.div_ceil(32), 1], [4, 8, 1]);
-                Ok(k.prefill.gemm(g, &down, &x, &mut y, (GATES / 4) as u32, n as u32, t32)?)
+                Ok(k.dense.gemm(g, &down, &x, &mut y, (GATES / 4) as u32, n as u32, t32)?)
             });
         }
         let (k, w) = (given.kernels.clone(), given.weights.clone());
@@ -2818,9 +2818,9 @@ mod tests {
             let (mut y, mut most) = (cuda.alloc::<f32>(count * rows).unwrap(), cuda.alloc::<u32>(count).unwrap());
             gemv_normed(&k, &head, &x, &g, &mut y, eps, tokens).unwrap();
             let logits = y.read().unwrap();
-            k.vector.softcap(each(count * rows, 1), &mut y, (count * rows) as u32, cap).unwrap();
+            k.dense.softcap(each(count * rows, 1), &mut y, (count * rows) as u32, cap).unwrap();
             let block = grid([count, 1, 1], [1024, 1, 1]);
-            k.vector.argmax(block, &y, (rows / 4) as u32, vocab as u32, &mut most).unwrap();
+            k.dense.argmax(block, &y, (rows / 4) as u32, vocab as u32, &mut most).unwrap();
             let want = most.read().unwrap();
             let (mut xq, mut xs) = (cuda.alloc::<u32>(ALONE * n / 2).unwrap(), cuda.alloc::<f32>(ALONE * 4).unwrap());
             let (mut lo, mut hi) =
@@ -2829,7 +2829,7 @@ mod tests {
             let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
             screened_head(&k, &head, &sketch, (&x, &g), screen, &mut y, (eps, cap, vocab), tokens).unwrap();
             let (t32, q32, v32) = (tiles as u32, (rows / 4) as u32, vocab as u32);
-            k.vector.best(block, &y, &keep, &mut most, t32, q32, v32, cap).unwrap();
+            k.dense.best(block, &y, &keep, &mut most, t32, q32, v32, cap).unwrap();
             assert_eq!(most.read().unwrap(), want, "{count} tokens, the norm's weights {times} times");
             let (lo, hi, kept) = (lo.read().unwrap(), hi.read().unwrap(), keep.read().unwrap());
             for (t, input) in case.iter().enumerate().filter(|(_, input)| !matches!(input, Nan)) {

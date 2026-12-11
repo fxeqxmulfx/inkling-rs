@@ -17,6 +17,7 @@ ik-gpu = { path = "../gpu", default-features = false }
 ik-model = { path = "../model" }
 kernite-cpu.workspace = true
 kernite-cuda.workspace = true
+kernite-dense.workspace = true
 kernite-graph.workspace = true
 kernite-graph-engine.workspace = true
 zerocopy = "0.8"

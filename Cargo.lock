@@ -93,6 +93,7 @@ dependencies = [
  "ik-model",
  "kernite-cpu",
  "kernite-cuda",
+ "kernite-dense",
  "kernite-graph",
  "kernite-graph-engine",
  "serde_json",
@@ -176,6 +177,14 @@ name = "kernite-cuda"
 version = "0.9.0"
 dependencies = [
  "kernite-launch",
+]
+
+[[package]]
+name = "kernite-dense"
+version = "0.9.0"
+dependencies = [
+ "kernite-cuda",
+ "kernite-macros",
 ]
 
 [[package]]

@@ -21,7 +21,7 @@ pub struct Dense {
     pub parts: Vec<Range<usize>>,
 }
 
-/// The 6-bit sketch of the vocabulary head, which [`sketch`](ik_gpu::dense::kernels) makes of each row: its values
+/// The 6-bit sketch of the vocabulary head, which [`sketch`](kernite_dense::kernels) makes of each row: its values
 /// near whole multiples of its scale, of 6 bits each, in `codes`, `[rows / 16][k / 128][3][32][4]`, of tiles of 16
 /// rows as `screen`'s `mma` takes them; its scale; and the bound of its products' error as a multiple of the input's
 /// norm. A step that wants each token's most likely alone bounds each row's logit by it first, and the head's product
@@ -33,7 +33,7 @@ pub struct Sketch {
 }
 
 /// What the bound of a sketch's error holds beside what the sketch leaves of a row, as a multiple of the norms of the
-/// row and the input, `c` of [`sketch`](ik_gpu::dense::kernels): of the head's product, the rounding of f32 sums of
+/// row and the input, `c` of [`sketch`](kernite_dense::kernels): of the head's product, the rounding of f32 sums of
 /// 2304 terms, `3e-4` at most; what the input's two parts of 8 bits leave of it, `7.5e-4` at most of the norms of the
 /// input and of the sketch's row, which the bound takes of the row's and of what the sketch leaves; and the screen's
 /// own rounding, `1e-4`: `1.2e-3` in all.
@@ -47,7 +47,7 @@ pub const SKETCH_STEP: usize = 1152;
 
 impl Sketch {
     /// The sketch of `head`, of a multiple of [`SKETCH_STEP`] columns, [`SKETCH_COLS`] at most, by the GPU of `cuda`.
-    pub fn of(cuda: &Cuda, k: &ik_gpu::dense::kernels::Kernels, head: &Dense) -> Result<Sketch> {
+    pub fn of(cuda: &Cuda, k: &kernite_dense::kernels::Kernels, head: &Dense) -> Result<Sketch> {
         let (rows, cols) = (head.rows, head.k);
         if !cols.is_multiple_of(SKETCH_STEP) || cols > SKETCH_COLS {
             let most = SKETCH_COLS;

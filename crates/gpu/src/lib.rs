@@ -28,7 +28,6 @@ mod has {
 }
 
 pub mod attention;
-pub mod dense;
 pub mod draft;
 pub mod experts;
 pub mod prefill;

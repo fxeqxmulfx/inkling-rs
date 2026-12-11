@@ -1,6 +1,6 @@
 //! The drafter's kernels, DSpark's, as `ik_model::draft` has it in plain Rust: the mixes of the taps, the heads of a
 //! row normed and rotated into the caches of the context, the attention of a block's rows over them, and the steps of
-//! the head between the dense products that `gemv` makes.
+//! the head between the dense products that kernite-dense's `gemv` makes.
 //!
 //! The caches of a layer's keys and values are f16, `[cap][kv heads][128]`, the row of position `p` `p % cap`.
 

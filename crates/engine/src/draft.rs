@@ -410,7 +410,7 @@ impl Drafter {
                 let grid = Grid { blocks: [1, 1, count as u32], threads: [1024, 1, 1], shared: 0 };
                 let at = z * count * n..(z + 1) * count * n;
                 let (x, g) = (part(&s.mixes, at.clone())?, part(&w.mix_norms, z * n..(z + 1) * n)?);
-                k.vector.rms_norm(grid, &x, &g, &mut part_mut(&mut s.normed, at)?, n32, c32, n32, eps).map_err(text)?;
+                k.dense.rms_norm(grid, &x, &g, &mut part_mut(&mut s.normed, at)?, n32, c32, n32, eps).map_err(text)?;
             }
             // Each layer's keys and values of its mix, into its caches at the positions' rows.
             for (l, c) in s.caches.iter_mut().enumerate() {
@@ -425,7 +425,7 @@ impl Drafter {
                             threads: [4, 8, 1],
                             shared: 0,
                         };
-                        k.prefill.gemm(grid, &wl, &x, y, (kv2 / 4) as u32, (n / 2) as u32, c32).map_err(text)?;
+                        k.dense.gemm(grid, &wl, &x, y, (kv2 / 4) as u32, (n / 2) as u32, c32).map_err(text)?;
                     }
                 }
                 // Of more positions than its ring's rows, the last of them.
@@ -491,7 +491,7 @@ impl Drafter {
         set_words(k, &mut part_mut(&mut s.picks, 0..1)?, 1, &[[0, anchor]]).map_err(text)?;
         // The block's rows: the token's first state, and the mask.
         let one = Grid { blocks: [1, 1, 1], threads: [1024, 1, 1], shared: 0 };
-        k.vector.rms_norm(one, embedded, tok_norm, &mut part_mut(&mut s.x, 0..n)?, n32, 1, n32, eps).map_err(text)?;
+        k.dense.rms_norm(one, embedded, tok_norm, &mut part_mut(&mut s.x, 0..n)?, n32, 1, n32, eps).map_err(text)?;
         cuda.copy(&mut part_mut(&mut s.x, n..b * n)?, &w.mask).map_err(text)?;
         for (l, (lw, c)) in w.layers.iter().zip(&mut s.caches).enumerate() {
             // q, k and v of the rows normed; q and k normed by head and turned, k and v into the caches.
@@ -540,7 +540,7 @@ impl Drafter {
             k.draft.add(each(b * n, 1), &mut s.x, &s.o, (b * n) as u32).map_err(text)?;
         }
         let grid = Grid { blocks: [1, 1, b32], threads: [1024, 1, 1], shared: 0 };
-        k.vector.rms_norm(grid, &s.x, &w.norm, &mut s.states, n32, b32, n32, heps).map_err(text)?;
+        k.dense.rms_norm(grid, &s.x, &w.norm, &mut s.states, n32, b32, n32, heps).map_err(text)?;
         // The head, a guess after another, of the mix of the last position committed.
         s.state.zero().map_err(text)?;
         // Of a position that the last piece committed does not hold, as after the sequence went back, and of none, 0.
@@ -607,14 +607,14 @@ impl Drafter {
                     )
                     .map_err(text)?;
                 let one = Grid { blocks: [1, 1, 1], threads: [1024, 1, 1], shared: 0 };
-                k.vector.limit(one, &s.lo, &s.hi, &s.xs, &mut s.keep, tiles, 1, cap).map_err(text)?;
+                k.dense.limit(one, &s.lo, &s.hi, &s.xs, &mut s.keep, tiles, 1, cap).map_err(text)?;
             }
             let logits = &mut s.logits;
             k.draft
                 .head(grid, head, &w.tokens, &s.hidden, logits, &s.so_far, least, count, rows, quads, &s.keep, tiles)
                 .map_err(text)?;
             let best = &mut part_mut(&mut s.picks, guess..guess + 1)?;
-            k.vector.argmax(one, &s.logits, w.count.div_ceil(4) as u32, count, best).map_err(text)?;
+            k.dense.argmax(one, &s.logits, w.count.div_ceil(4) as u32, count, best).map_err(text)?;
             let quads = w.count.div_ceil(4) as u32;
             k.draft.sure(one, &s.logits, &s.picks, &mut s.sure, &mut s.so_far, quads, count, g32).map_err(text)?;
             let single = Grid { blocks: [1, 1, 1], threads: [1, 1, 1], shared: 0 };
@@ -829,7 +829,7 @@ mod tests {
                 .unwrap();
             let one = Grid { blocks: [1, 1, 1], threads: [1024, 1, 1], shared: 0 };
             if sure >= 0.5 {
-                k.vector.limit(one, &lo, &hi, &xs, &mut keep, t32, 1, cap).unwrap();
+                k.dense.limit(one, &lo, &hi, &xs, &mut keep, t32, 1, cap).unwrap();
             }
             k.draft.head(heads, &head_gpu, &tokens_gpu, &x, &mut y, &so_far, 0.5, c32, v32, q32, &keep, t32).unwrap();
             let (whole, y, kept) = (whole.read().unwrap(), y.read().unwrap(), keep.read().unwrap());
