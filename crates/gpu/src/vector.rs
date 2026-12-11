@@ -389,7 +389,7 @@ pub mod kernels {
     /// then gain's, times the token's 64 floats of `gate` for it, summed in order. `msg` and `out` are
     /// `[count][tokens][n]`, `gate` `[tokens][count][64]`; a token's `cur` is `n` floats on from the one before, a
     /// controller's `cs` on, and its `fg` `fgs` runs of 4 words on. A thread a channel of a token, the token along y
-    /// and the controller along z.
+    /// and the controller along z; it makes all its loads before it sums, so that it waits for them at once.
     #[allow(clippy::too_many_arguments)]
     pub extern "ptx-kernel" fn control(
         cur: *const f32,
@@ -426,33 +426,19 @@ pub mod kernels {
         if past {
             ret();
         }
+        // All its loads first, so that it waits for them at once: its rows of `fg`, its input and message, and the
+        // token's gates, which the two rows share.
         let (at, at_g): (u64, u64);
-        let sum: [f32; 2];
+        let (w, g): ([u32; 64], [f32; 64]);
         for m in 0..2 {
-            mov.f32(sum[m], 0.0);
             for q in 0..8 {
-                let (w, g): ([u32; 4], [f32; 8]);
+                let r = 32 * m + 4 * q;
                 mad.lo.u32(e, n, m as u32, i);
                 mad.lo.u32(e, e, 8, q as u32);
                 mad.lo.u32(e, c, fgs, e);
                 mad.wide.u32(at, e, 16, fg);
-                ld.global.nc.v4.u32((w[0], w[1], w[2], w[3]), [at]);
-                mad.lo.u32(k, tok, count, c);
-                mad.lo.u32(k, k, 8, q as u32);
-                mad.wide.u32(at_g, k, 32, gate);
-                ld.global.nc.v4.f32((g[0], g[1], g[2], g[3]), [at_g]);
-                ld.global.nc.v4.f32((g[4], g[5], g[6], g[7]), [at_g + 16]);
-                for j in 0..4 {
-                    let (bits, x): (u32, f32);
-                    shl.b32(bits, w[j], 16);
-                    mov.b32(x, bits);
-                    fma.rn.f32(sum[m], x, g[2 * j], sum[m]);
-                    and.b32(bits, w[j], 0xffff_0000);
-                    mov.b32(x, bits);
-                    fma.rn.f32(sum[m], x, g[2 * j + 1], sum[m]);
-                }
+                ld.global.nc.v4.u32((w[r], w[r + 1], w[r + 2], w[r + 3]), [at]);
             }
-            tanh(sum[m]);
         }
         let (x, v, y): (f32, f32, f32);
         mad.lo.u32(row, tok, n, i);
@@ -463,6 +449,31 @@ pub mod kernels {
         mad.lo.u32(row, row, n, i);
         mad.wide.u32(at, row, 4, msg);
         ld.global.nc.f32(v, [at]);
+        for q in 0..8 {
+            let r = 8 * q;
+            mad.lo.u32(k, tok, count, c);
+            mad.lo.u32(k, k, 8, q as u32);
+            mad.wide.u32(at_g, k, 32, gate);
+            ld.global.nc.v4.f32((g[r], g[r + 1], g[r + 2], g[r + 3]), [at_g]);
+            ld.global.nc.v4.f32((g[r + 4], g[r + 5], g[r + 6], g[r + 7]), [at_g + 16]);
+        }
+        let sum: [f32; 2];
+        for m in 0..2 {
+            mov.f32(sum[m], 0.0);
+            for q in 0..8 {
+                for j in 0..4 {
+                    let (bits, f): (u32, f32);
+                    let word = w[32 * m + 4 * q + j];
+                    shl.b32(bits, word, 16);
+                    mov.b32(f, bits);
+                    fma.rn.f32(sum[m], f, g[8 * q + 2 * j], sum[m]);
+                    and.b32(bits, word, 0xffff_0000);
+                    mov.b32(f, bits);
+                    fma.rn.f32(sum[m], f, g[8 * q + 2 * j + 1], sum[m]);
+                }
+            }
+            tanh(sum[m]);
+        }
         neg.f32(sum[0], sum[0]);
         fma.rn.f32(y, sum[0], x, x);
         fma.rn.f32(y, sum[1], v, y);

@@ -2748,7 +2748,8 @@ impl Memory {
         gpu.call(g, access, move |(cur, msg, gates, mut out)| -> Done {
             let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
             let fg = c.fg.part(first * fgs..(first + count) * fgs).ok_or("controllers past the layer's")?;
-            let g = grid([n.div_ceil(256), t, count], [256, 1, 1]);
+            // Blocks of 64, so that a controller's rows of `fg` are read by 36 SMs rather than 9.
+            let g = grid([n.div_ceil(64), t, count], [64, 1, 1]);
             Ok(k.vector.control(g, &cur, &msg, &gates, &fg, &mut out, n32, t32, c32, cs, fs)?)
         });
     }
