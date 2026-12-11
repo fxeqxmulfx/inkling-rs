@@ -160,6 +160,7 @@ impl Tower {
         }
         let keys = n.div_ceil(16) * 8;
         let (e32, n32, pairs, keys32) = (e as u32, n as u32, (e / 2) as u32, keys as u32);
+        let row_runs = (e / 8) as u32;
         let alloc = |len: usize| cuda.alloc::<f32>(len).map_err(text);
         // The angles of each row's pairs, and the taps of its positions and their weights.
         let at = |t: usize| (t > 0).then(|| place(t - 1, cols));
@@ -202,9 +203,9 @@ impl Tower {
                 let c = RUN.min(p - first);
                 part_mut(&mut pt, 0..c * pl)?.write(&patches[first * pl..(first + c) * pl]).map_err(text)?;
                 let mut out = part_mut(&mut x, (1 + first) * e..(1 + first + c) * e)?;
-                let (quads, words) = ((e / 4) as u32, (pl / 2) as u32);
+                let (quads, runs) = ((e / 4) as u32, (pl / 8) as u32);
                 k.dense
-                    .gemm(product(e, c), &self.patch, &part(&pt, 0..c * pl)?, &mut out, quads, words, c as u32)
+                    .gemm(product(e, c), &self.patch, &part(&pt, 0..c * pl)?, &mut out, quads, runs, c as u32)
                     .map_err(text)?;
             }
         }
@@ -234,7 +235,7 @@ impl Tower {
                         &part(&s, r.start * e..r.end * e)?,
                         &mut out,
                         3 * e32 / 4,
-                        pairs,
+                        row_runs,
                         c as u32,
                     )
                     .map_err(text)?;
@@ -254,7 +255,7 @@ impl Tower {
                 let c = r.len();
                 let mut out = part_mut(&mut y, 0..c * e)?;
                 k.dense
-                    .gemm(product(e, c), &wo, &part(&s, r.start * e..r.end * e)?, &mut out, e32 / 4, pairs, c as u32)
+                    .gemm(product(e, c), &wo, &part(&s, r.start * e..r.end * e)?, &mut out, e32 / 4, row_runs, c as u32)
                     .map_err(text)?;
                 let mut onto = part_mut(&mut a, r.start * e..r.end * e)?;
                 k.vision
@@ -269,12 +270,12 @@ impl Tower {
                 let c = r.len();
                 let mut up = part_mut(&mut y, 0..c * f)?;
                 k.dense
-                    .gemm(product(f, c), &wf, &part(&s, r.start * e..r.end * e)?, &mut up, f32_ / 4, pairs, c as u32)
+                    .gemm(product(f, c), &wf, &part(&s, r.start * e..r.end * e)?, &mut up, f32_ / 4, row_runs, c as u32)
                     .map_err(text)?;
                 k.vision.gelu_add(rowly(c), &mut up, &fc_b, f32_, c as u32).map_err(text)?;
                 let mut down = part_mut(&mut s, r.start * e..r.end * e)?;
                 k.dense
-                    .gemm(product(e, c), &wp, &part(&y, 0..c * f)?, &mut down, e32 / 4, f32_ / 2, c as u32)
+                    .gemm(product(e, c), &wp, &part(&y, 0..c * f)?, &mut down, e32 / 4, f32_ / 8, c as u32)
                     .map_err(text)?;
                 let mut onto = part_mut(&mut a, r.start * e..r.end * e)?;
                 let from = part(&s, r.start * e..r.end * e)?;
@@ -294,12 +295,12 @@ impl Tower {
             let c = RUN.min(cells - first);
             let joined = part(&a, (1 + 4 * first) * e..(1 + 4 * (first + c)) * e)?;
             let mut m = part_mut(&mut y, 0..c * mid)?;
-            k.dense.gemm(product(mid, c), &w_in, &joined, &mut m, (mid / 4) as u32, 2 * e32, c as u32).map_err(text)?;
+            k.dense.gemm(product(mid, c), &w_in, &joined, &mut m, (mid / 4) as u32, e32 / 2, c as u32).map_err(text)?;
             k.vision.gelu_add(rowly(c), &mut m, &zeros, mid as u32, c as u32).map_err(text)?;
             let mut out = part_mut(&mut o, 0..c * out_w)?;
-            let words = (mid / 2) as u32;
+            let runs = (mid / 8) as u32;
             k.dense
-                .gemm(product(out_w, c), &w_out, &part(&y, 0..c * mid)?, &mut out, (out_w / 4) as u32, words, c as u32)
+                .gemm(product(out_w, c), &w_out, &part(&y, 0..c * mid)?, &mut out, (out_w / 4) as u32, runs, c as u32)
                 .map_err(text)?;
             rows_out.extend(part(&o, 0..c * out_w)?.read().map_err(text)?);
         }

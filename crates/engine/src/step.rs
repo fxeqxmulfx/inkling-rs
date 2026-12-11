@@ -1264,7 +1264,7 @@ fn rows_product(
 ) -> Done {
     let w = d.w.part(at.start * d.k / 2..at.end * d.k / 2).ok_or("rows past the matrix's")?;
     let g = grid([at.len().div_ceil(64), tokens.div_ceil(32), 1], [4, 8, 1]);
-    Ok(k.dense.gemm(g, &w, x, y, (at.len() / 4) as u32, (d.k / 2) as u32, tokens as u32)?)
+    Ok(k.dense.gemm(g, &w, x, y, (at.len() / 4) as u32, (d.k / 8) as u32, tokens as u32)?)
 }
 
 /// The keys of a token at position `pos` of a cache of `cap` rows and a window of `window`: the runs of their rows, to
@@ -2779,10 +2779,33 @@ impl Memory {
                 let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
                 let down = c.down.w.part(first * downs..(first + 1) * downs).ok_or("a controller past the layer's")?;
                 let g = grid([GATES.div_ceil(64), t.div_ceil(32), 1], [4, 8, 1]);
-                Ok(k.dense.gemm(g, &down, &x, &mut y, (GATES / 4) as u32, n as u32, t32)?)
+                Ok(k.dense.gemm(g, &down, &x, &mut y, (GATES / 4) as u32, (n / 4) as u32, t32)?)
             });
         }
         let (k, w) = (given.kernels.clone(), given.weights.clone());
+        if !alone {
+            // A batch's sums of forget's and gain's rows times each token's gates, on the tensor cores, into `both`,
+            // whose gates are made; then the controller, of them.
+            let access = (m.gates.part(..t * GATES), m.both.part_mut(..2 * tn));
+            gpu.call(g, access, move |(gates, mut sums)| -> Done {
+                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
+                let fg = c.fg.part(first * fgs..(first + 1) * fgs).ok_or("a controller past the layer's")?;
+                let g = grid([(2 * n).div_ceil(64), t.div_ceil(32), 1], [4, 8, 1]);
+                Ok(k.dense.gemm(g, &fg, &gates, &mut sums, (n / 2) as u32, (GATES / 8) as u32, t32)?)
+            });
+            let k = given.kernels.clone();
+            let access = (
+                (cur(&m.stack, &m.ins, &m.ffn, tn, at, ins), m.msgs.part(first * tn..(first + 1) * tn)),
+                m.both.part(..2 * tn),
+                m.ctl.part_mut(first * tn..(first + 1) * tn),
+            );
+            gpu.call(g, access, move |((cur, msg), sums, mut out)| -> Done {
+                let quads = n / 4;
+                let g = grid([quads.div_ceil(256), t, 1], [256, 1, 1]);
+                Ok(k.vector.control_batch(g, &cur, &msg, &sums, &mut out, quads as u32, t32)?)
+            });
+            return;
+        }
         let access = (
             cur(&m.stack, &m.ins, &m.ffn, tn, at, ins),
             m.msgs.part(first * tn..(first + count) * tn),

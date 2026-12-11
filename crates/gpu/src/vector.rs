@@ -379,6 +379,62 @@ pub mod kernels {
         st.global.f32([at], y);
     }
 
+    /// A controller of a batch's `tokens`: `out = cur - tanh(f) cur + tanh(g) msg` of each of the `n = 4 quads`
+    /// channels, as [`control`] makes it, where `fg` `[tokens][2][n]` has the channel's sums of forget's and gain's
+    /// rows times the token's gates, as `gemm` makes them on the tensor cores. `cur`, `msg` and `out` are
+    /// `[tokens][n]`. A thread 4 channels of a token, the token along y. Of 2048 tokens, [`control`] took 617 µs, its
+    /// threads each loading their rows of 64 of forget and gain, and summing them on the CUDA cores.
+    pub extern "ptx-kernel" fn control_batch(
+        cur: *const f32,
+        msg: *const f32,
+        fg: *const f32,
+        out: *mut f32,
+        quads: u32,
+        tokens: u32,
+    ) {
+        let (block, size, t, i, tok, e): (u32, u32, u32, u32, u32, u32);
+        mov.u32(block, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, block, size, t);
+        mov.u32(tok, ctaid.y);
+        let past: pred;
+        setp.ge.u32(past, i, quads);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, tok, tokens);
+        if past {
+            ret();
+        }
+        let at: u64;
+        let (x, v, f, g): ([f32; 4], [f32; 4], [f32; 4], [f32; 4]);
+        mad.lo.u32(e, tok, quads, i);
+        mad.wide.u32(at, e, 16, cur);
+        ld.global.nc.v4.f32((x[0], x[1], x[2], x[3]), [at]);
+        mad.wide.u32(at, e, 16, msg);
+        ld.global.nc.v4.f32((v[0], v[1], v[2], v[3]), [at]);
+        let both: u32;
+        shl.b32(both, quads, 1);
+        mad.lo.u32(e, tok, both, i);
+        mad.wide.u32(at, e, 16, fg);
+        ld.global.nc.v4.f32((f[0], f[1], f[2], f[3]), [at]);
+        add.u32(e, e, quads);
+        mad.wide.u32(at, e, 16, fg);
+        ld.global.nc.v4.f32((g[0], g[1], g[2], g[3]), [at]);
+        let y: [f32; 4];
+        for j in 0..4 {
+            tanh(f[j]);
+            tanh(g[j]);
+            neg.f32(f[j], f[j]);
+            fma.rn.f32(y[j], f[j], x[j], x[j]);
+            fma.rn.f32(y[j], g[j], v[j], y[j]);
+        }
+        mad.lo.u32(e, tok, quads, i);
+        mad.wide.u32(at, e, 16, out);
+        st.global.v4.f32([at], (y[0], y[1], y[2], y[3]));
+    }
+
     /// The short convolution of an input `x`, with `h` the 3 inputs before it, oldest first, and the weights `w`:
     /// `(w0 h0 + w1 h1 + w2 h2 + w3 x + x t0 + h2 t1 + h1 t2 + h0 t3 + x) scale`, of the taps `t` (0 where there are
     /// none), into `y`.
@@ -1329,6 +1385,39 @@ mod tests {
             want[a as usize] = t;
         }
         assert_eq!(x.read().unwrap(), want);
+    }
+
+    /// `control_batch` of 3 tokens of 520 channels, of sums of forget and gain from -6 to 6: `cur - tanh(f) cur +
+    /// tanh(g) msg` of each within 2e-6 of the greater of its terms, of f64's. It runs where a GPU is.
+    #[test]
+    fn control_batch_makes_each_channel_of_its_sums() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernel is not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let (tokens, n) = (3usize, 520usize);
+        let value = |i: usize, a: f32| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * a;
+        let cur: Vec<f32> = (0..tokens * n).map(|i| value(i, 3.0)).collect();
+        let msg: Vec<f32> = (0..tokens * n).map(|i| value(i + 13, 2.0)).collect();
+        let fg: Vec<f32> = (0..tokens * 2 * n).map(|i| value(i + 29, 6.0)).collect();
+        let (cb, mb, fb) = (cuda.upload(&cur).unwrap(), cuda.upload(&msg).unwrap(), cuda.upload(&fg).unwrap());
+        let mut out = cuda.upload(&vec![f32::NAN; tokens * n]).unwrap();
+        let grid = Grid { blocks: [(n / 4).div_ceil(64) as u32, tokens as u32, 1], threads: [64, 1, 1], shared: 0 };
+        k.control_batch(grid, &cb, &mb, &fb, &mut out, (n / 4) as u32, tokens as u32).unwrap();
+        let out = out.read().unwrap();
+        for t in 0..tokens {
+            for i in 0..n {
+                let (x, v) = (f64::from(cur[t * n + i]), f64::from(msg[t * n + i]));
+                let (f, g) = (f64::from(fg[t * 2 * n + i]).tanh(), f64::from(fg[t * 2 * n + n + i]).tanh());
+                let want = x - f * x + g * v;
+                let got = f64::from(out[t * n + i]);
+                assert!(
+                    (got - want).abs() <= 2e-6 * x.abs().max(v.abs()).max(1.0),
+                    "token {t}, channel {i}: {got} {want}"
+                );
+            }
+        }
     }
 
     /// `prep` of 11 tokens, whose rows of the caches go down past row 0, gives what it gives of each token alone in

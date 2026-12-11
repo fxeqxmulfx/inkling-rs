@@ -425,7 +425,7 @@ impl Drafter {
                             threads: [4, 8, 1],
                             shared: 0,
                         };
-                        k.dense.gemm(grid, &wl, &x, y, (kv2 / 4) as u32, (n / 2) as u32, c32).map_err(text)?;
+                        k.dense.gemm(grid, &wl, &x, y, (kv2 / 4) as u32, (n / 8) as u32, c32).map_err(text)?;
                     }
                 }
                 // Of more positions than its ring's rows, the last of them.
