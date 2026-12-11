@@ -119,7 +119,8 @@ pub mod kernels {
     /// `out`, the mix of the `S` states of `stack` by query `ctaid.y` of `q`, for token `ctaid.z` of `tokens`: state
     /// `j` of the token is row `j * tokens + ctaid.z` of `stack`, the query's output row `ctaid.y * tokens + ctaid.z`
     /// of `out`, of `quads` runs of 4 floats each. A thread takes runs `tid.x` and every `ntid.x` after, of a block of
-    /// whole warps, 512 threads at most, so that a block of 512 reads a row of 2304 floats in two rounds.
+    /// whole warps, 512 threads at most, so that a block of 512 reads a row of 2304 floats in two rounds. It keeps the
+    /// states' runs of its first two rounds in registers, from the sums to the mix, and reads those of others again.
     #[instances(1, 2, 3, 4, 5, 6)]
     pub extern "ptx-kernel" fn mix<const S: usize>(
         stack: *const f32,
@@ -151,13 +152,22 @@ pub mod kernels {
             mov.f32(ss[j], 0.0);
             mov.f32(dq[j], 0.0);
         }
+        // The runs of the first two rounds, which the mix takes again: those of runs below `ntid.x`, and below twice it.
+        let (twice, cur, first, second): (u32, [f32; 4 * S], [f32; 4 * S], [f32; 4 * S]);
+        let (is_first, is_second, again): (pred, pred, pred);
+        for k in 0..4 * S {
+            mov.f32(cur[k], 0.0);
+            mov.f32(first[k], 0.0);
+            mov.f32(second[k], 0.0);
+        }
+        add.u32(twice, s, s);
         mov.u32(i, t);
         label(sums_of);
         setp.ge.u32(past, i, quads);
         if past {
             bra(summed);
         }
-        let (w, x): ([f32; 4], [f32; 4]);
+        let w: [f32; 4];
         mad.lo.u32(e, query, quads, i);
         mad.wide.u32(at_q, e, 16, q);
         ld.global.nc.v4.f32((w[0], w[1], w[2], w[3]), [at_q]);
@@ -165,10 +175,20 @@ pub mod kernels {
             mad.lo.u32(row, tokens, j as u32, token);
             mad.lo.u32(e, row, quads, i);
             mad.wide.u32(at, e, 16, stack);
-            ld.global.nc.v4.f32((x[0], x[1], x[2], x[3]), [at]);
+            ld.global.nc.v4.f32((cur[4 * j], cur[4 * j + 1], cur[4 * j + 2], cur[4 * j + 3]), [at]);
             for u in 0..4 {
-                fma.rn.f32(ss[j], x[u], x[u], ss[j]);
-                fma.rn.f32(dq[j], x[u], w[u], dq[j]);
+                fma.rn.f32(ss[j], cur[4 * j + u], cur[4 * j + u], ss[j]);
+                fma.rn.f32(dq[j], cur[4 * j + u], w[u], dq[j]);
+            }
+        }
+        setp.lt.u32(is_first, i, s);
+        setp.lt.u32(is_second, i, twice);
+        for k in 0..4 * S {
+            if is_first {
+                mov.f32(first[k], cur[k]);
+            }
+            if is_second {
+                mov.f32(second[k], cur[k]);
             }
         }
         add.u32(i, i, s);
@@ -257,6 +277,17 @@ pub mod kernels {
         if past {
             bra(done);
         }
+        setp.lt.u32(is_first, i, s);
+        setp.lt.u32(is_second, i, twice);
+        setp.ge.u32(again, i, twice);
+        for k in 0..4 * S {
+            if is_second {
+                mov.f32(cur[k], second[k]);
+            }
+            if is_first {
+                mov.f32(cur[k], first[k]);
+            }
+        }
         let y: [f32; 4];
         for u in 0..4 {
             mov.f32(y[u], 0.0);
@@ -265,9 +296,11 @@ pub mod kernels {
             mad.lo.u32(row, tokens, j as u32, token);
             mad.lo.u32(e, row, quads, i);
             mad.wide.u32(at, e, 16, stack);
-            ld.global.nc.v4.f32((x[0], x[1], x[2], x[3]), [at]);
+            if again {
+                ld.global.nc.v4.f32((cur[4 * j], cur[4 * j + 1], cur[4 * j + 2], cur[4 * j + 3]), [at]);
+            }
             for u in 0..4 {
-                fma.rn.f32(y[u], c[j], x[u], y[u]);
+                fma.rn.f32(y[u], c[j], cur[4 * j + u], y[u]);
             }
         }
         mad.lo.u32(row, query, tokens, token);
