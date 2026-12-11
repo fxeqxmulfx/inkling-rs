@@ -158,9 +158,10 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   cell's 4 patches to a row of the text model's width, which stands in for an image pad token's embedding, as it is.
   The GPU runs it between steps, its rows at once (in runs of 2048 through the products): the products are
   kernite-dense's `gemm`, and the attention, of q, k and v in f16, `mma` of tiles of 16 queries by 16 keys. The host
-  holds the tower's weights, which it reads at the first picture, and the GPU each layer's while it works it, so that
-  the cache of experts keeps its memory, or gives back what a big picture needs. On this PC a picture of 1024 by 768
-  pixels, 520 cells, takes some 0.2 s, and its prompt of 548 tokens 0.4 s more.
+  holds the tower's weights, page-locked, which it reads at the first picture (1.8 s), and the GPU two layers' at a
+  time, the one it works and the next, which it copies over the bus beside the work, so that the cache of experts keeps
+  its memory, or gives back what a big picture needs. On this PC a picture of 1024 by 768 pixels, 520 cells, takes 71
+  ms, where it took 140 with each layer's weights copied before its work, and its prompt of 548 tokens 0.35 s more.
 - A step is one graph of kernite-graph's calls: the GPU's kernels and copies, on its null stream, and a call at each
   NUMA node, a kernite-cpu grid of the node's cores, for its part of the experts that the GPU's cache does not hold.
   Each call waits for the calls before it that write what it reads or read what it writes, and for no other. A step is

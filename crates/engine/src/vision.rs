@@ -1,14 +1,15 @@
 //! The vision tower on the GPU: a picture's patches to the rows that stand in for its image pad tokens, as
 //! [`encode`](ik_model::vision::encode) has them, of BF16 products and of q, k and v in f16. The host holds the
-//! products' weights, and the GPU each layer's in turn while it is worked, so that the cache of experts keeps its
-//! memory; it holds the norms', the biases and the positions always, which are small. The rows of a big picture go
-//! through the products in runs of [`RUN`], of bounded memory.
+//! products' weights, page-locked, and the GPU two layers' at a time, that it works and the next, which it copies
+//! beside its work, so that the cache of experts keeps its memory; it holds the norms', the biases and the positions
+//! always, which are small. The rows of a big picture go through the products in runs of [`RUN`], of bounded memory.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use ik_model::reference::Mat;
 use ik_model::vision::{HEAD, VisionHp, VisionWeights, place, taps_of, turn};
-use kernite_cuda::{Buffer, Cuda, Part};
+use kernite_cuda::{Buffer, Cuda, Part, Unified};
 
 use crate::step::{Kernels, grid};
 use crate::{Result, text};
@@ -22,6 +23,18 @@ const THREADS: usize = 256;
 /// The BF16 words of `m`, two values each, as `gemm` takes them: each value BF16 already, as a checkpoint has it.
 fn words(m: &Mat) -> Vec<u32> {
     m.w.as_chunks::<2>().0.iter().map(|p| (p[0].to_bits() >> 16) | (p[1].to_bits() & 0xffff_0000)).collect()
+}
+
+/// Writes the words of `mats` after those that `at` says are written to `to`, and gives where they are.
+fn put_words(to: &mut [u32], at: &mut usize, mats: &[&Mat]) -> Result<Range<usize>> {
+    let first = *at;
+    for m in mats {
+        let words = words(m);
+        let end = *at + words.len();
+        to.get_mut(*at..end).ok_or("the tower's words past their memory")?.copy_from_slice(&words);
+        *at = end;
+    }
+    Ok(first..*at)
 }
 
 /// `m`, the attention's output product, of its columns in the order of `attend`'s output: column `8 heads j + 8 h + r`
@@ -49,10 +62,11 @@ struct Vectors {
 /// The tower of a checkpoint's, on a GPU.
 pub struct Tower {
     hp: VisionHp,
-    /// Of each layer, the words of its products: q, k and v's, the attention's output's, of its columns as
-    /// [`heads_inside`] has them, the MLP's up and down; and of the merge's two.
-    layers: Vec<Vec<u32>>,
-    merge: Vec<u32>,
+    /// The words of the products, page-locked: where each layer's are in it, q, k and v's, the attention's output's,
+    /// of its columns as [`heads_inside`] has them, the MLP's up and down; and where the merge's two are.
+    host: Rc<Unified<'static, u32>>,
+    layers: Vec<Range<usize>>,
+    merge: Range<usize>,
     /// The patches' product, and the vectors: the positions, the class's row plus its position, the norm before the
     /// layers, a bias of zeros of the merge's first product, and each layer's.
     patch: Buffer<u32>,
@@ -89,6 +103,10 @@ impl Tower {
         let pre = [put(&w.pre[0]), put(&w.pre[1])];
         let zeros = put(&vec![0.0; hp.n_mid]);
         let mut vectors = vec![];
+        let len = |m: &Mat| m.w.len() / 2;
+        let of_layers: usize = w.layers.iter().map(|l| len(&l.qkv) + len(&l.out) + len(&l.fc) + len(&l.proj)).sum();
+        let mut host = cuda.pinned::<u32>(of_layers + len(&w.proj_in) + len(&w.proj_out)).map_err(text)?;
+        let (to, mut at) = (host.host_mut().map_err(text)?, 0);
         let mut layers = vec![];
         for l in &w.layers {
             vectors.push(Vectors {
@@ -101,16 +119,12 @@ impl Tower {
                 fc_b: put(&l.fc_b),
                 proj_b: put(&l.proj_b),
             });
-            let mut words_of = words(&l.qkv);
-            words_of.extend(words(&heads_inside(&l.out, hp.n_head)));
-            words_of.extend(words(&l.fc));
-            words_of.extend(words(&l.proj));
-            layers.push(words_of);
+            layers.push(put_words(to, &mut at, &[&l.qkv, &heads_inside(&l.out, hp.n_head), &l.fc, &l.proj])?);
         }
-        let mut merge = words(&w.proj_in);
-        merge.extend(words(&w.proj_out));
+        let merge = put_words(to, &mut at, &[&w.proj_in, &w.proj_out])?;
         Ok(Tower {
             hp: hp.clone(),
+            host: Rc::new(host),
             layers,
             merge,
             patch: cuda.upload(&words(&w.patch)).map_err(text)?,
@@ -128,9 +142,9 @@ impl Tower {
         let hp = &self.hp;
         let (e, rows) = (hp.n_embd, 1 + 4 * cells);
         let run = RUN.min(rows);
-        let weights = self.layers.iter().map(Vec::len).max().unwrap_or(0).max(self.merge.len());
+        let weights = self.layers.iter().chain([&self.merge]).map(Range::len).max().unwrap_or(0);
         let wide = (3 * e).max(hp.n_ff).max(hp.n_mid);
-        4 * (2 * rows * e + run * (wide + hp.patch_len() + hp.n_out) + rows * 72 + weights)
+        4 * (2 * rows * e + run * (wide + hp.patch_len() + hp.n_out) + rows * 72 + 2 * weights)
             + 2 * (2 * rows * e + e * rows.next_multiple_of(16))
     }
 
@@ -169,8 +183,14 @@ impl Tower {
         let wide = (3 * e).max(f).max(hp.n_mid);
         let run = RUN.min(n);
         let mut y = alloc(run * wide)?;
-        let most = self.layers.iter().map(Vec::len).max().unwrap_or(0).max(self.merge.len());
-        let mut w = cuda.alloc::<u32>(most).map_err(text)?;
+        // The weights of the layer worked, and of the next, which the GPU copies beside the work.
+        let most = self.layers.iter().chain([&self.merge]).map(Range::len).max().unwrap_or(0);
+        let upload = |to: Buffer<u32>, words: &Range<usize>| {
+            cuda.copy_beside(to, Rc::clone(&self.host), &[(0, words.clone())]).map_err(text)
+        };
+        let first = self.layers.first().unwrap_or(&self.merge);
+        let (mut w, _) = upload(cuda.alloc::<u32>(most).map_err(text)?, first)?.join().map_err(text)?;
+        let mut spare = Some(cuda.alloc::<u32>(most).map_err(text)?);
         let v = |r: &Range<usize>| part(&self.small, r.clone());
         let rowly = |rows: usize| grid([rows, 1, 1], [THREADS.max(e / 4).next_multiple_of(32), 1, 1]);
         let product = |rows: usize, tokens: usize| grid([rows.div_ceil(64), tokens.div_ceil(32), 1], [4, 8, 1]);
@@ -195,8 +215,9 @@ impl Tower {
         k.vision.layer_norm(rowly(n), &x, &pw, &pb, &mut s, e32, n32, hp.eps).map_err(text)?;
         let (mut a, mut s) = (s, x);
         let runs: Vec<Range<usize>> = (0..n).step_by(RUN).map(|r| r..(r + RUN).min(n)).collect();
-        for (words, l) in self.layers.iter().zip(&self.vectors) {
-            part_mut(&mut w, 0..words.len())?.write(words).map_err(text)?;
+        for (i, l) in self.vectors.iter().enumerate() {
+            let next = self.layers.get(i + 1).unwrap_or(&self.merge);
+            let copying = upload(spare.take().ok_or("no buffer for the next layer's weights")?, next)?;
             let at = [0, 3 * e * e, 4 * e * e, (4 * e + f) * e, (4 * e + 2 * f) * e].map(|x| x / 2);
             let [wq, wo, wf, wp] = [0, 1, 2, 3].map(|i| part(&w, at[i]..at[i + 1]));
             let (wq, wo, wf, wp) = (wq?, wo?, wf?, wp?);
@@ -259,9 +280,10 @@ impl Tower {
                 let from = part(&s, r.start * e..r.end * e)?;
                 k.vision.scaled_add(rowly(c), &mut onto, &from, &proj_b, &ls2, e32, c as u32).map_err(text)?;
             }
+            let (landed, _) = copying.join().map_err(text)?;
+            spare = Some(std::mem::replace(&mut w, landed));
         }
         // Each cell's four rows as one, through the merge's products, a run of cells at a time.
-        part_mut(&mut w, 0..self.merge.len())?.write(&self.merge).map_err(text)?;
         let (mid, out_w) = (hp.n_mid, hp.n_out);
         let split = mid * 4 * e / 2;
         let (w_in, w_out) = (part(&w, 0..split)?, part(&w, split..self.merge.len())?);
