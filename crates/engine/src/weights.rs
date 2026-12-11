@@ -22,13 +22,12 @@ pub struct Dense {
 }
 
 /// The 6-bit sketch of the vocabulary head, which [`sketch`](ik_gpu::dense::kernels) makes of each row: its values
-/// near whole multiples of its scale, of 6 bits each, their low 4 bits in `low`, `[rows][k / 16][2]`, and their high 2
-/// in `high`, `[rows][k / 16]`; its scale; and the bound of its products' error as a multiple of the input's norm. A
-/// step that wants each token's most likely alone bounds each row's logit by it first, and the head's product then
-/// reads only the tiles of rows that may hold one.
+/// near whole multiples of its scale, of 6 bits each, in `codes`, `[rows / 16][k / 128][3][32][4]`, of tiles of 16
+/// rows as `screen`'s `mma` takes them; its scale; and the bound of its products' error as a multiple of the input's
+/// norm. A step that wants each token's most likely alone bounds each row's logit by it first, and the head's product
+/// then reads only the tiles of rows that may hold one.
 pub struct Sketch {
-    pub low: Buffer<u32>,
-    pub high: Buffer<u32>,
+    pub codes: Buffer<u32>,
     pub s: Buffer<f32>,
     pub e: Buffer<f32>,
 }
@@ -40,24 +39,29 @@ pub struct Sketch {
 /// own rounding, `1e-4`: `1.2e-3` in all.
 const SKETCH_ROUNDING: f32 = 2e-3;
 
-/// The most columns of a matrix that a sketch takes: 144 runs of 16, 9 for each of 16 lanes of a warp.
+/// The most columns of a matrix that a sketch takes: those of an input of 288 runs of 8, as `sketch_input` takes it.
 pub const SKETCH_COLS: usize = 2304;
 
+/// The columns of which a sketch takes a multiple: 72 runs of 16, as its lanes take 9 runs each and `mma` 128 values.
+pub const SKETCH_STEP: usize = 1152;
+
 impl Sketch {
-    /// The sketch of `head`, of a multiple of 144 columns, [`SKETCH_COLS`] at most, by the GPU of `cuda`.
+    /// The sketch of `head`, of a multiple of [`SKETCH_STEP`] columns, [`SKETCH_COLS`] at most, by the GPU of `cuda`.
     pub fn of(cuda: &Cuda, k: &ik_gpu::dense::kernels::Kernels, head: &Dense) -> Result<Sketch> {
         let (rows, cols) = (head.rows, head.k);
-        if !cols.is_multiple_of(144) || cols > SKETCH_COLS {
-            return Err(format!("a sketch of rows of {cols} values; it takes multiples of 144 to {SKETCH_COLS}"));
+        if !cols.is_multiple_of(SKETCH_STEP) || cols > SKETCH_COLS {
+            let most = SKETCH_COLS;
+            return Err(format!("a sketch of rows of {cols} values; it takes multiples of {SKETCH_STEP} to {most}"));
         }
-        let mut low = cuda.alloc::<u32>(rows * cols / 8).map_err(text)?;
-        let mut high = cuda.alloc::<u32>(rows * cols / 16).map_err(text)?;
+        let tiles = rows.div_ceil(16);
+        let mut codes = cuda.alloc::<u32>(tiles * 16 * cols * 3 / 16).map_err(text)?;
         let (mut s, mut e) = (cuda.alloc::<f32>(rows).map_err(text)?, cuda.alloc::<f32>(rows).map_err(text)?);
-        let grid = Grid { blocks: [rows as u32, 1, 1], threads: [32, 1, 1], shared: 0 };
-        let (r32, chunks) = (rows as u32, (cols / 16) as u32);
-        k.sketch(grid, &head.w, &mut low, &mut high, &mut s, &mut e, r32, chunks, SKETCH_ROUNDING).map_err(text)?;
+        let grid = Grid { blocks: [tiles as u32, 3, 1], threads: [4, 8, (cols / 128).max(16) as u32], shared: 0 };
+        let [r32, chunks, supers] = [rows, cols / 16, cols / 128].map(|x| x as u32);
+        let c = SKETCH_ROUNDING;
+        k.sketch(grid, &head.w, &mut codes, &mut s, &mut e, r32, chunks, supers, c).map_err(text)?;
         cuda.sync().map_err(text)?;
-        Ok(Sketch { low, high, s, e })
+        Ok(Sketch { codes, s, e })
     }
 }
 

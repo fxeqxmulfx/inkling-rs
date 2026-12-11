@@ -36,7 +36,7 @@ use crate::draft::Drafter;
 use crate::engine::SURE;
 use crate::experts::{self, Bank, NONE};
 use crate::shape::{ALONE, CHUNK, EXPERT_ROWS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, T_MAX, USED};
-use crate::weights::{Dense, Layer, Rows, SKETCH_COLS, Sketch, Weights};
+use crate::weights::{Dense, Layer, Rows, SKETCH_COLS, SKETCH_STEP, Sketch, Weights};
 use crate::{Result, text};
 
 pub mod far;
@@ -315,13 +315,14 @@ fn screened_head(
     let ([tx, _, ty], q, n) = (tokens.params(), quads as u32, count as u32);
     let (kd, rs, t32) = (&k.dense, d.rows as u32, tiles as u32);
     let fits = d.rows >= MMA_ROWS && d.rows.is_multiple_of(16) && mma_warps(d.k) == 8 && d.k <= SKETCH_COLS;
+    let fits = fits && d.k.is_multiple_of(SKETCH_STEP);
     if !fits || tokens.x != d.k || count > ALONE {
         return Err(format!("a screen of {count} tokens of a head of {} rows of {}", d.rows, d.k).into());
     }
     kd.sketch_input(grid([count, 1, 1], [quads.next_multiple_of(32), 1, 1]), x, g, xq, xs, q, eps)?;
-    let block = grid([tiles, 1, 1], [16, 2, 8]);
-    let (low, high) = (&sketch.low, &sketch.high);
-    kd.screen(block, low, high, &sketch.s, &sketch.e, &*xq, &*xs, lo, hi, rs, vocab as u32, q / 2, t32, n)?;
+    let (block, supers) = (grid([tiles, 1, 1], [4, 8, 9]), (d.k / 128) as u32);
+    let (codes, v32) = (&sketch.codes, vocab as u32);
+    kd.screen(block, codes, &sketch.s, &sketch.e, &*xq, &*xs, lo, hi, rs, v32, supers, supers / 9, t32, n)?;
     k.vector.limit(grid([1, 1, 1], [1024, 1, 1]), &*lo, &*hi, &*xs, keep, t32, n, cap)?;
     let b = grid([tiles, count.div_ceil(8), 1], [4, 8, 8]);
     let xs = (count as u32 - 1) * tx + q;

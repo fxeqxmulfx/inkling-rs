@@ -177,11 +177,12 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   do: where the GPU holds all of the head and room beside it, the engine keeps a sketch of each row, its values as whole
   numbers of 6 bits times a scale of the row's, and a bound of how far the sketch's product of any input is from the
   row's, of the norms of what the sketch leaves of the row and of the row. A step bounds each row's logit by the sketch
-  and the input as two parts of whole numbers of 8 bits, whose products `dp4a` sums exactly, and the head's product then
-  reads only the tiles of 16 rows whose upper bound, capped, is not below the greatest lower bound, capped: of 12564,
-  some 14 a token of Rust code and 50 of English prose. Each token's most likely is the whole head's. On this PC, the
-  sketch's 347 MB take 415 us a token, and plain steps decode at 116.3 t/s, where with a sketch of 8 bits they did at
-  114.3 and with the whole head at 108.5.
+  and the input as two parts of whole numbers of 8 bits, whose products the tensor cores' `mma` of 8-bit integers sums
+  exactly, a tile of 16 rows by 8 tokens, and the head's product then reads only the tiles of 16 rows whose upper
+  bound, capped, is not below the greatest lower bound, capped: of 12564, some 14 a token of Rust code and 50 of English
+  prose. Each token's most likely is the whole head's. On this PC, the sketch's 347 MB take 419 us a step of 1 to 8
+  tokens, where `dp4a`'s sums took 415 of 1 token and 879 of 8; plain steps decode at 116.3 t/s, where with a sketch of
+  8 bits they did at 114.3 and with the whole head at 108.5.
 - Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
   model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
   the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and of

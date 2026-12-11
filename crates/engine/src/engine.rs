@@ -23,7 +23,7 @@ use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS
 use crate::step::stream::{ROUND, Stream};
 use crate::step::{Given, Kernels, MMA_ROWS, Memory, Saved, Want, full_rows, node_rows};
 use crate::text;
-use crate::weights::{Loader, SKETCH_COLS, Sketch};
+use crate::weights::{Loader, SKETCH_COLS, SKETCH_STEP, Sketch};
 
 /// How the engine is made.
 #[derive(Clone, Debug)]
@@ -425,9 +425,10 @@ impl Engine {
         weights.unembed = loader.head(on_gpu)?;
         // Where the GPU has all of the head and room for its sketch beside, of 6 bits a value and 8 bytes a row, a
         // step that wants the most likely tokens alone reads only the head's rows that the sketch's bounds leave.
-        let sketched = vocab * (n * 3 / 4 + 8);
+        let sketched = vocab.next_multiple_of(16) * n * 3 / 4 + vocab * 8;
         let head = (2 * vocab * n).next_multiple_of(granule);
-        if rows == vocab && vocab >= MMA_ROWS && n <= SKETCH_COLS && n.is_multiple_of(144) && room >= head + sketched {
+        let sketches = n <= SKETCH_COLS && n.is_multiple_of(SKETCH_STEP);
+        if rows == vocab && vocab >= MMA_ROWS && sketches && room >= head + sketched {
             weights.sketch = Some(Sketch::of(&cuda, &kernels.dense, &weights.unembed)?);
         }
         let mut head = vec![];
