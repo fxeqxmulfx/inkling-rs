@@ -1866,4 +1866,108 @@ mod tests {
         }
         assert_eq!(x.read().unwrap(), want);
     }
+
+    /// `prep` of 11 tokens, whose rows of the caches go down past row 0, gives what it gives of each token alone in
+    /// turn, each after the one before has its ring: the caches, the rings after each token and after the last, the
+    /// queries and the relative biases, bit for bit. It runs where a GPU is.
+    #[test]
+    fn prep_of_tokens_gives_each_tokens_alone() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernel is not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let (tokens, stride, rows, row, extent) = (11usize, 3072usize, 32usize, 5usize, 64usize);
+        let mut seed = 7u64;
+        let mut floats = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * scale
+                })
+                .collect()
+        };
+        let (kproj, vproj) = (floats(tokens * stride, 4.0), floats(tokens * stride, 4.0));
+        let (ktaps, vtaps) = (floats(tokens * 32, 1.0), floats(tokens * 32, 1.0));
+        let (kw, vw, kring, vring) = (floats(4096, 1.0), floats(4096, 1.0), floats(4096, 2.0), floats(4096, 2.0));
+        let (qx, rx) = (floats(tokens * stride, 4.0), floats(tokens * stride, 4.0));
+        let (qs, rs, post) = (floats(3072, 2.0), floats(384, 2.0), floats(tokens, 2.0));
+        let rproj: Vec<u16> = floats(16 * extent, 1.0).iter().map(|f| (f.to_bits() >> 16) as u16).collect();
+        let up = |x: &Vec<f32>| cuda.upload(x).unwrap();
+        let (kp, vp, kt, vt, kwb, vwb) = (up(&kproj), up(&vproj), up(&ktaps), up(&vtaps), up(&kw), up(&vw));
+        let (qxb, rxb, qsb, rsb, pb, rpb) =
+            (up(&qx), up(&rx), up(&qs), up(&rs), up(&post), cuda.upload(&rproj).unwrap());
+        let (cscale, clip, rclip, eps) = (0.5f32, 3.0f32, 2.0f32, 1e-6f32);
+        // Each run: its rings, its rings after each token, caches, queries and biases.
+        let mut runs = vec![];
+        for alone in [false, true] {
+            let (mut kr, mut vr) = (up(&kring), up(&vring));
+            let (mut kh, mut vh) = (up(&vec![0.0; tokens * 4096]), up(&vec![0.0; tokens * 4096]));
+            let (mut kc, mut vc) =
+                (cuda.upload(&vec![0u16; rows * 1024]).unwrap(), cuda.upload(&vec![0u16; rows * 1024]).unwrap());
+            let mut q = up(&vec![0.0; tokens * 24 * 128]);
+            let mut bias = up(&vec![0.0; tokens * 24 * extent]);
+            let launches: Vec<(usize, usize)> = match alone {
+                false => vec![(0, tokens)],
+                true => (0..tokens).map(|j| (j, 1)).collect(),
+            };
+            for (first, count) in launches {
+                let g = Grid { blocks: [11, 24, count as u32], threads: [128, 1, 1], shared: 0 };
+                fn f(b: &kernite_cuda::Buffer<f32>, at: usize) -> kernite_cuda::Part<&kernite_cuda::Buffer<f32>> {
+                    b.part(at..).unwrap()
+                }
+                let at = ((row + rows - first) % rows) as u32;
+                k.prep(
+                    g,
+                    &f(&kp, first * stride),
+                    &f(&kt, first * 32),
+                    &kwb,
+                    &mut kr,
+                    &mut kh.part_mut(first * 4096..).unwrap(),
+                    &mut kc,
+                    &f(&vp, first * stride),
+                    &f(&vt, first * 32),
+                    &vwb,
+                    &mut vr,
+                    &mut vh.part_mut(first * 4096..).unwrap(),
+                    &mut vc,
+                    &f(&qxb, first * stride),
+                    &qsb,
+                    &f(&rxb, first * stride),
+                    &rsb,
+                    &f(&pb, first),
+                    &mut q.part_mut(first * 24 * 128..).unwrap(),
+                    &rpb,
+                    &mut bias.part_mut(first * 24 * extent..).unwrap(),
+                    count as u32,
+                    stride as u32,
+                    32,
+                    32,
+                    1,
+                    at,
+                    rows as u32,
+                    extent as u32,
+                    cscale,
+                    clip,
+                    rclip,
+                    eps,
+                )
+                .unwrap();
+            }
+            let bits =
+                |b: &kernite_cuda::Buffer<f32>| b.read().unwrap().iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            let halves = |b: &kernite_cuda::Buffer<u16>| b.read().unwrap();
+            runs.push((
+                [bits(&kr), bits(&vr), bits(&kh), bits(&vh), bits(&q), bits(&bias)],
+                [halves(&kc), halves(&vc)],
+            ));
+        }
+        assert_eq!(runs[0].0, runs[1].0);
+        assert_eq!(runs[0].1, runs[1].1);
+        // Each token has a row of its own: none of the rows is all 0.
+        for cache in &runs[0].1 {
+            let written = cache.chunks(1024).filter(|r| r.iter().any(|&h| h != 0)).count();
+            assert_eq!(written, tokens);
+        }
+    }
 }
