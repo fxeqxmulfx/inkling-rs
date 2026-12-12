@@ -1,8 +1,9 @@
-//! The routed experts of each layer: those that the GPU's cache holds, in its slots, as the checkpoint has them, and all
-//! of them at the CPU's NUMA nodes, each node a range of each expert's pairs, in ik-cpu's layout, for those that the
-//! cache does not hold. The cache holds as many of each layer as the memory of the GPU that the rest leaves: it gives
-//! some back as the caches of K and V grow, and takes them again, from the checkpoint, as they shrink. The nodes count
-//! the experts the routing chooses, and the engine puts the most used in the cache in the place of the least.
+//! The routed experts of each layer: those that the GPU's cache holds, in its slots, as the checkpoint has them,
+//! NVFP4's in tiles of 8 rows, [`banked`], and all of them at the CPU's NUMA nodes, each node a range of each expert's
+//! pairs, in ik-cpu's layout, for those that the cache does not hold. The cache holds as many of each layer as the
+//! memory of the GPU that the rest leaves: it gives some back as the caches of K and V grow, and takes them again, from
+//! the checkpoint, as they shrink. The nodes count the experts the routing chooses, and the engine puts the most used
+//! in the cache in the place of the least.
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -61,10 +62,10 @@ pub struct Checkpointed {
     pub factors: [Vec<f32>; 2],
 }
 
-/// The codes and scales of the experts of a matrix that the cache holds, `[slots][rows][.]`: the codes as words, and
-/// the scales as the kernel of the format reads them, two E4M3 in a `u16` and a UE8M0 a byte. Its buffers are reserved
-/// for all of a layer's experts, and have memory for the slots it has: none where it has none, as a step then lends
-/// them to no kernel.
+/// The codes and scales of the experts of a matrix that the cache holds, `[slots][rows][.]` as [`banked`] has them: the
+/// codes as words, and the scales as the kernel of the format reads them, two E4M3 in a `u16` and a UE8M0 a byte. Its
+/// buffers are reserved for all of a layer's experts, and have memory for the slots it has: none where it has none, as
+/// a step then lends them to no kernel.
 pub enum Bank {
     Nvfp4(Buffer<u32>, Buffer<u16>),
     Mxfp8(Buffer<u32>, Buffer<u8>),
@@ -97,7 +98,7 @@ impl Bank {
         }
     }
 
-    /// Writes to slot `slot` an expert's `codes` and `scales` of the matrix, as the checkpoint has them.
+    /// Writes to slot `slot` an expert's `codes` and `scales` of the matrix, as [`banked`] has them.
     fn write(&mut self, slot: usize, codes: &[u8], scales: &[u8]) -> Result<()> {
         fn put<T: Plain>(buffer: &mut Buffer<T>, slot: usize, data: &[T]) -> Result<()> {
             let at = slot * data.len();
@@ -176,6 +177,7 @@ impl Cached {
             let [qw, sw] = self.format.row(k);
             let (mut codes, mut scales) = (vec![0; rows * qw], vec![0; rows * sw]);
             fill(e, m, &mut codes, &mut scales)?;
+            banked(self.format, m, k, &mut codes, &mut scales)?;
             let bank = if m == 0 { &mut self.gate_up } else { &mut self.down };
             bank.write(slot, &codes, &scales)?;
         }
@@ -333,10 +335,10 @@ fn put<T: Plain>(
 }
 
 /// Writes each of `coming`, `(i, e, slot)`, expert `e` of layer `i`, to its slot of the layer's cache of `cached`. Of
-/// each [`STAGED`] of them, threads read the checkpoint's codes and scales at once into `stage`, a thread for each
-/// matrix, and the GPU then copies them from there into the slots, as the next are read where the host has waited for
-/// it. The threads are a grid of kernite-cpu's on no CPU in particular, which leaves the calling thread on all the CPUs
-/// it may run on.
+/// each [`STAGED`] of them, threads read the checkpoint's codes and scales at once into `stage`, as [`banked`] has
+/// them, a thread for each matrix, and the GPU then copies them from there into the slots, as the next are read where
+/// the host has waited for it. The threads are a grid of kernite-cpu's on no CPU in particular, which leaves the
+/// calling thread on all the CPUs it may run on.
 fn load<C: std::ops::DerefMut<Target = Cached>>(
     cuda: &Cuda,
     ck: &Checkpoint,
@@ -378,6 +380,7 @@ fn load<C: std::ops::DerefMut<Target = Cached>>(
                 let job = jobs.get(place.tid()[0]).and_then(|job| lock(job).take());
                 if let Some((x, codes, scales)) = job
                     && let Err(error) = fill(ck, hp, x.i, x.format, x.e, x.m, codes.as_mut_bytes(), scales)
+                        .and_then(|()| banked(x.format, x.m, matrix(hp, x.i, x.m).2, codes.as_mut_bytes(), scales))
                 {
                     *lock(&failed) = Err(error);
                 }
@@ -556,6 +559,16 @@ fn dtypes(format: Format) -> (Dtype, Dtype) {
     match format {
         Format::Nvfp4 => (Dtype::U8, Dtype::F8E4M3),
         Format::Mxfp8 => (Dtype::F8E4M3, Dtype::U8),
+    }
+}
+
+/// An expert's `codes` and `scales` of matrix `m` of rows of `k` values, as the checkpoint has them, as the cache's
+/// bank holds them: of NVFP4 in tiles of 8 rows, gate_up's rows in tiles of 8 pairs' gates then ups,
+/// [`ik_gpu::experts::tile_nvfp4`], so that a tile's run of 64 values is 512 bytes in a row; of MXFP8 as they are.
+fn banked(format: Format, m: usize, k: usize, codes: &mut [u8], scales: &mut [u8]) -> Result<()> {
+    match format {
+        Format::Nvfp4 => ik_gpu::experts::tile_nvfp4(m == 0, k, codes, scales).map_err(String::from),
+        Format::Mxfp8 => Ok(()),
     }
 }
 

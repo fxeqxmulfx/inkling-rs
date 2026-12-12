@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -306,11 +307,7 @@ impl Stream {
                     let pairs = experts::pairs(nff, p, nodes);
                     let each = frozen.get(p).ok_or("a node past the frozen experts")?[m].len() / EXPERTS;
                     let per = [n / 64, nff / 64][m];
-                    let (groups, rows, base) = match m {
-                        0 => (per, 2 * pairs.len(), 2 * pairs.start * per),
-                        _ => (pairs.len() / 64, n, pairs.start / 64),
-                    };
-                    let g = grid([groups.div_ceil(32), rows, 1], [32, 1, 1]);
+                    let (g, [groups, rows, base]) = node(format, m, per, &pairs, n, 1);
                     let laid = laid.part(z * each..(z + 1) * each).ok_or("a stage past")?;
                     let p = [per, groups, rows, shape(hp, m).0 * per, base, each, 1].map(|x| x as u32);
                     let [words, scales] = slot_each[m];
@@ -411,11 +408,7 @@ impl Stream {
                 let pairs = experts::pairs(nff, p, nodes);
                 let each = eaches[p][m];
                 let per = [n / 64, nff / 64][m];
-                let (groups, rows, base) = match m {
-                    0 => (per, 2 * pairs.len(), 2 * pairs.start * per),
-                    _ => (pairs.len() / 64, n, pairs.start / 64),
-                };
-                let g = grid([groups.div_ceil(32), rows, round.len()], [32, 1, 1]);
+                let (g, [groups, rows, base]) = node(c.format, m, per, &pairs, n, round.len());
                 let laid = laid.part(..round.len() * each).ok_or("a stage past")?;
                 let p = [per, groups, rows, shape(hp, m).0 * per, base, each, round.len()].map(|x| x as u32);
                 let into = (&mut self.codes[m], &mut self.halves[m], &mut self.bytes[m]);
@@ -447,7 +440,19 @@ impl Stream {
     }
 }
 
-/// Puts back a round's experts of matrix `m`, gate and up where 0, else down, as the checkpoint has them: from `laid`,
+/// The grid of [`unlay`] of `many` experts' matrix `m` of rows of `per` groups of a node of `pairs`, rows of `n` values
+/// of down, and its groups a row, rows and first group: of NVFP4 a block's tiles of 8 rows, as the bank has them,
+/// [`ik_gpu::experts::nvfp4_run`], its first group 8 times a row's.
+fn node(format: Format, m: usize, per: usize, pairs: &Range<usize>, n: usize, many: usize) -> (Grid, [usize; 3]) {
+    let tile = if format == Nvfp4 { 8 } else { 1 };
+    let (groups, rows, base) = match m {
+        0 => (per, 2 * pairs.len(), 2 * pairs.start * per),
+        _ => (pairs.len() / 64, n, tile * pairs.start / 64),
+    };
+    (grid([groups.div_ceil(32), rows / tile, many], [32, tile, 1]), [groups, rows, base])
+}
+
+/// Puts back a round's experts of matrix `m`, gate and up where 0, else down, as the bank has them: from `laid`,
 /// in ik-cpu's layout of `format`, into `codes` and the format's scales, `halves` or `bytes`, by `unlay_nvfp4` or
 /// `unlay_mxfp8` on `g`, `p` the kernel's numbers from `per` on.
 fn unlay(
@@ -486,7 +491,7 @@ fn put(
     g: Grid,
     laid: &Part<&Buffer<u8>>,
     bank: &mut Bank,
-    (words, scales): (std::ops::Range<usize>, std::ops::Range<usize>),
+    (words, scales): (Range<usize>, Range<usize>),
     p: [u32; 7],
 ) -> Done {
     let ([per, count, rows, slot, base, each, many], ex) = (p, &k.experts);

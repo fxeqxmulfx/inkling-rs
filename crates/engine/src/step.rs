@@ -1393,24 +1393,26 @@ fn products<const UP: usize>(
         return Ok(());
     }
     let (n, nff, beta, lb, ex) = (hp.n_embd, hp.n_ff_exp, hp.situ_beta, hp.situ_lb, &k.experts);
-    let (g, [quads, groups, slots, last]) = match UP {
-        1 => (grid([nff / 32, count, 1], [4, 8, 1]), [nff / 4, n / 32, slots, tokens]),
-        _ => (grid([n / 64, count, 1], [4, 8, 1]), [n / 4, nff / 32, slots, 32 * count]),
+    let (tiles, [quads, groups, slots, last]) = match UP {
+        1 => (nff / 32, [nff / 4, n / 32, slots, tokens]),
+        _ => (n / 64, [n / 4, nff / 32, slots, 32 * count]),
     };
+    let g = grid([tiles, count, 1], [4, 8, 1]);
     let [quads, groups, slots, last] = [quads, groups, slots, last].map(|x| x as u32);
     match scales {
+        // Of the GPU's FP4, 4 of `group_nvfp4`'s blocks in one, of the tiles of 64 rows, where they go into 4.
         #[cfg(feature = "blackwell")]
-        Scales::Nvfp4(s) => {
+        Scales::Nvfp4(s) if tiles % 4 == 0 => {
             let ((xc, xs, xg), steps) = (terms, groups / 2);
             let rows = [32 * count as u32, tokens as u32][UP];
             ex.quantize(grid([1, (rows as usize).div_ceil(4), 1], [32, 4, 1]), x, xc, xs, xg, steps, rows)?;
             let (xc, xs, xg) = (&*xc, &*xs, &*xg);
+            let g = grid([tiles / 4, count, 1], [4, 8, 4]);
             ex.group_fp4::<UP>(g, codes, s, factors, items, toks, xc, xs, xg, out, quads, steps, slots, last, beta, lb)?
         }
-        #[cfg(not(feature = "blackwell"))]
         Scales::Nvfp4(s) => {
-            let _ = terms;
-            ex.group_nvfp4::<UP>(g, codes, s, factors, items, toks, x, out, quads, groups, slots, last, beta, lb)?
+            let (_, steps) = (terms, groups / 2);
+            ex.group_nvfp4::<UP>(g, codes, s, factors, items, toks, x, out, quads, steps, slots, last, beta, lb)?
         }
         Scales::Mxfp8(s) => {
             ex.group_mxfp8::<UP>(g, codes, s, factors, items, toks, x, out, quads, groups, slots, last, beta, lb)?
@@ -2481,7 +2483,7 @@ impl Memory {
                         &xw,
                         &mut act,
                         rows,
-                        k32,
+                        k32 / 2,
                         slots,
                         0,
                         blocks,
@@ -2530,7 +2532,7 @@ impl Memory {
                         &act,
                         &mut y,
                         rows,
-                        k32,
+                        k32 / 2,
                         slots,
                         k32,
                         blocks,
