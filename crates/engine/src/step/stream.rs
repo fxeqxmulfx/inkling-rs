@@ -64,16 +64,11 @@ impl Cost {
     }
 }
 
-/// Of a batch's picks of experts, `ids`, the experts that the GPU streams, into `order`: of those that `held` gives
-/// no slot, the most picked first, as many as make the longer of the two parts the shortest, the GPU's at `expert`
-/// each and the nodes' at `group` each of their groups of 4 of an expert's tokens.
-pub fn choose(ids: &[u32], held: &[u32; EXPERTS], (expert, group): (f32, f32), order: &mut Vec<usize>) {
-    let mut picks = [0u32; EXPERTS];
-    for &id in ids {
-        if let (Some(count), Some(&NONE)) = (picks.get_mut(id as usize), held.get(id as usize)) {
-            *count += 1;
-        }
-    }
+/// Of a batch's picks of experts, `picked` of each, the experts that the GPU streams, into `order`: of those that
+/// `held` gives no slot, the most picked first, as many as make the longer of the two parts the shortest, the GPU's at
+/// `expert` each and the nodes' at `group` each of their groups of 4 of an expert's tokens.
+pub fn choose(picked: &[u32; EXPERTS], held: &[u32; EXPERTS], (expert, group): (f32, f32), order: &mut Vec<usize>) {
+    let picks: [u32; EXPERTS] = std::array::from_fn(|e| if held[e] == NONE { picked[e] } else { 0 });
     order.clear();
     order.extend((0..EXPERTS).filter(|&e| picks[e] > 0));
     order.sort_by_key(|&e| Reverse(picks[e]));

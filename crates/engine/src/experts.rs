@@ -698,20 +698,15 @@ impl Uses {
         Uses { counts, chosen: AtomicU64::new(0), held: AtomicU64::new(0) }
     }
 
-    /// Counts the choice of experts `ids` of layer `ip`, of which the cache holds those that `held` gives a slot.
-    pub fn add(&self, ip: usize, ids: &[u32], held: &[u32]) {
-        // Counted here first, so that each expert's count takes one atomic add of a batch's choices.
-        let (mut hits, mut of) = (0, [0u32; EXPERTS]);
-        for &id in ids {
-            if let Some(count) = of.get_mut(id as usize) {
-                *count += 1;
-            }
-            hits += u64::from(held.get(id as usize).is_some_and(|&slot| slot != NONE));
-        }
-        for (count, &more) in self.counts.get(ip).into_iter().flatten().zip(&of).filter(|(_, more)| **more > 0) {
+    /// Counts the choices of the experts of layer `ip`, `picked` of each, of which the cache holds those that `held`
+    /// gives a slot: one atomic add of each expert chosen.
+    pub fn add(&self, ip: usize, picked: &[u32; EXPERTS], held: &[u32]) {
+        let in_slots = picked.iter().zip(held).filter(|&(_, &slot)| slot != NONE);
+        let hits: u64 = in_slots.map(|(&count, _)| u64::from(count)).sum();
+        for (count, &more) in self.counts.get(ip).into_iter().flatten().zip(picked).filter(|(_, more)| **more > 0) {
             count.fetch_add(more, Ordering::Relaxed);
         }
-        self.chosen.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.chosen.fetch_add(picked.iter().map(|&count| u64::from(count)).sum(), Ordering::Relaxed);
         self.held.fetch_add(hits, Ordering::Relaxed);
     }
 
