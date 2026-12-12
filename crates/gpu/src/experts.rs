@@ -124,9 +124,9 @@ pub mod kernels {
     /// that has none, into `places`. The first two into `ids_h` and `wts_h` too, and the token's input to the experts,
     /// `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, a multiple of 8, or `x` itself where
     /// `normed` is not 0, into `x_n`; into `x_h` too, memory that the host reads, where one of the 8 has no slot, for
-    /// the experts that the CPUs have, if `host` is not 0: a batch's go there by [`to_host`]. And into `x_w` again, its
-    /// runs of 4 in the order that [`nvfp4`]'s gate and up read: the first 4 of each run of 32 in turn, then the second
-    /// 4 of each, and on to the eighth.
+    /// the experts that the CPUs have, if `host` is not 0: a batch's go to the host as BF16, by [`to_host`]. And into
+    /// `x_w` again, its runs of 4 in the order that [`nvfp4`]'s gate and up read: the first 4 of each run of 32 in
+    /// turn, then the second 4 of each, and on to the eighth.
     ///
     /// A thread loads its expert's logit, bias and slot and its first round of runs before anything else, so that it
     /// waits for them all at once. It counts the keys before its own, and then finds the expert of its rank, 4 words of
@@ -400,13 +400,17 @@ pub mod kernels {
     }
 
     /// Of token `ctaid.x` of `tokens`, one of whose 8 experts `places` `[tokens][8]` gives no slot, `u32::MAX`: its
-    /// input `x_n` `[tokens][quads]`, runs of 4 floats, into `x_h`, memory that the host reads, for the experts that
-    /// the CPUs have. Each warp stores 32 runs one after another, 512 bytes, which the bus moves at its speed: where
-    /// [`route`] stores them, each thread 8 runs in turn, a warp's store is of 16 bytes 128 apart, at under half.
-    pub extern "ptx-kernel" fn to_host(places: *const u32, x_n: *const f32, x_h: *mut f32, tokens: u32, quads: u32) {
+    /// input `x_n` `[tokens][octs]`, runs of 8 floats, as BF16 into `x_b` `[tokens][octs][4]`, two a word, the first in
+    /// the low half, memory that the host reads, for the experts that the CPUs have. The bus took 592 us of a step of
+    /// 2048 tokens to move them as floats, which the nodes waited for. Each warp stores 32 runs one after another, 512
+    /// bytes, which the bus moves at its speed: where [`route`] stores them, each thread 8 runs in turn, a warp's store
+    /// is of 16 bytes 128 apart, at under half.
+    pub extern "ptx-kernel" fn to_host(places: *const u32, x_n: *const f32, x_b: *mut u32, tokens: u32, octs: u32) {
         let (t, st, token, base, i, e, most): (u32, u32, u32, u32, u32, u32, u32);
         let p: [u32; 8];
-        let v: [f32; 4];
+        let v: [f32; 8];
+        let h: [bf16x2; 4];
+        let w: [u32; 4];
         let (at, at_h): (u64, u64);
         let (past, held): (pred, pred);
         mov.u32(t, tid.x);
@@ -429,18 +433,23 @@ pub mod kernels {
         if held {
             ret();
         }
-        mul.lo.u32(base, token, quads);
+        mul.lo.u32(base, token, octs);
         mov.u32(i, t);
         label(runs);
-        setp.ge.u32(past, i, quads);
+        setp.ge.u32(past, i, octs);
         if past {
             ret();
         }
         add.u32(e, base, i);
-        mad.wide.u32(at, e, 16, x_n);
-        mad.wide.u32(at_h, e, 16, x_h);
+        mad.wide.u32(at, e, 32, x_n);
+        mad.wide.u32(at_h, e, 16, x_b);
         ld.global.nc.v4.f32((v[0], v[1], v[2], v[3]), [at]);
-        st.global.v4.f32([at_h], (v[0], v[1], v[2], v[3]));
+        ld.global.nc.v4.f32((v[4], v[5], v[6], v[7]), [at + 16]);
+        for j in 0..4 {
+            cvt.rn.bf16x2.f32(h[j], v[2 * j + 1], v[2 * j]);
+            mov.b32(w[j], h[j]);
+        }
+        st.global.v4.u32([at_h], (w[0], w[1], w[2], w[3]));
         add.u32(i, i, st);
         bra(runs);
     }
@@ -3541,8 +3550,8 @@ mod tests {
     /// `route` of 3 tokens, each with 2 of its 8 experts in no slot but the second's, of inputs of 256, 2304 and 4608
     /// values, the last of two rounds of a block's runs, raw and normed: the 8 of the greatest keys in order, their
     /// weights and slots, and the input normed to within 2e-6 of an f64's; `x_w` its runs of 4 in their order, and
-    /// `x_h` it, where one of the 8 has no slot, bit for bit, or `to_host` after it where it writes none to the host;
-    /// and the host's copies the same. It runs where a GPU is.
+    /// `x_h` it, where one of the 8 has no slot, bit for bit; or where it writes none to the host, `to_host` after it
+    /// the BF16 nearest each value of those into `x_b`; and the host's copies the same. It runs where a GPU is.
     #[test]
     fn route_picks_the_8_and_lays_the_input_out_for_the_experts() {
         let Ok(cuda) = Cuda::new() else {
@@ -3620,15 +3629,16 @@ mod tests {
                     host,
                 )
                 .unwrap();
+                let mut x_b = cuda.upload(&vec![u32::MAX; tokens * n / 2]).unwrap();
                 if host == 0 {
-                    assert!(x_h.read().unwrap().iter().all(|h| h.is_nan()), "{n} values: x_h written");
                     let grid = Grid { blocks: [tokens as u32, 1, 1], threads: [128, 1, 1], shared: 0 };
-                    k.to_host(grid, &places, &x_n, &mut x_h, t32, q32).unwrap();
+                    k.to_host(grid, &places, &x_n, &mut x_b, t32, q32 / 2).unwrap();
                 }
                 let (ids, wts) = (ids.read().unwrap(), wts.read().unwrap());
                 let slots: Vec<u32> = ids.iter().map(|&e| held[e as usize]).collect();
                 assert_eq!(places.read().unwrap(), slots, "{n} values, normed {normed}");
                 let (x_n, x_h, x_w) = (x_n.read().unwrap(), x_h.read().unwrap(), x_w.read().unwrap());
+                let x_b = x_b.read().unwrap();
                 assert_eq!(ids_h.read().unwrap(), ids, "{n} values, normed {normed}");
                 assert_eq!(wts_h.read().unwrap(), wts, "{n} values, normed {normed}");
                 for t in 0..tokens {
@@ -3664,10 +3674,17 @@ mod tests {
                     let away = t != 1;
                     for i in 0..n {
                         let (h, v) = (x_h[t * n + i], x_n[t * n + i]);
-                        match away {
+                        match away && host == 1 {
                             true => assert_eq!(h.to_bits(), v.to_bits(), "token {t}, value {i}"),
                             false => assert!(h.is_nan(), "token {t}, value {i}: {h}"),
                         }
+                        // The BF16 nearest the value, a tie to the even, of a token away; none of the others.
+                        let (b, bits) = (x_b[(t * n + i) / 2] >> (16 * (i % 2)) & 0xffff, v.to_bits());
+                        let want = match away && host == 0 {
+                            true => (bits + 0x7fff + (bits >> 16 & 1)) >> 16,
+                            false => 0xffff,
+                        };
+                        assert_eq!(b, want, "token {t}, value {i}: x_b");
                     }
                 }
             }

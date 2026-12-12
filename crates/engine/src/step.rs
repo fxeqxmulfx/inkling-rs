@@ -616,11 +616,13 @@ pub struct Memory {
     saved_kv: [Mem<Common<f32>>; 2],
     saved_n: [Mem<Common<f32>>; 2],
     windows: Mem<Common<u16>>,
-    /// The tokens' embeddings, which a node's thread writes; what the nodes are given of the experts' input, the
-    /// experts and their weights, and the parts that they give, `[nodes][t][n]`; each node's input of tokens each
-    /// alone, in its order, `[nodes][ALONE][n]`; and the logits, `[vocab]`.
+    /// The tokens' embeddings, which a node's thread writes; what the nodes are given of the experts' input, of tokens
+    /// each alone and, in BF16, two a word, of a batch, the experts and their weights, and the parts that they give,
+    /// `[nodes][t][n]`; each node's input of tokens each alone, in its order, `[nodes][ALONE][n]`; and the logits,
+    /// `[vocab]`.
     embedded: Mem<Common<f32>>,
     xn_host: Mem<Common<f32>>,
+    xb_host: Mem<Common<u32>>,
     ids_host: Mem<Common<u32>>,
     wts_host: Mem<Common<f32>>,
     parts: Mem<Common<f32>>,
@@ -865,6 +867,7 @@ impl Memory {
             swa,
             embedded: common(g, cuda, b * n)?,
             xn_host: common(g, cuda, b * n)?,
+            xb_host: common(g, cuda, b * n / 2)?,
             ids_host: common(g, cuda, b * USED)?,
             wts_host: common(g, cuda, b * USED)?,
             parts: common(g, cuda, nodes * b * n)?,
@@ -2299,12 +2302,12 @@ impl Memory {
             m.token_experts(g, given, gpu, cpus, v, t);
             return Ok(());
         }
-        // The input of the tokens that the nodes have experts of, to the host, while node 0 groups the others'.
+        // The input of the tokens that the nodes have experts of, to the host in BF16, while node 0 groups the others'.
         let k = given.kernels.clone();
-        let access = (m.places.part(..t * USED), m.xn.part(..tn), m.xn_host.part_mut(..tn));
-        gpu.call(g, access, move |(places, xn, mut xh)| -> Done {
-            let quads = (n / 4) as u32;
-            Ok(k.experts.to_host(grid([t, 1, 1], [128, 1, 1]), &places, &xn, &mut xh, t32, quads)?)
+        let access = (m.places.part(..t * USED), m.xn.part(..tn), m.xb_host.part_mut(..tn / 2));
+        gpu.call(g, access, move |(places, xn, mut xb)| -> Done {
+            let octs = (n / 8) as u32;
+            Ok(k.experts.to_host(grid([t, 1, 1], [128, 1, 1]), &places, &xn, &mut xb, t32, octs)?)
         });
         // The cache's experts, in items that the host groups; and those that the GPU streams, chosen by what each part
         // costs, in rounds of items after them.
@@ -2402,9 +2405,9 @@ impl Memory {
             let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
             let (room, mut picks) = (m.rooms[p].clone(), vec![]);
             let cost = given.stream.as_ref().map(|s| s.borrow().cost.clone());
-            let (xn, ids, wts) = (m.xn_host.part(..tn), m.ids_host.part(..t * USED), m.wts_host.part(..t * USED));
-            let access = ((xn, ids, wts, m.stream_of.part(..)), m.parts.part_mut(p * tn..(p + 1) * tn));
-            place.call(g, access, move |((xn, ids, wts, stream_of), out)| -> Done {
+            let (xb, ids, wts) = (m.xb_host.part(..tn / 2), m.ids_host.part(..t * USED), m.wts_host.part(..t * USED));
+            let access = ((xb, ids, wts, m.stream_of.part(..)), m.parts.part_mut(p * tn..(p + 1) * tn));
+            place.call(g, access, move |((xb, ids, wts, stream_of), out)| -> Done {
                 let mut tokens = [0u32; crate::shape::EXPERTS];
                 picks.clear();
                 for (i, (&id, &wt)) in ids.iter().zip(wts).enumerate() {
@@ -2416,7 +2419,7 @@ impl Memory {
                 }
                 let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
                 let start = std::time::Instant::now();
-                node.batch(place.grid(1, threads), xn, &picks, &mut room, out)?;
+                node.batch(place.grid(1, threads), xb, &picks, &mut room, out)?;
                 if let Some(cost) = &cost {
                     let groups = tokens.iter().map(|&c| c.div_ceil(4) as usize).sum();
                     cost.took(groups, start.elapsed().as_secs_f64());

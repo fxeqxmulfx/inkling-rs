@@ -289,26 +289,32 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
 }
 
 impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
-    /// The node's part of the outputs of a batch of tokens, of inputs `x` `[tokens][n]`, from the experts that `picks`
-    /// give, each a token's number, an expert's and its weight: into `out` `[tokens][n]`, of each token of a pick the
-    /// sum of its picks' weights times their down rows, of the node's pairs, times their activations; the rows of the
-    /// others are left as they were, as a batch's picks at the nodes are of a few of its tokens.
-    /// The node takes an expert's tokens a group at a time, in `room`. It is three launches of `grid`: of the groups'
-    /// inputs, in the layouts' order; of the gate and up rows and their activations, which a thread takes 32 pairs of
-    /// one group at once; and of down, which a thread takes 16 rows of, of all the groups, at once.
+    /// The node's part of the outputs of a batch of tokens, of inputs `x` `[tokens][n / 2]`, BF16, two a word, the
+    /// first in the low half, as the GPU sends them, from the experts that `picks` give, each a token's number, an
+    /// expert's and its weight: into `out` `[tokens][n]`, of each token of a pick the sum of its picks' weights times
+    /// their down rows, of the node's pairs, times their activations; the rows of the others are left as they were, as
+    /// a batch's picks at the nodes are of a few of its tokens. The node takes an expert's tokens a group at a time, in
+    /// `room`. It is three launches of `grid`: of the groups' inputs, in the layouts' order; of the gate and up rows
+    /// and their activations, which a thread takes 32 pairs of one group at once; and of down, which a thread takes 16
+    /// rows of, of all the groups, at once.
     pub fn batch(
         &self,
         grid: Grid<'_>,
-        x: &[f32],
+        x: &[u32],
         picks: &[(usize, usize, f32)],
         room: &mut Room,
         out: &mut [f32],
     ) -> Result<(), Error> {
         let (n, width) = (self.n, self.pairs.len());
         let (lw, ld) = (self.format.laid(n), self.format.laid(width));
-        let tokens = x.len() / n;
+        let tokens = out.len() / n;
         let count = self.factors[0].len();
-        assert!(x.len() == tokens * n && out.len() == x.len(), "{} inputs and {} outputs of {n}", x.len(), out.len());
+        assert!(
+            2 * x.len() == tokens * n && out.len() == tokens * n,
+            "{} inputs and {} outputs of {n}",
+            x.len(),
+            out.len()
+        );
         assert!(picks.iter().all(|&(t, e, _)| t < tokens && e < count), "picks of {tokens} tokens and {count} experts");
         room.group(picks);
         let Room { tokens: picked, groups, inputs, act, .. } = room;
@@ -316,22 +322,24 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
         let lens = |c: usize, width: usize| groups[c].len() * width * CLASSES[c];
         let mut inputs: Vec<_> = inputs.iter_mut().enumerate().map(|(c, v)| lined(v, lens(c, n))).collect();
         let mut act: Vec<_> = act.iter_mut().enumerate().map(|(c, v)| lined(v, lens(c, width))).collect();
-        let zero = vec![0.0; n];
         let items: Vec<_> = inputs
             .iter_mut()
             .zip(CLASSES)
             .map(|(v, np)| Items::new(v.len() / (n * np), Rows::new(v, n * np).by_tiles(1, n * np)))
             .collect();
         launch(grid, |_| {
+            let mut rows = vec![0.0; 4 * n];
             for (c, items) in items.iter().enumerate() {
                 for (_, mut tile) in items {
                     let row = tile.rows().start;
                     let group = &groups[c][row];
-                    let token = |i: usize| match i < group.count {
-                        true => &x[group.tokens[i] * n..][..n],
-                        false => &zero[..],
-                    };
-                    let xs: [&[f32]; 4] = std::array::from_fn(token);
+                    for (i, r) in rows.chunks_exact_mut(n).enumerate().take(CLASSES[c]) {
+                        match i < group.count {
+                            true => widen(&x[group.tokens[i] * n / 2..][..n / 2], r),
+                            false => r.fill(0.0),
+                        }
+                    }
+                    let xs: [&[f32]; 4] = std::array::from_fn(|i| &rows[i * n..][..n]);
                     order(&xs[..CLASSES[c]], tile.row_mut(row).unwrap_or_default());
                 }
             }
@@ -385,6 +393,13 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
                 }
             }
         })
+    }
+}
+
+/// The floats of BF16 `pairs`, two a word, the first in the low half, into `out`.
+fn widen(pairs: &[u32], out: &mut [f32]) {
+    for (&p, out) in pairs.iter().zip(out.as_chunks_mut::<2>().0) {
+        *out = [f32::from_bits(p << 16), f32::from_bits(p & 0xffff_0000)];
     }
 }
 
@@ -577,6 +592,10 @@ mod tests {
             let layer = Layer::new(format, n, pairs);
             let source = layer.source(format, n, pairs);
             let x: Vec<f32> = (0..tokens as u64).flat_map(|t| floats(40 + t, n)).map(|x| x / 16.0).collect();
+            // As BF16, which has each of these, of 7 bits.
+            let xb: Vec<u32> =
+                x.as_chunks().0.iter().map(|[a, b]| a.to_bits() >> 16 | b.to_bits() & 0xffff_0000).collect();
+            assert!(x.iter().all(|x| x.to_bits() & 0xffff == 0));
             for split in [&[0, 192][..], &[0, 64, 192]] {
                 let mut got = vec![0.0; tokens * n];
                 let mut room = Room::default();
@@ -584,8 +603,8 @@ mod tests {
                     let node = Experts::new(&source, range[0]..range[1], |len| Ok::<_, ()>(vec![0; len])).unwrap();
                     // Twice, the second in the room of the first, of other picks.
                     let mut out = vec![f32::NAN; tokens * n];
-                    node.batch(Grid::new(1, 3), &x, &picks[..4], &mut room, &mut out).unwrap();
-                    node.batch(Grid::new(1, 3), &x, &picks, &mut room, &mut out).unwrap();
+                    node.batch(Grid::new(1, 3), &xb, &picks[..4], &mut room, &mut out).unwrap();
+                    node.batch(Grid::new(1, 3), &xb, &picks, &mut room, &mut out).unwrap();
                     got.iter_mut().zip(&out).for_each(|(g, o)| *g += f64::from(*o));
                 }
                 assert!(
