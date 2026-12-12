@@ -66,8 +66,10 @@ pub mod kernels {
     /// whose 16 queries are tokens `16 ctaid.y + i`, `i < 16`, the rows of `mma`'s tiles: the scores are `Q K^T` of
     /// each 16 keys, and the output `V^T P^T`, of 8 tiles of 16 dimensions, so that P is the second's operand as the
     /// first leaves it. Warp 0 copies each 16 keys' V to shared memory and warp 1 their K, 16 bytes at a time,
-    /// `cp.async`, to one of two stages while the warps work on the 16 before, of the other, which they take by
-    /// `ldmatrix`, V transposed: the three heads read each key from global memory once.
+    /// `cp.async`, to one of three stages while the warps work on the 32 before, of the others, which they take by
+    /// `ldmatrix`, V transposed: the three heads read each key from global memory once. A tile's keys are in once
+    /// each thread has waited for its copies and the block has met at a barrier, past which each warp is done with the
+    /// stage that the keys two tiles on then go to: a barrier a tile.
     ///
     /// `q` `[tokens][24][128]` are the queries, `r` `[tokens][24][16]` their relative states, and `qp` `[tokens][4
     /// qstride]` has the sinks at `sinks` and the gates at `4 gates` of each token's floats. The caches `k` and `v`
@@ -107,17 +109,17 @@ pub mod kernels {
         let (c, g, h, kvh, y, e, total, tmax): (u32, u32, u32, u32, u32, u32, u32, u32);
         let (past, inside): (pred, pred);
         let at: u64;
-        // V's 16 keys of a tile, of each of two stages, as 256 rows of 8 dimensions of a key: lane L has rows `L + 32
+        // V's 16 keys of a tile, of each of three stages, as 256 rows of 8 dimensions of a key: lane L has rows `L + 32
         // u`, of key `L % 8 + 8 (u % 2)` and dimensions `8 (L / 8 + 4 (u / 2))` on.
-        let (vs0, vs1): (shared<[u32; 1024], 16>, shared<[u32; 1024], 16>);
-        // K's 16 keys of a tile, of each of two stages, as 256 rows of 8 dimensions of a key, as `ldmatrix` takes them
-        // for the scores' products: lane L has rows `L + 32 (4 nt + cg)`, of key `8 nt + L % 8` and dimensions `8 (4 cg
-        // + L / 8)` on.
-        let (kt0, kt1): (shared<[u32; 1024], 16>, shared<[u32; 1024], 16>);
+        let (vs0, vs1, vs2): (shared<[u32; 1024], 16>, shared<[u32; 1024], 16>, shared<[u32; 1024], 16>);
+        // K's 16 keys of a tile, of each of three stages, as 256 rows of 8 dimensions of a key, as `ldmatrix` takes
+        // them for the scores' products: lane L has rows `L + 32 (4 nt + cg)`, of key `8 nt + L % 8` and dimensions `8
+        // (4 cg + L / 8)` on.
+        let (kt0, kt1, kt2): (shared<[u32; 1024], 16>, shared<[u32; 1024], 16>, shared<[u32; 1024], 16>);
         // Of each stage, lane `c + 4 g` reads a row of each from `mine` and `kmine` on; it copies key `g + 8 h`'s
         // dimensions `8 (c + 4 q)` on to a row of V from `vput` on, and of K from `kput` on. The stages are variables
-        // of their own, which kernite tells apart where a copy to one is in flight while the warps read the other.
-        let (mine, kmine, vput, kput): ([u32; 2], [u32; 2], [u32; 2], [u32; 2]);
+        // of their own, which kernite tells apart where a copy to one is in flight while the warps read another.
+        let (mine, kmine, vput, kput): ([u32; 3], [u32; 3], [u32; 3], [u32; 3]);
         let j: u32;
         let (kp, vp): (u64, u64);
         mov.u64(kp, k);
@@ -125,11 +127,15 @@ pub mod kernels {
         mov.u32(c, tid.x);
         mov.u32(g, tid.y);
         mov.u32(j, tid.z);
-        for st in 0..2 {
+        for st in 0..3 {
             if st == 0 {
                 mov.u32(e, vs0);
-            } else {
+            }
+            if st == 1 {
                 mov.u32(e, vs1);
+            }
+            if st == 2 {
+                mov.u32(e, vs2);
             }
             mad.lo.u32(mine[st], g, 64, e);
             mad.lo.u32(mine[st], c, 16, mine[st]);
@@ -137,8 +143,12 @@ pub mod kernels {
             mad.lo.u32(vput[st], c, 128, vput[st]);
             if st == 0 {
                 mov.u32(e, kt0);
-            } else {
+            }
+            if st == 1 {
                 mov.u32(e, kt1);
+            }
+            if st == 2 {
+                mov.u32(e, kt2);
             }
             mad.lo.u32(kmine[st], g, 64, e);
             mad.lo.u32(kmine[st], c, 16, kmine[st]);
@@ -165,7 +175,7 @@ pub mod kernels {
         if past {
             bra(zero_k);
         }
-        for st in 0..2 {
+        for st in 0..3 {
             for h in 0..2 {
                 for q in 0..4 {
                     st.shared.v4.b32([vput[st] + (512 * h + 1024 * q) as u32], (zero, zero, zero, zero));
@@ -174,7 +184,7 @@ pub mod kernels {
         }
         bra(zeroed);
         label(zero_k);
-        for st in 0..2 {
+        for st in 0..3 {
             for h in 0..2 {
                 for q in 0..4 {
                     st.shared.v4.b32([kput[st] + (2048 * h + 512 * q) as u32], (zero, zero, zero, zero));
@@ -340,19 +350,21 @@ pub mod kernels {
                 mov.u32(rows, row0);
                 mov.f32(fend, ft);
             }
-            // Each tile's keys are copied to one stage while the warps work on the tile before, of the other: stage
-            // `st` of the loop's two steps.
+            // Each tile's keys are copied to a stage two tiles ahead of the one the warps work on: stage `st` of the
+            // loop's three steps.
             let (fk, frow): (u32, u32);
             mov.u32(kb, 0);
-            if run == 0 {
-                mov.u32(frow, row0);
-            } else {
-                mov.u32(frow, 0);
+            for ahead in 0..2 {
+                if run == 0 {
+                    add.u32(frow, row0, (16 * ahead) as u32);
+                } else {
+                    mov.u32(frow, (16 * ahead) as u32);
+                }
+                copy(kp, vp, frow, c, g, j, kvh, cv16, vput[ahead], kput[ahead]);
+                cp.r#async.commit_group();
             }
-            copy(kp, vp, frow, c, g, j, kvh, cv16, vput[0], kput[0]);
-            cp.r#async.commit_group();
-            label(each_pair);
-            for st in 0..2 {
+            label(each_triple);
+            for st in 0..3 {
                 setp.ge.u32(past, kb, rows);
                 if past {
                     bra(leave);
@@ -376,19 +388,18 @@ pub mod kernels {
                 cp.r#async.wait_all();
                 bra(run_done);
                 label(stay);
-                // Once each warp is done with the other stage, the next tile's keys to it; then those of `kb`, of
-                // stage `st`, in.
+                // The keys of `kb`, of stage `st`, in, and each warp done with the stage of the tile before, which
+                // the keys two tiles on go to.
+                cp.r#async.wait_group(1);
                 bar.sync(0);
-                add.u32(fk, kb, 16);
+                add.u32(fk, kb, 32);
                 if run == 0 {
                     add.u32(frow, fk, row0);
                 } else {
                     mov.u32(frow, fk);
                 }
-                copy(kp, vp, frow, c, g, j, kvh, cv16, vput[1 - st], kput[1 - st]);
+                copy(kp, vp, frow, c, g, j, kvh, cv16, vput[(st + 2) % 3], kput[(st + 2) % 3]);
                 cp.r#async.commit_group();
-                cp.r#async.wait_group(1);
-                bar.sync(0);
                 // The scores of the 16 keys from `kb`: `s[4 nt + 2 w + p]` of row g + 8w and key `kb + 8 nt + 2c + p`.
                 let s: [f32; 8];
                 for i in 0..8 {
@@ -594,7 +605,7 @@ pub mod kernels {
                 }
                 add.u32(kb, kb, 16);
             }
-            bra(each_pair);
+            bra(each_triple);
             label(run_done);
             bar.sync(0);
         }
