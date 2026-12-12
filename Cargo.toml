@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ik-kernels", "crates/ik-engine"]
+members = ["crates/model", "crates/gpu", "crates/cpu", "crates/engine", "crates/server"]
 
 [workspace.package]
 edition = "2024"
@@ -17,3 +17,14 @@ lto = "thin"
 
 [profile.dev]
 opt-level = 1
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+kernite-macros = "0.10.0"
+kernite-cuda = "0.10.0"
+kernite-cpu = "0.10.0"
+kernite-graph = "0.10.0"
+kernite-graph-engine = "0.10.0"
+kernite-dense = "0.10.0"

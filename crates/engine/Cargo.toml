@@ -1,0 +1,30 @@
+[package]
+name = "ik-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The Inkling-2-Mini engine: a step as a graph of calls, on a GPU and the CPU's NUMA nodes"
+
+# The GPUs the engine is built for, as ik-gpu's features say.
+[features]
+default = ["blackwell"]
+ampere = ["ik-gpu/ampere"]
+blackwell = ["ik-gpu/blackwell"]
+
+[dependencies]
+ik-cpu = { path = "../cpu" }
+ik-gpu = { path = "../gpu", default-features = false }
+ik-model = { path = "../model" }
+kernite-cpu.workspace = true
+kernite-cuda.workspace = true
+kernite-dense.workspace = true
+kernite-graph.workspace = true
+kernite-graph-engine.workspace = true
+serde_json = "1"
+zerocopy = "0.8"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true

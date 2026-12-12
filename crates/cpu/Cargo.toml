@@ -1,0 +1,13 @@
+[package]
+name = "ik-cpu"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "CPU kernels of the Inkling-2-Mini engine, safe kernels of kernite's for x86-64 with AVX2, FMA and F16C"
+
+[dependencies]
+kernite-macros.workspace = true
+kernite-cpu.workspace = true
+
+[lints]
+workspace = true
