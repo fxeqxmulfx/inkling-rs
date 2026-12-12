@@ -1,5 +1,6 @@
-//! When a drafter's cycles pay: the engine times its steps of a token and its cycles, and cycles while their tokens
-//! come faster than the steps' do, else steps a while, longer each time the cycles did not pay, and tries them again.
+//! When a drafter's cycles pay: the engine times its steps of a token and its cycles, and cycles until their tokens
+//! come clearly slower than the steps' do, then steps a while, longer each time the cycles did not pay, and tries them
+//! again.
 //! A step or a cycle that writes its graph first is not timed, and a cycle of no guesses, the first after steps, is
 //! not counted.
 
@@ -13,6 +14,12 @@ const LONGEST: usize = 1024;
 /// The cycles timed before the engine weighs them, and those after which the next pause is the first's again.
 const WEIGHED: usize = 4;
 const PAID: usize = 64;
+/// The share of the cycles' time under which their tokens' time at the steps' pace is clearly less: as a cycle keeps 1
+/// token to 8, the mean of 8 strays, and at 1, as of a sampled draw at temperature 1.0, the cycles paused for a quarter
+/// to a half of the tokens, which they would have decoded at 157 t/s, of code, where plain steps do 110. Replayed of
+/// cycles logged, at 0.85: 130 -> 158 t/s, and of prose 138 -> 146; of greedy decoding the same; and of cycles that
+/// check all guesses, of prose, which do not pay, 110 -> 112, where plain steps do 110.
+const CLEAR: f64 = 0.85;
 
 /// The times of a drafter's cycles and of the steps between them, and which of the two comes next.
 pub struct Pace {
@@ -67,8 +74,8 @@ impl Pace {
     }
 
     /// A cycle of guesses that kept `kept` tokens, and took `took` where it was timed: of the cycles since the last
-    /// step, the latest. After more than [`WEIGHED`] of them timed, whose tokens come slower than the steps', a pause,
-    /// twice as long as the last.
+    /// step, the latest. After more than [`WEIGHED`] of them timed, whose tokens come slower than the steps', by
+    /// [`CLEAR`], a pause, twice as long as the last.
     pub fn cycled(&mut self, kept: usize, took: Option<Duration>) {
         self.cycles += 1;
         self.kept = next(self.kept, kept as f64, self.cycles);
@@ -76,7 +83,7 @@ impl Pace {
             self.timed += 1;
             self.cycle = next(self.cycle, took.as_secs_f64(), self.timed);
         }
-        if self.weighs && self.timed > WEIGHED && self.kept * self.step < self.cycle {
+        if self.weighs && self.timed > WEIGHED && self.kept * self.step < CLEAR * self.cycle {
             (self.left, self.pause) = (self.pause, (2 * self.pause).min(LONGEST));
         } else if self.cycles == PAID {
             self.pause = PAUSE;
@@ -109,13 +116,13 @@ mod tests {
             assert!(p.cycles());
             p.cycled(3, Some(ms(20)));
         }
-        // Cycles of 1.5 tokens of 20 ms: the mean of the tokens they keep falls under 2 after 4 of them.
+        // Cycles of 1.5 tokens of 20 ms: the mean of the tokens they keep falls under 1.7 after 16 of them.
         let mut cycled = 0;
         while p.cycles() {
             p.cycled(1 + cycled % 2, Some(ms(20)));
             cycled += 1;
         }
-        assert!(cycled <= 12, "{cycled} cycles that did not pay");
+        assert!((12..=20).contains(&cycled), "{cycled} cycles that did not pay");
         let mut pauses = vec![];
         for _ in 0..3 {
             let mut steps = 0;
