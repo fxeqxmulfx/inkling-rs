@@ -167,9 +167,11 @@ fn each(n: usize, tokens: usize) -> Grid {
     grid([n.div_ceil(256), tokens, 1], [256, 1, 1])
 }
 
-/// A grid of a block of 1024 for each of `tokens`, along z.
+/// A grid of a block for each of `tokens`, along z: of 1024 threads, which take a token's 2304 values in one pass,
+/// where the tokens are fewer than 64, and the blocks too few to fill the GPU; else of 256, 6 of which an SM holds at
+/// once where it holds one of 1024. A batch of 2048 tokens' norm took 70 us with blocks of 1024, and takes 46 now.
 fn norms(tokens: usize) -> Grid {
-    grid([1, 1, tokens], [1024, 1, 1])
+    grid([1, 1, tokens], [if tokens < 64 { 1024 } else { 256 }, 1, 1])
 }
 
 /// How long a node's threads spin for the next launch, and its place's thread for the next call, before they sleep:
