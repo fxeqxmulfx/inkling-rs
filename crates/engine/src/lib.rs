@@ -13,9 +13,4 @@ mod vision;
 mod weights;
 
 pub use engine::{Engine, Options};
-pub use ik_model::decoder::{Decoder, Result};
-
-/// The words of an error.
-fn text(error: impl std::fmt::Display) -> String {
-    error.to_string()
-}
+pub use ik_model::decoder::{Decoder, Error, Result};

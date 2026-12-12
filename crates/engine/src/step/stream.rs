@@ -22,10 +22,10 @@ use ik_model::config::Hp;
 use kernite_cuda::{Beside, Buffer, Cuda, Frozen, Grid, Part, Plain};
 use kernite_graph_engine::Near;
 
-use super::{Done, Kernels, Scales, Terms, grid, products, set_words};
+use super::{Done, Kernels, Scales, Terms, products, set_words};
+use crate::Result;
 use crate::experts::{self, Bank, Cached, NONE};
 use crate::shape::EXPERTS;
-use crate::{Result, text};
 
 /// The most experts that the GPU copies at once, and so the slots it has for them: a round, of a GPU of 3 GiB free
 /// at least; of one of less, half as many, so that its two stages take the memory of one of these.
@@ -156,7 +156,7 @@ impl Stream {
             round * rows * f.row(k)[of]
         };
         fn alloc<T: Plain>(cuda: &Cuda, len: usize) -> Result<Buffer<T>> {
-            cuda.alloc(len.max(1)).map_err(text)
+            Ok(cuda.alloc(len.max(1))?)
         }
         let codes = [0, 1].map(|m| formats.map(|f| each(m, f, 0) / 4).into_iter().max().unwrap_or(0));
         let stage = || room.iter().map(|&bytes| alloc(cuda, bytes)).collect::<Result<Vec<_>>>();
@@ -186,8 +186,8 @@ impl Stream {
         for layer in at_nodes {
             let mut each = vec![];
             for node in layer {
-                let gate_up = Rc::new(cuda.freeze(node.clone(), |e| e.laid(0)).map_err(text)?);
-                each.push([gate_up, Rc::new(cuda.freeze(node.clone(), |e| e.laid(1)).map_err(text)?)]);
+                let gate_up = Rc::new(cuda.freeze(node.clone(), |e| e.laid(0))?);
+                each.push([gate_up, Rc::new(cuda.freeze(node.clone(), |e| e.laid(1))?)]);
             }
             self.frozen.push(each);
         }
@@ -199,9 +199,8 @@ impl Stream {
         let mut speed = 0.0;
         for _ in 0..2 {
             let start = Instant::now();
-            cuda.copy(&mut to.part_mut(..len).ok_or("a stage past")?, &from[0].part(..len).ok_or("past")?)
-                .map_err(text)?;
-            cuda.sync().map_err(text)?;
+            cuda.copy(&mut to.part_mut(..len)?, &from[0].part(..len)?)?;
+            cuda.sync()?;
             speed = len as f64 / start.elapsed().as_secs_f64();
         }
         let nodes = at_nodes.first().map_or(1, Vec::len);
@@ -304,7 +303,7 @@ impl Stream {
                     let each = frozen.get(p).ok_or("a node past the frozen experts")?[m].len() / EXPERTS;
                     let per = [n / 64, nff / 64][m];
                     let (g, [groups, rows, base]) = node(format, m, per, &pairs, n, 1);
-                    let laid = laid.part(z * each..(z + 1) * each).ok_or("a stage past")?;
+                    let laid = laid.part(z * each..(z + 1) * each)?;
                     let p = [per, groups, rows, shape(hp, m).0 * per, base, each, 1].map(|x| x as u32);
                     let [words, scales] = slot_each[m];
                     let (words, scales) = (slot * words..(slot + 1) * words, slot * scales..(slot + 1) * scales);
@@ -345,7 +344,7 @@ impl Stream {
         let nodes = frozen.len();
         while let Some(round) = order.chunks(self.round).nth(*rounds) {
             if self.stages.len() + self.copying.len() < 2 {
-                let stage = self.room.iter().map(|&bytes| cuda.alloc(bytes.max(1)).map_err(text));
+                let stage = self.room.iter().map(|&bytes| Ok(cuda.alloc(bytes.max(1))?));
                 self.stages.push(stage.collect::<Result<Vec<_>>>()?);
             }
             let Some(stage) = self.stages.pop() else { break };
@@ -405,7 +404,7 @@ impl Stream {
                 let each = eaches[p][m];
                 let per = [n / 64, nff / 64][m];
                 let (g, [groups, rows, base]) = node(c.format, m, per, &pairs, n, round.len());
-                let laid = laid.part(..round.len() * each).ok_or("a stage past")?;
+                let laid = laid.part(..round.len() * each)?;
                 let p = [per, groups, rows, shape(hp, m).0 * per, base, each, round.len()].map(|x| x as u32);
                 let into = (&mut self.codes[m], &mut self.halves[m], &mut self.bytes[m]);
                 unlay(k, c.format, m, g, &laid, into, p)?;
@@ -415,19 +414,16 @@ impl Stream {
             self.queue(cuda)?;
             let count = count as usize;
             let (to, end) = (first, first + count);
-            let mine = (
-                &items.part(2 * to..2 * end).ok_or("items past the room")?,
-                &toks.part(32 * to..32 * end).ok_or("tokens past the room")?,
-            );
+            let mine = (&items.part(2 * to..2 * end)?, &toks.part(32 * to..32 * end)?);
             let scales = |m: usize| match c.format {
                 Nvfp4 => Scales::Nvfp4(&self.halves[m]),
                 Mxfp8 => Scales::Mxfp8(&self.bytes[m]),
             };
-            let mut a = act.part_mut(32 * to * nff..32 * end * nff).ok_or("activations past")?;
+            let mut a = act.part_mut(32 * to * nff..32 * end * nff)?;
             let (gu, down) = ((&self.codes[0], scales(0)), (&self.codes[1], scales(1)));
             let q = (&mut *qc, &mut *qs, &mut *qg);
             products::<1>(k, hp, gu, &c.factors[0], self.round, mine, x, &mut a, count, tokens, q)?;
-            let mut out = y.part_mut(32 * to * n..32 * end * n).ok_or("outputs past")?;
+            let mut out = y.part_mut(32 * to * n..32 * end * n)?;
             let q = (&mut *qc, &mut *qs, &mut *qg);
             products::<0>(k, hp, down, &c.factors[1], self.round, mine, &a, &mut out, count, tokens, q)?;
             (first, self.streamed) = (end, self.streamed + round.len());
@@ -445,7 +441,7 @@ fn node(format: Format, m: usize, per: usize, pairs: &Range<usize>, n: usize, ma
         0 => (per, 2 * pairs.len(), 2 * pairs.start * per),
         _ => (pairs.len() / 64, n, tile * pairs.start / 64),
     };
-    (grid([groups.div_ceil(32), rows / tile, many], [32, tile, 1]), [groups, rows, base])
+    (Grid::of([groups.div_ceil(32), rows / tile, many], [32, tile, 1]), [groups, rows, base])
 }
 
 /// Puts back a round's experts of matrix `m`, gate and up where 0, else down, as the bank has them: from `laid`,
@@ -491,17 +487,16 @@ fn put(
     p: [u32; 7],
 ) -> Done {
     let ([per, count, rows, slot, base, each, many], ex) = (p, &k.experts);
-    let past = "a slot past the bank";
     match (bank, format, m) {
         (Bank::Nvfp4(codes, halves), Nvfp4, _) => {
-            let (codes, halves) = (&mut codes.part_mut(words).ok_or(past)?, &mut halves.part_mut(scales).ok_or(past)?);
+            let (codes, halves) = (&mut codes.part_mut(words)?, &mut halves.part_mut(scales)?);
             match m {
                 0 => ex.unlay_nvfp4::<1>(g, laid, codes, halves, per, count, rows, slot, base, each, many)?,
                 _ => ex.unlay_nvfp4::<0>(g, laid, codes, halves, per, count, rows, slot, base, each, many)?,
             }
         }
         (Bank::Mxfp8(codes, bytes), Mxfp8, _) => {
-            let (codes, bytes) = (&mut codes.part_mut(words).ok_or(past)?, &mut bytes.part_mut(scales).ok_or(past)?);
+            let (codes, bytes) = (&mut codes.part_mut(words)?, &mut bytes.part_mut(scales)?);
             match m {
                 0 => ex.unlay_mxfp8::<1>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
                 _ => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,

@@ -5,8 +5,11 @@ use std::ops::Range;
 
 use crate::sampler::argmax;
 
-/// What an engine's calls give: an error's words.
-pub type Result<T> = std::result::Result<T, String>;
+/// What an engine's calls give: an error of any kind, which says its words, as `?` makes it of any error.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// An error of an engine's calls.
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// The tokens of a branch that a decoder comes back from to its checkpoint, at most: the server's progress notes'. A
 /// decoder keeps as many rows past each sliding window, which a small GPU has little room for.

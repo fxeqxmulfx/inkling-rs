@@ -27,7 +27,7 @@
 use std::ops::Range;
 
 use crate::config::{Hp, Step};
-use crate::decoder::{Decoder, Reuse};
+use crate::decoder::{self, Decoder, Reuse};
 use crate::vision::{PICTURES, Picture, Pictures, VisionHp, VisionWeights, encode};
 
 /// A matrix of f32, `rows` of `cols`.
@@ -244,9 +244,9 @@ impl Decoder for Run<'_> {
         self.ctx
     }
 
-    fn decode(&mut self, token: u32) -> Result<Vec<f32>, String> {
+    fn decode(&mut self, token: u32) -> decoder::Result<Vec<f32>> {
         if self.tokens.len() >= self.ctx {
-            return Err(format!("the sequence has {} tokens, the most it may", self.ctx));
+            return Err(format!("the sequence has {} tokens, the most it may", self.ctx).into());
         }
         let logits = match token {
             PICTURES.. => {
@@ -259,7 +259,7 @@ impl Decoder for Run<'_> {
         Ok(logits)
     }
 
-    fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize), String> {
+    fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> decoder::Result<(Vec<f32>, usize)> {
         match Reuse::of(&self.tokens, self.saved[0].as_ref().map(|s| s.0), prompt) {
             Reuse::All => {}
             Reuse::Saved(_) => self.back(self.saved[0].clone().ok_or("no prompt saved")?),
@@ -271,7 +271,7 @@ impl Decoder for Run<'_> {
         Ok((logits, reused))
     }
 
-    fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>, String> {
+    fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> decoder::Result<Vec<f32>> {
         let mut logits = vec![];
         for &t in tokens {
             logits = self.decode(t)?;
@@ -284,7 +284,7 @@ impl Decoder for Run<'_> {
         self.saved[0].as_ref().map(|s| s.0)
     }
 
-    fn rollback(&mut self, _upcoming: usize) -> Result<usize, String> {
+    fn rollback(&mut self, _upcoming: usize) -> decoder::Result<usize> {
         let saved = self.saved[0].clone().ok_or("no prompt to roll back to")?;
         let p = saved.0;
         self.back(saved);
@@ -292,18 +292,18 @@ impl Decoder for Run<'_> {
         Ok(p)
     }
 
-    fn checkpoint(&mut self) -> Result<(), String> {
+    fn checkpoint(&mut self) -> decoder::Result<()> {
         self.saved[1] = Some((self.tokens.len(), self.seq.clone()));
         Ok(())
     }
 
-    fn back_to_checkpoint(&mut self) -> Result<(), String> {
+    fn back_to_checkpoint(&mut self) -> decoder::Result<()> {
         let saved = self.saved[1].take().ok_or("no checkpoint")?;
         self.back(saved);
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), String> {
+    fn reset(&mut self) -> decoder::Result<()> {
         self.seq = Sequence::new(&self.model.hp);
         self.tokens.clear();
         self.saved = [None, None];
@@ -311,7 +311,7 @@ impl Decoder for Run<'_> {
     }
 
     /// The ids of a picture's rows, which [`encode`] works out.
-    fn picture(&mut self, bytes: &[u8]) -> Result<Range<u32>, String> {
+    fn picture(&mut self, bytes: &[u8]) -> decoder::Result<Range<u32>> {
         let (hp, w) = self.vision.clone().ok_or("this model takes no pictures")?;
         let key = Pictures::key(bytes);
         if let Some(ids) = self.pictures.find(key) {
@@ -319,7 +319,7 @@ impl Decoder for Run<'_> {
         }
         let picture = Picture::decode(bytes)?.planned(&hp);
         let cells = picture.cells(&hp);
-        self.pictures.put(key, encode(&hp, w, cells, &picture.patches(&hp)))
+        Ok(self.pictures.put(key, encode(&hp, w, cells, &picture.patches(&hp)))?)
     }
 }
 

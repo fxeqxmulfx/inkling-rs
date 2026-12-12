@@ -1337,7 +1337,7 @@ mod tests {
             let at = (1 - b) * 1024 * 1024..(2 - b) * 1024 * 1024;
             let (kb, vb) = (cuda.upload(&heads(&kh[at.clone()])).unwrap(), cuda.upload(&heads(&vh[at])).unwrap());
             for j in 0..3 {
-                let g = Grid { blocks: [8, t.div_ceil(16) as u32, 1], threads: [4, 8, 1], shared: 0 };
+                let g = Grid::of([8, t.div_ceil(16), 1], [4, 8, 1]);
                 let at = [t, pos, 1, b, 1, 0, window, 8, 0, j, fresh].map(|x| x as u32);
                 k.far(
                     g, &qg, &qpg, &kb, &vb, &mut acc, &mut ml, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7],
@@ -1407,7 +1407,7 @@ mod tests {
         let (kb, vb) =
             (cuda.upload(&heads(&kh[1024 * 1024..])).unwrap(), cuda.upload(&heads(&vh[1024 * 1024..])).unwrap());
         let (mut acc, mut ml) = (cuda.alloc::<f32>(t * 3072).unwrap(), cuda.alloc::<f32>(t * 192).unwrap());
-        let g = Grid { blocks: [8, t.div_ceil(16) as u32, 1], threads: [4, 8, 1], shared: 0 };
+        let g = Grid::of([8, t.div_ceil(16), 1], [4, 8, 1]);
         let gf = Grid { threads: [4, 8, 3], ..g };
         for j in 0..3 {
             let at = [t, pos, 1, 0, 1, 0, window, 24, 0, j, 1].map(|x| x as u32);

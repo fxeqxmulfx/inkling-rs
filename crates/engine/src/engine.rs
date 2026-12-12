@@ -23,8 +23,7 @@ use crate::experts::{self, Cached, Uses};
 use crate::pace::Pace;
 use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
 use crate::step::stream::{ROUND, Stream};
-use crate::step::{Given, Kernels, MMA_ROWS, Memory, Saved, Want, full_rows, node_rows};
-use crate::text;
+use crate::step::{G, Given, Kernels, MMA_ROWS, Memory, Saved, Want, full_rows, node_rows};
 use crate::vision::Tower;
 use crate::weights::{Loader, SKETCH_COLS, SKETCH_STEP, Sketch};
 
@@ -103,11 +102,10 @@ pub struct Engine {
     /// The bytes of the GPU's memory that the cache of experts leaves free, and the most experts of a layer it holds.
     reserve: usize,
     most: usize,
-    graph: Graph<'static>,
+    graph: G,
     memory: Memory,
     /// The most tokens of a step but those of a long prompt.
     batch: usize,
-    given: Given,
     gpu: QueuePlace<Gpu>,
     cpus: Vec<(CpuPlace, usize)>,
     /// The tokens of the batch whose step the graph's page of batches has, and whether it is a drafter's cycle.
@@ -180,10 +178,17 @@ fn checked(sure: &[f32]) -> usize {
 
 /// Gives back slots of the caches of `cached`, of `hp`, of the layers whose experts are the least used by `uses`
 /// first, as [`experts::fewer`] chooses them, until the GPU of `cuda` has `need` bytes free.
+/// The caches of experts of the graph's given, each to change, the uses of the experts and the stream that swaps them:
+/// once the graph has dropped the calls of each page, which borrow them.
+fn caches(graph: &mut G) -> (Vec<&mut Cached>, &Uses, Option<&RefCell<Stream>>) {
+    let Given { cached, uses, stream, .. } = graph.env_mut();
+    (cached.iter_mut().map(RefCell::get_mut).collect(), uses, stream.as_deref())
+}
+
 fn give(cuda: &Cuda, hp: &Hp, cached: &mut [&mut Cached], uses: &Uses, need: usize) -> Result<()> {
-    let granule = cuda.granule().map_err(text)?;
+    let granule = cuda.granule()?;
     loop {
-        let free = cuda.memory().map_err(text)?.0;
+        let free = cuda.memory()?.0;
         if free >= need || cached.iter().all(|c| c.slots == 0) {
             return Ok(());
         }
@@ -206,16 +211,16 @@ fn take(
     (uses, stage, stream): (&Uses, &mut experts::Stage, Option<&RefCell<Stream>>),
     (reserve, most): (usize, usize),
 ) -> Result<()> {
-    let granule = cuda.granule().map_err(text)?;
+    let granule = cuda.granule()?;
     for (i, c) in cached.iter_mut().enumerate() {
         c.prefer(&uses.of(i));
     }
-    let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+    let free = cuda.memory()?.0.saturating_sub(reserve);
     let shared: Vec<&Cached> = cached.iter().map(|c| &**c).collect();
     let slots = experts::more(&shared, hp, &uses.all(), free, granule, most);
     let coming = experts::grow(hp, cached, &slots)?;
     match stream {
-        Some(stream) => stream.borrow_mut().fill(cuda, &coming).map_err(text),
+        Some(stream) => stream.borrow_mut().fill(cuda, &coming),
         None => experts::fill_grown(cuda, ck, hp, cached, &coming, stage),
     }
 }
@@ -268,8 +273,8 @@ struct Places {
 fn places<const N: usize>() -> Result<Places> {
     // A thread starts on the CPUs of the thread that starts it: a launch on no CPU in particular takes this one off the
     // spare CPU that an engine before may have left it on, for the places' threads to start where they are put.
-    kernite_cpu::launch(kernite_cpu::Grid::new(1, 1), |_| ()).map_err(text)?;
-    let mut nodes = nodes::<N>().map_err(text)?;
+    kernite_cpu::launch(kernite_cpu::Grid::new(1, 1), |_| ())?;
+    let mut nodes = nodes::<N>()?;
     // A core of its own, where the node has another: a thread of the node's that spins on the core's other hyperthread
     // would slow the launches of this one, which the GPU waits for.
     let spare = nodes.last_mut().and_then(|node| {
@@ -280,9 +285,9 @@ fn places<const N: usize>() -> Result<Places> {
             false => node.spare().or(Some(cpu)),
         }
     });
-    let e = kernite_graph_engine::Engine::on(nodes, crate::step::NODE_SPIN).map_err(text)?;
+    let e = kernite_graph_engine::Engine::on(nodes, crate::step::NODE_SPIN)?;
     if let Some(cpu) = spare {
-        kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ()).map_err(text)?;
+        kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ())?;
     }
     let cpus = e.cpus.iter().zip(&e.nodes).map(|(&place, node)| (place, node.cpus().len())).collect();
     Ok(Places { graph: e.graph, cpus, nodes: e.nodes.to_vec(), spare })
@@ -293,7 +298,7 @@ fn copies(nodes: &[Node], words: &[u32], k: usize) -> Result<Vec<Arc<Matrix<Near
     let values: Vec<u16> = words.iter().flat_map(|&w| [w as u16, (w >> 16) as u16]).collect();
     let mut copies = vec![];
     for node in nodes {
-        let mut near = node.zeros::<u16>(values.len()).map_err(text)?;
+        let mut near = node.zeros::<u16>(values.len())?;
         near.copy_from_slice(&values);
         copies.push(Arc::new(Matrix::new(near, k)));
     }
@@ -309,10 +314,10 @@ impl Engine {
         let processor = ck.text("processor_config.json").ok().and_then(|t| serde_json::from_str(&t).ok());
         let vision = VisionHp::from_config(&ck.config, processor.as_ref())?;
         if let Some(v) = vision.as_ref().filter(|v| v.n_out != hp.n_embd) {
-            return Err(format!("a vision tower of rows of {}, of a model of {}", v.n_out, hp.n_embd));
+            return Err(format!("a vision tower of rows of {}, of a model of {}", v.n_out, hp.n_embd).into());
         }
-        let cuda = Cuda::new().map_err(text)?;
-        let free = cuda.memory().map_err(text)?.0;
+        let cuda = Cuda::new()?;
+        let free = cuda.memory()?.0;
         let batch = options.batch.unwrap_or(match free >> 30 {
             3.. => 512,
             _ => 256,
@@ -347,7 +352,7 @@ impl Engine {
         let draft = match options.draft {
             0 => None,
             guesses if guesses >= ALONE => {
-                return Err(format!("a drafter of {guesses} guesses; it makes {} at most", ALONE - 1));
+                return Err(format!("a drafter of {guesses} guesses; it makes {} at most", ALONE - 1).into());
             }
             guesses => {
                 let dhp = DraftHp::from_config(&ck.config)?.ok_or("a drafter of a checkpoint that has none")?;
@@ -378,8 +383,8 @@ impl Engine {
         // back: the GPU holds the projections of the layers a token visits the most first, of each their output
         // projections before their q, k and v, of more bytes a passage, and then the head's first rows. Each node
         // holds the projections, and of the head as many rows as another.
-        let (vocab, n, nh, granule) = (hp.n_vocab_padded, hp.n_embd, HEADS * HEAD, cuda.granule().map_err(text)?);
-        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+        let (vocab, n, nh, granule) = (hp.n_vocab_padded, hp.n_embd, HEADS * HEAD, cuda.granule()?);
+        let free = cuda.memory()?.0.saturating_sub(reserve);
         let keep = memory.growth(full_rows(options.ctx.min(KEPT_CTX), options.ctx));
         let mut room = free.saturating_sub(keep);
         let mut visits = vec![0; hp.n_phys];
@@ -463,7 +468,7 @@ impl Engine {
             for (p, node) in nodes.iter().enumerate() {
                 let at = node_rows(vocab - rows, p, nodes.len());
                 let part = past.get(at.start * n..at.end * n).ok_or("a node past the head's rows")?;
-                let mut near = node.zeros::<u16>(part.len()).map_err(text)?;
+                let mut near = node.zeros::<u16>(part.len())?;
                 near.copy_from_slice(part);
                 head.push(Arc::new(Matrix::new(near, n)));
             }
@@ -473,13 +478,13 @@ impl Engine {
         // Where the cache cannot hold all of each layer's experts, the GPU streams those of a batch that pay from the
         // nodes: room for its rounds first, before the longest sequence is worked out, and the cache has the rest.
         let all: usize = cached.iter().map(|c| EXPERTS * c.slot_bytes(&hp)).sum();
-        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+        let free = cuda.memory()?.0.saturating_sub(reserve);
         let mut stream =
             (most < EXPERTS || all > free).then(|| Stream::new(&cuda, &hp, nodes.len(), round)).transpose()?;
         // A sequence longer than the GPU's memory holds the caches of full attention of: each is a ring of the window
         // of a token's last positions, with room for a batch's after them, as a sliding window's is, and the nodes
         // hold all the positions.
-        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+        let free = cuda.memory()?.0.saturating_sub(reserve);
         let longest = memory.longest(free);
         let staged = crate::step::far::gpu_bytes(batch, granule);
         let ring = options
@@ -496,9 +501,11 @@ impl Engine {
             None => options.ctx.min(longest),
         };
         if ctx < options.ctx.min(batch) {
-            return Err(format!("the GPU's memory left holds the caches of a sequence of {ctx} tokens, under a batch"));
+            return Err(
+                format!("the GPU's memory left holds the caches of a sequence of {ctx} tokens, under a batch").into()
+            );
         }
-        let free = cuda.memory().map_err(text)?.0.saturating_sub(reserve);
+        let free = cuda.memory()?.0.saturating_sub(reserve);
         let slots = experts::more(&cached.iter().collect::<Vec<_>>(), &hp, &prior, free, granule, most);
         for (i, (cache, &slots)) in cached.iter_mut().zip(&slots).enumerate() {
             let layer = experts::read(&ck, &hp, i)?;
@@ -515,7 +522,7 @@ impl Engine {
             cuda,
             kernels,
             weights: Rc::new(weights),
-            cached: Rc::new(cached),
+            cached,
             at_nodes,
             head,
             qkv,
@@ -530,8 +537,9 @@ impl Engine {
         {
             return Err("a drafter of an engine whose GPU does not hold the projections and the head".into());
         }
+        let mut graph = graph.with(given);
         graph.turn(page(1, false));
-        memory.write(&mut graph, &given, gpu, &cpus, 1, true, false)?;
+        graph.write(|given, g| memory.write(g, given, gpu, &cpus, 1, true, false))?;
         let (batched, tokens, saved) = (None, vec![], [None, None]);
         let (since, rounds) = (0, 0);
         Ok(Engine {
@@ -542,7 +550,6 @@ impl Engine {
             graph,
             memory,
             batch,
-            given,
             gpu,
             cpus,
             batched,
@@ -572,12 +579,12 @@ impl Engine {
     /// checkpoint now. Where the swaps before are not all in their slots, it waits for the next step: a round that
     /// waited for their copies kept the GPU waiting after a cache grew by 90 experts.
     fn swap(&mut self, most: usize) -> Result<()> {
-        if self.given.stream.as_ref().is_some_and(|stream| stream.borrow().swapping()) {
+        if self.graph.env().stream.as_ref().is_some_and(|stream| stream.borrow().swapping()) {
             return Ok(());
         }
-        let uses = &self.given.uses;
+        let uses = &self.graph.env().uses;
         let swaps: Vec<_> =
-            self.given.cached.iter().enumerate().map(|(i, c)| c.borrow().swaps(&uses.of(i), most)).collect();
+            self.graph.env().cached.iter().enumerate().map(|(i, c)| c.borrow().swaps(&uses.of(i), most)).collect();
         (self.since, self.rounds) = (0, self.rounds + 1);
         if self.rounds.is_multiple_of(HALVE_EVERY) {
             uses.halve();
@@ -585,15 +592,15 @@ impl Engine {
         if swaps.iter().all(Vec::is_empty) {
             return Ok(());
         }
-        if let Some(stream) = &self.given.stream {
-            return stream.borrow_mut().swap(&self.given.cuda, &swaps).map_err(text);
+        if let Some(stream) = &self.graph.env().stream {
+            return stream.borrow_mut().swap(&self.graph.env().cuda, &swaps);
         }
         // Between runs, so that the graph's calls, which read the caches as they run, are as they were.
-        let (cuda, hp, ck) = (&self.given.cuda, &self.hp, &self.ck);
-        experts::swap(cuda, ck, hp, &self.given.cached, &swaps, &mut self.stage)?;
+        let (cuda, hp, ck) = (&self.graph.env().cuda, &self.hp, &self.ck);
+        experts::swap(cuda, ck, hp, &self.graph.env().cached, &swaps, &mut self.stage)?;
         // The threads that read the experts took this one off its CPU.
         if let Some(cpu) = self.spare {
-            kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ()).map_err(text)?;
+            kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(&[cpu]), |_| ())?;
         }
         Ok(())
     }
@@ -601,10 +608,10 @@ impl Engine {
     /// Puts in the caches' slots the experts of the swaps that the GPU has copied, or with `all` of each swap begun,
     /// between runs.
     fn land(&mut self, all: bool) -> Result<()> {
-        match &self.given.stream {
+        match &self.graph.env().stream {
             Some(stream) => {
-                let given = (&self.given.cuda, &*self.given.kernels, &self.hp);
-                stream.borrow_mut().land(given, &self.given.cached, all).map_err(text)
+                let given = (&self.graph.env().cuda, &*self.graph.env().kernels, &self.hp);
+                stream.borrow_mut().land(given, &self.graph.env().cached, all)
             }
             None => Ok(()),
         }
@@ -613,7 +620,7 @@ impl Engine {
     /// The slots of the GPU's cache of experts, of all the layers: of the experts that it holds, and of those that the
     /// GPU copies to it.
     pub fn slots(&self) -> usize {
-        self.given.cached.iter().map(|c| c.borrow().slots).sum()
+        self.graph.env().cached.iter().map(|c| c.borrow().slots).sum()
     }
 
     /// The drafter's guesses after the token after the tokens of its last cycle, where the calls have taken them all,
@@ -646,13 +653,13 @@ impl Engine {
 
     /// Of the experts the routing chose since the engine was made, how many, and how many the GPU's cache held.
     pub fn hits(&self) -> (u64, u64) {
-        self.given.uses.hits()
+        self.graph.env().uses.hits()
     }
 
     /// Has the GPU stream every expert of a batch that its cache does not hold; and how many experts it has streamed.
     #[cfg(test)]
     pub(crate) fn stream_all(&self) -> Option<Rc<RefCell<Stream>>> {
-        let stream = self.given.stream.clone()?;
+        let stream = self.graph.env().stream.clone()?;
         stream.borrow().cost.stream_all();
         Some(stream)
     }
@@ -660,7 +667,8 @@ impl Engine {
     /// Whether the GPU's cache holds each expert of each layer.
     #[cfg(test)]
     pub(crate) fn held(&self) -> Vec<Vec<bool>> {
-        self.given
+        self.graph
+            .env()
             .cached
             .iter()
             .map(|c| c.borrow().held.all().iter().map(|&slot| slot != experts::NONE).collect())
@@ -674,17 +682,15 @@ impl Engine {
         self.land(true)?;
         self.graph.clear_pages();
         self.batched = None;
-        let (cuda, hp, old) = (self.given.cuda.clone(), &self.hp, self.memory.rows().unwrap_or(rows));
+        let (cuda, old) = (self.graph.env().cuda.clone(), self.memory.rows().unwrap_or(rows));
         let keep = self.keep(self.memory.batch());
-        let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
-        let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
+        let (hp, (mut cached, uses, stream)) = (&self.hp, caches(&mut self.graph));
         if rows > old {
-            give(&cuda, hp, &mut cached, &self.given.uses, self.memory.growth(rows) + keep)?;
+            give(&cuda, hp, &mut cached, uses, self.memory.growth(rows) + keep)?;
         }
         self.memory.resize(&cuda, rows, self.tokens.len())?;
         if rows < old {
-            let given = (&*self.given.uses, &mut self.stage, self.given.stream.as_deref());
-            take(&cuda, (hp, &self.ck), &mut cached, given, (self.reserve, self.most))?;
+            take(&cuda, (hp, &self.ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
         }
         Ok(())
     }
@@ -693,8 +699,8 @@ impl Engine {
     /// visits' count, the output normed.
     pub fn tap(&mut self, targets: &[usize]) -> Result<()> {
         self.batched = None;
-        let (cuda, w) = (&self.given.cuda, &self.given.weights);
-        self.memory.tap(&mut self.graph, cuda, &self.hp, w, targets)
+        let (cuda, w) = (self.graph.env().cuda.clone(), self.graph.env().weights.clone());
+        self.memory.tap(&mut self.graph, &cuda, &self.hp, &w, targets)
     }
 
     /// The taps of the last step's `t` tokens, `[targets][t][n]`, as [`tap`](Engine::tap) has the steps write them.
@@ -709,11 +715,12 @@ impl Engine {
     pub fn alone(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         self.settle()?;
         if tokens.len() > 1 {
-            self.memory.alone(&mut self.graph, &self.given.cuda)?;
+            let cuda = self.graph.env().cuda.clone();
+            self.memory.alone(&mut self.graph, &cuda)?;
         }
         self.step(tokens, Want::Logits, true, false)?;
         let (padded, vocab) = (self.hp.n_vocab_padded, self.hp.n_vocab);
-        let logits = self.memory.logits_host.host(&self.graph).map_err(text)?;
+        let logits = self.memory.logits_host.host(&self.graph)?;
         Ok(logits.chunks(padded).take(tokens.len()).map(|l| l[..vocab].to_vec()).collect())
     }
 
@@ -725,12 +732,12 @@ impl Engine {
         if len <= LONG * self.batch || most <= self.batch || self.memory.ring().is_some() {
             return Ok(self.batch);
         }
-        let (cuda, hp, w) = (&self.given.cuda, &self.hp, &self.given.weights);
-        let granule = cuda.granule().map_err(text)?;
-        let cache: usize = self.given.cached.iter().map(|c| c.borrow().slots * c.borrow().slot_bytes(hp)).sum();
+        let (cuda, hp, w) = (&self.graph.env().cuda, &self.hp, &self.graph.env().weights);
+        let granule = cuda.granule()?;
+        let cache: usize = self.graph.env().cached.iter().map(|c| c.borrow().slots * c.borrow().slot_bytes(hp)).sum();
         let rows = full_rows(self.tokens.len() + len, self.ctx);
         let growth = if self.memory.rows().is_some_and(|old| rows > old) { self.memory.growth(rows) } else { 0 };
-        let room = (cuda.memory().map_err(text)?.0 + cache).saturating_sub(growth + self.reserve);
+        let room = (cuda.memory()?.0 + cache).saturating_sub(growth + self.reserve);
         let base = self.memory.bytes(hp, w, self.batch, granule)?;
         let mut b = most;
         while b > self.batch && self.memory.bytes(hp, w, b, granule)?.saturating_sub(base) > room {
@@ -754,19 +761,18 @@ impl Engine {
         self.land(true)?;
         self.graph.clear_pages();
         self.batched = None;
-        let (cuda, hp, w) = (self.given.cuda.clone(), &self.hp, &self.given.weights);
-        let keep = self.keep(b);
-        let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
-        let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
+        let (cuda, w, keep) = (self.graph.env().cuda.clone(), self.graph.env().weights.clone(), self.keep(b));
+        let (hp, w) = (&self.hp, &*w);
         if b > old {
-            let granule = cuda.granule().map_err(text)?;
+            let granule = cuda.granule()?;
             let more = self.memory.bytes(hp, w, b, granule)?.saturating_sub(self.memory.bytes(hp, w, old, granule)?);
-            give(&cuda, hp, &mut cached, &self.given.uses, more + keep)?;
+            let (mut cached, uses, _) = caches(&mut self.graph);
+            give(&cuda, hp, &mut cached, uses, more + keep)?;
         }
         self.memory.rebatch(&mut self.graph, &cuda, hp, w, b, self.tokens.len())?;
         if b < old {
-            let given = (&*self.given.uses, &mut self.stage, self.given.stream.as_deref());
-            take(&cuda, (hp, &self.ck), &mut cached, given, (self.reserve, self.most))?;
+            let (mut cached, uses, stream) = caches(&mut self.graph);
+            take(&cuda, (hp, &self.ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
         }
         Ok(())
     }
@@ -791,7 +797,9 @@ impl Engine {
     fn step(&mut self, tokens: &[u32], want: Want, alone: bool, cycle: bool) -> Result<()> {
         let pos = self.tokens.len();
         if pos + tokens.len() > self.ctx {
-            return Err(format!("a sequence of {} tokens; the engine was made for {}", pos + tokens.len(), self.ctx));
+            return Err(
+                format!("a sequence of {} tokens; the engine was made for {}", pos + tokens.len(), self.ctx).into()
+            );
         }
         self.grow(pos + tokens.len())?;
         let (t, alone) = (tokens.len(), alone || tokens.len() == 1);
@@ -808,18 +816,18 @@ impl Engine {
         self.wrote = !written;
         if self.wrote {
             self.graph.clear();
-            let (g, given, cpus) = (&mut self.graph, &self.given, &self.cpus);
-            if let Err(e) = self.memory.write(g, given, self.gpu, cpus, t, alone, cycle) {
+            let (memory, gpu, cpus) = (&mut self.memory, self.gpu, &self.cpus);
+            if let Err(e) = self.graph.write(|given, g| memory.write(g, given, gpu, cpus, t, alone, cycle)) {
                 self.graph.clear();
                 return Err(e);
             }
             self.batched = batch.or(self.batched);
         }
         self.picks = None;
-        self.memory.token.host_mut(&self.graph).map_err(text)?[..tokens.len()].copy_from_slice(tokens);
-        self.memory.pos.host_mut(&self.graph).map_err(text)?[0] = pos as u32;
-        self.memory.want.host_mut(&self.graph).map_err(text)?[0] = want as u32;
-        self.graph.run().map_err(text)?;
+        self.memory.token.host_mut(&self.graph)?[..tokens.len()].copy_from_slice(tokens);
+        self.memory.pos.host_mut(&self.graph)?[0] = pos as u32;
+        self.memory.want.host_mut(&self.graph)?[0] = want as u32;
+        self.graph.run()?;
         self.land(false)?;
         self.tokens.extend_from_slice(tokens);
         if !cycle {
@@ -835,8 +843,9 @@ impl Engine {
     fn save(&mut self, saved: Saved, pos: usize, back: bool) -> Result<()> {
         self.graph.turn(ONCE);
         self.graph.clear();
-        self.memory.save(&mut self.graph, &self.given, self.gpu, saved, pos, back, self.tokens.len());
-        self.graph.run().map_err(text)?;
+        let (memory, gpu, len) = (&mut self.memory, self.gpu, self.tokens.len());
+        self.graph.write(|given, g| memory.save(g, given, gpu, saved, pos, back, len));
+        self.graph.run()?;
         self.graph.clear();
         Ok(())
     }
@@ -855,15 +864,15 @@ impl Engine {
             tokens.extend(picks.iter().take(checked(sure)).take(self.ctx.saturating_sub(pos + 1)));
         }
         self.step(&tokens, Want::Best, true, true)?;
-        let (kept, next) = match self.memory.kept.host(&self.graph).map_err(text)? {
+        let (kept, next) = match self.memory.kept.host(&self.graph)? {
             &[kept, _, next] => (kept as usize, next),
             _ => return Err("no tokens kept".into()),
         };
-        let best = self.memory.best_host.host(&self.graph).map_err(text)?;
+        let best = self.memory.best_host.host(&self.graph)?;
         let best = best.get(..kept).filter(|_| kept > 0).ok_or("no tokens kept")?.to_vec();
-        let picks = self.memory.picks.host(&self.graph).map_err(text)?;
+        let picks = self.memory.picks.host(&self.graph)?;
         let picks = picks.get(..guesses).ok_or("no guesses")?.to_vec();
-        let sure = self.memory.sure.host(&self.graph).map_err(text)?;
+        let sure = self.memory.sure.host(&self.graph)?;
         let sure = sure.get(..guesses).ok_or("no guesses")?.to_vec();
         self.tokens.truncate(pos + kept);
         self.since += kept;
@@ -882,8 +891,9 @@ impl Engine {
         let kept = self.cycled - self.unfed;
         self.graph.turn(ONCE);
         self.graph.clear();
-        self.memory.rewind(&mut self.graph, &self.given, self.gpu, kept)?;
-        self.graph.run().map_err(text)?;
+        let (memory, gpu) = (&mut self.memory, self.gpu);
+        self.graph.write(|given, g| memory.rewind(g, given, gpu, kept))?;
+        self.graph.run()?;
         self.graph.clear();
         self.tokens.truncate(self.tokens.len() - self.unfed);
         (self.unfed, self.picks) = (0, None);
@@ -919,7 +929,7 @@ impl Decoder for Engine {
     /// The GPU finds the greatest logit, and copies its index alone to the host. Of a drafter, of the tokens its
     /// last cycle kept, the next after `token`, where it is the next of them; else a cycle of `token`'s.
     fn decode_greedy(&mut self, token: u32) -> Result<u32> {
-        if let Some((_, guesses)) = &self.given.draft {
+        if let Some((_, guesses)) = &self.graph.env().draft {
             let guesses = *guesses;
             if self.unfed > 0 && self.tokens.get(self.tokens.len() - self.unfed) == Some(&token) {
                 self.unfed -= 1;
@@ -940,7 +950,7 @@ impl Decoder for Engine {
         }
         let started = Instant::now();
         self.step(&[token], Want::Best, true, false)?;
-        let best = self.memory.best_host.host(&self.graph).map_err(text)?;
+        let best = self.memory.best_host.host(&self.graph)?;
         let took = started.elapsed();
         self.pace.stepped((!self.wrote).then_some(took));
         best.first().copied().ok_or_else(|| "no most likely token".into())
@@ -1000,7 +1010,7 @@ impl Decoder for Engine {
         if tokens.is_empty() {
             return Ok(vec![]);
         }
-        let logits = self.memory.logits_host.host(&self.graph).map_err(text)?;
+        let logits = self.memory.logits_host.host(&self.graph)?;
         Ok(logits[..self.hp.n_vocab].to_vec())
     }
 
@@ -1029,7 +1039,7 @@ impl Decoder for Engine {
         let c = self.saved[1].take().ok_or("no checkpoint")?;
         let branch = self.tokens.len() - c;
         if branch > T_MAX {
-            return Err(format!("a branch of {branch} tokens; the engine comes back from {T_MAX} at most"));
+            return Err(format!("a branch of {branch} tokens; the engine comes back from {T_MAX} at most").into());
         }
         self.back(Saved::Checkpoint, c)
     }
@@ -1052,7 +1062,7 @@ impl Decoder for Engine {
         let hp = self.vision.clone().ok_or("this model takes no pictures")?;
         let key = Pictures::key(bytes);
         let (pictures, failed) =
-            (self.given.pictures.clone(), |_| "a thread that held the pictures failed".to_string());
+            (self.graph.env().pictures.clone(), |_| "a thread that held the pictures failed".to_string());
         if let Some(ids) = pictures.write().map_err(failed)?.find(key) {
             return Ok(ids);
         }
@@ -1060,30 +1070,25 @@ impl Decoder for Engine {
         let (cells, patches) = (picture.cells(&hp), picture.patches(&hp));
         if self.tower.is_none() {
             let w = VisionWeights::read(&self.ck, &hp)?;
-            self.tower = Some(Tower::new(&self.given.cuda, &hp, &w)?);
+            self.tower = Some(Tower::new(&self.graph.env().cuda, &hp, &w)?);
         }
-        let cuda = self.given.cuda.clone();
+        let cuda = self.graph.env().cuda.clone();
         let need = self.tower.as_ref().map_or(0, |t| t.bytes(cells.0 * cells.1)) + MARGIN;
-        let lent = cuda.memory().map_err(text)?.0 < need;
+        let lent = cuda.memory()?.0 < need;
         if lent {
             self.land(true)?;
             self.graph.clear_pages();
             self.batched = None;
-            let cached =
-                Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
-            let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
-            give(&cuda, &self.hp, &mut cached, &self.given.uses, need)?;
+            let (mut cached, uses, _) = caches(&mut self.graph);
+            give(&cuda, &self.hp, &mut cached, uses, need)?;
         }
         let tower = self.tower.as_ref().ok_or("no tower")?;
-        let rows = tower.encode(&cuda, &self.given.kernels, cells, &patches);
+        let rows = tower.encode(&cuda, &self.graph.env().kernels, cells, &patches);
         if lent {
-            let cached =
-                Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
-            let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
-            let given = (&*self.given.uses, &mut self.stage, self.given.stream.as_deref());
-            take(&cuda, (&self.hp, &self.ck), &mut cached, given, (self.reserve, self.most))?;
+            let (mut cached, uses, stream) = caches(&mut self.graph);
+            take(&cuda, (&self.hp, &self.ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
         }
-        pictures.write().map_err(failed)?.put(key, rows?)
+        Ok(pictures.write().map_err(failed)?.put(key, rows?)?)
     }
 }
 

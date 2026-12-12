@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::chat::{self, Delta, Parser};
 use crate::compact;
-use ik_model::decoder::BRANCH;
+use ik_model::decoder::{BRANCH, Error};
 use ik_model::{Decoder, Sampler, SamplingParams, Tokenizer};
 
 /// Tokens of a progress note's branch, its request and its text, at most; the checkpoint comes back from BRANCH.
@@ -104,7 +104,7 @@ pub enum Event {
         decode_s: f64,
         aside: Aside,
     },
-    Error(String),
+    Error(Error),
 }
 
 /// Bytes to text, holding back an unfinished UTF-8 sequence.
@@ -173,7 +173,7 @@ enum Next {
 }
 
 /// The token after `token`, which joins the sequence of `eng`, as `greedy` says the server holds it.
-fn decode_next(eng: &mut dyn Decoder, token: u32, greedy: bool) -> Result<Next, String> {
+fn decode_next(eng: &mut dyn Decoder, token: u32, greedy: bool) -> Result<Next, Error> {
     match greedy {
         true => eng.decode_greedy(token).map(Next::Best),
         false => eng.decode(token).map(Next::Logits),
@@ -191,7 +191,7 @@ fn generate(
     cap: usize,
     params: &SamplingParams,
     on: &mut dyn FnMut(&str, usize) -> bool,
-) -> Result<Option<Vec<u32>>, String> {
+) -> Result<Option<Vec<u32>>, Error> {
     let mut sampler = Sampler::new(SamplingParams { temperature: params.temperature.min(0.6), ..params.clone() });
     let (mut out, mut utf8, mut lines) = (vec![], Utf8Buf::default(), compact::Lines::default());
     for step in 1..=cap {
@@ -224,7 +224,7 @@ fn take_note(
     nt: &mut Noter,
     params: &SamplingParams,
     tx: &Sender<Event>,
-) -> Result<bool, String> {
+) -> Result<bool, Error> {
     let t0 = std::time::Instant::now();
     nt.since = 0;
     nt.wait = 0;
@@ -264,7 +264,7 @@ fn compact_history(
     tok: &Tokenizer,
     job: &Job,
     cache: &mut Summaries,
-) -> Result<Option<(Vec<u32>, usize)>, String> {
+) -> Result<Option<(Vec<u32>, usize)>, Error> {
     let (Some(ch), cfg) = (&job.chat, &job.compaction) else { return Ok(None) };
     let fits = |len: usize| len + cfg.reserve <= eng.n_ctx();
     if !cfg.enabled || fits(job.prompt.len()) {
@@ -273,7 +273,7 @@ fn compact_history(
     let msgs = &ch.messages;
     let role = |m: &Value| m.get("role").and_then(Value::as_str).unwrap_or("").to_string();
     let lead = msgs.iter().take_while(|m| role(m) == "system").count();
-    let render = |ms: &[Value], tools: bool| -> Result<Vec<u32>, String> {
+    let render = |ms: &[Value], tools: bool| -> Result<Vec<u32>, Error> {
         Ok(tok.encode(&chat::render(ms, if tools { ch.tools.as_ref() } else { None }, ch.effort.as_ref())?, true))
     };
     let with = |n: usize, summary: &str| -> Vec<Value> {
@@ -389,7 +389,7 @@ enum Compacted {
     NoRoom,
     /// the client left
     Gone,
-    Error(String),
+    Error(Error),
 }
 
 /// Compacts the turn that fills the context: everything after position `t`, where the turn starts (after the last
@@ -565,7 +565,7 @@ fn feed_turn(
     show: bool,
     tx: &Sender<Event>,
     progress: &mut dyn FnMut(usize, usize),
-) -> Result<Option<(Vec<f32>, usize)>, String> {
+) -> Result<Option<(Vec<f32>, usize)>, Error> {
     let limit = eng.n_ctx().saturating_sub(c.cfg.reserve);
     let tags = tags(tok, prompt);
     let ends_line = |i: usize| tok.piece_bytes(prompt[i], true).last() == Some(&b'\n');
@@ -610,7 +610,8 @@ fn feed_turn(
                 return Err(format!(
                     "the prompt ({} tokens) does not fit in the context, and its turn could not be compacted",
                     prompt.len()
-                ));
+                )
+                .into());
             }
             Compacted::Gone => return Ok(None),
             Compacted::Error(e) => return Err(e),
@@ -666,7 +667,7 @@ fn pictured(
     ch: &ChatIn,
     prompt: Vec<u32>,
     turn: Option<usize>,
-) -> Result<(Vec<u32>, Option<usize>), String> {
+) -> Result<(Vec<u32>, Option<usize>), Error> {
     let Some(pad) = tok.token_id(chat::IMAGE_PAD) else { return Ok((prompt, turn)) };
     let pads = prompt.iter().filter(|&&t| t == pad).count();
     if pads == 0 {
@@ -724,6 +725,7 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
         // rendered; and where the current turn starts
         let (prompt, mut turn, hashes, hit) = match &job.chat {
             Some(ch) => match prepare(&tok, ch, &job.prompt, &seqs)
+                .map_err(Error::from)
                 .and_then(|(p, t, h, hit)| pictured(&mut *eng, &tok, ch, p, t).map(|(p, t)| (p, t, h, hit)))
             {
                 Ok((p, t, h, hit)) => (p, t, Some(h), hit),
@@ -1750,7 +1752,7 @@ fn stream_body(s: &mut dyn Write, rx: &Receiver<Event>, id: &str, model: &str, c
                 return send(s, &last) && put(s, b"data: [DONE]\n\n");
             }
             Event::Error(e) => {
-                return send(s, &json!({"error": {"message": e}}));
+                return send(s, &json!({"error": {"message": e.to_string()}}));
             }
         };
         if !ok {
@@ -1810,7 +1812,7 @@ fn whole_reply(s: &mut TcpStream, rx: Receiver<Event>, id: &str, model: &str, ch
                 };
                 return respond(s, 200, &body);
             }
-            Event::Error(e) => return respond(s, 500, &json!({"error": {"message": e}})),
+            Event::Error(e) => return respond(s, 500, &json!({"error": {"message": e.to_string()}})),
         }
     }
 }

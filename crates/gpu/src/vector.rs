@@ -1374,7 +1374,7 @@ mod tests {
         let mut x = cuda.upload(&before).unwrap();
         let pairs = [(5u32, 7u32), (127, u32::MAX), (128, 1), (0, 3), (u32::MAX, 2), (64, 0), (6, 9), (100, 11)];
         let p: Vec<u32> = pairs.iter().flat_map(|&(a, t)| [a, t]).collect();
-        let grid = Grid { blocks: [4, 1, 1], threads: [32, 1, 1], shared: 0 };
+        let grid = Grid::of([4, 1, 1], [32, 1, 1]);
         k.set_words(
             grid, &mut x, 128, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13],
             p[14], p[15],
@@ -1403,7 +1403,7 @@ mod tests {
         let fg: Vec<f32> = (0..tokens * 2 * n).map(|i| value(i + 29, 6.0)).collect();
         let (cb, mb, fb) = (cuda.upload(&cur).unwrap(), cuda.upload(&msg).unwrap(), cuda.upload(&fg).unwrap());
         let mut out = cuda.upload(&vec![f32::NAN; tokens * n]).unwrap();
-        let grid = Grid { blocks: [(n / 4).div_ceil(64) as u32, tokens as u32, 1], threads: [64, 1, 1], shared: 0 };
+        let grid = Grid::of([(n / 4).div_ceil(64), tokens, 1], [64, 1, 1]);
         k.control_batch(grid, &cb, &mb, &fb, &mut out, (n / 4) as u32, tokens as u32).unwrap();
         let out = out.read().unwrap();
         for t in 0..tokens {
@@ -1465,7 +1465,7 @@ mod tests {
                 true => (0..tokens).map(|j| (j, 1)).collect(),
             };
             for (first, count) in launches {
-                let g = Grid { blocks: [11, 24, count as u32], threads: [128, 1, 1], shared: 0 };
+                let g = Grid::of([11, 24, count], [128, 1, 1]);
                 fn f(b: &kernite_cuda::Buffer<f32>, at: usize) -> kernite_cuda::Part<&kernite_cuda::Buffer<f32>> {
                     b.part(at..).unwrap()
                 }

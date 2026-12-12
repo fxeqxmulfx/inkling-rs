@@ -20,7 +20,7 @@ use kernite_graph_engine::{Near, Node};
 use zerocopy::IntoBytes;
 
 use crate::shape::EXPERTS;
-use crate::{Result, text};
+use crate::{Error, Result};
 
 /// What `table` holds of an expert that the cache does not: a number not below any count of slots.
 pub const NONE: u32 = u32::MAX;
@@ -77,8 +77,8 @@ impl Bank {
         let [qw, sw] = format.row(k);
         let (codes, scales) = (EXPERTS * rows * qw / 4, EXPERTS * rows * sw);
         let mut bank = match format {
-            Format::Nvfp4 => Bank::Nvfp4(cuda.reserve(codes).map_err(text)?, cuda.reserve(scales / 2).map_err(text)?),
-            Format::Mxfp8 => Bank::Mxfp8(cuda.reserve(codes).map_err(text)?, cuda.reserve(scales).map_err(text)?),
+            Format::Nvfp4 => Bank::Nvfp4(cuda.reserve(codes)?, cuda.reserve(scales / 2)?),
+            Format::Mxfp8 => Bank::Mxfp8(cuda.reserve(codes)?, cuda.reserve(scales)?),
         };
         bank.resize(0, [0, 0])?;
         Ok(bank)
@@ -87,10 +87,7 @@ impl Bank {
     /// Makes it have `slots` slots, each of `each` codes and scales; those it keeps are as they were.
     fn resize(&mut self, slots: usize, each: [usize; 2]) -> Result<()> {
         fn set<T: Plain>(buffer: &mut Buffer<T>, len: usize) -> Result<()> {
-            match len > buffer.len() {
-                true => buffer.grow(len).map_err(text),
-                false => buffer.shrink(len).map_err(text),
-            }
+            Ok(if len > buffer.len() { buffer.grow(len) } else { buffer.shrink(len) }?)
         }
         match self {
             Bank::Nvfp4(codes, scales) => set(codes, slots * each[0]).and_then(|()| set(scales, slots * each[1])),
@@ -102,7 +99,7 @@ impl Bank {
     fn write(&mut self, slot: usize, codes: &[u8], scales: &[u8]) -> Result<()> {
         fn put<T: Plain>(buffer: &mut Buffer<T>, slot: usize, data: &[T]) -> Result<()> {
             let at = slot * data.len();
-            buffer.part_mut(at..at + data.len()).ok_or("a slot past the bank")?.write(data).map_err(text)
+            Ok(buffer.part_mut(at..at + data.len())?.write(data)?)
         }
         let words: Vec<u32> = codes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();
         match self {
@@ -140,12 +137,12 @@ impl Cached {
     /// in `order`, the most used first.
     pub fn new(cuda: &Cuda, hp: &Hp, format: Format, factors: &[Vec<f32>; 2], order: Vec<usize>) -> Result<Cached> {
         let (n, nff) = (hp.n_embd, hp.n_ff_exp);
-        let [gf, df] = [0, 1].map(|m| cuda.upload(&factors[m]).map_err(text));
+        let [gf, df] = [0, 1].map(|m| cuda.upload(&factors[m]));
         Ok(Cached {
             format,
             order,
             slots: 0,
-            table: cuda.upload(&[NONE; EXPERTS]).map_err(text)?,
+            table: cuda.upload(&[NONE; EXPERTS])?,
             held: Arc::new(Held::new()),
             gate_up: Bank::new(cuda, format, 2 * nff, n)?,
             down: Bank::new(cuda, format, n, nff)?,
@@ -198,7 +195,7 @@ impl Cached {
             self.held.set(self.order[slot], slot as u32);
         }
         self.slots = slots;
-        self.table.write(&self.held.all()).map_err(text)
+        Ok(self.table.write(&self.held.all())?)
     }
 
     /// The swaps that put in the cache experts used more than some it holds, by `uses` of each, `most` at most, as
@@ -218,9 +215,10 @@ impl Cached {
             }
             None if at < self.slots && self.held.get(e) == NONE => Ok((at, at)),
             Some(out) => {
-                Err(format!("expert {e} put in the place of {out}: the cache holds the first, or not the second"))
+                Err(format!("expert {e} put in the place of {out}: the cache holds the first, or not the second")
+                    .into())
             }
-            None => Err(format!("expert {e} put in its slot: the cache has none for it, or holds it")),
+            None => Err(format!("expert {e} put in its slot: the cache has none for it, or holds it").into()),
         }
     }
 
@@ -250,7 +248,7 @@ impl Cached {
         for &e in &self.order[slots..self.slots] {
             self.held.set(e, NONE);
         }
-        self.table.write(&self.held.all()).map_err(text)?;
+        self.table.write(&self.held.all())?;
         self.slots = slots;
         let [gu, d] = self.each(hp);
         self.gate_up.resize(slots, gu)?;
@@ -291,9 +289,9 @@ impl Stage {
         };
         let ([nw, ns], [mw, ms]) = (sum(Format::Nvfp4), sum(Format::Mxfp8));
         Ok(Stage {
-            words: cuda.pinned(STAGED * nw.max(mw)).map_err(text)?,
-            halves: cuda.pinned(STAGED * ns).map_err(text)?,
-            bytes: cuda.pinned(STAGED * ms).map_err(text)?,
+            words: cuda.pinned(STAGED * nw.max(mw))?,
+            halves: cuda.pinned(STAGED * ns)?,
+            bytes: cuda.pinned(STAGED * ms)?,
         })
     }
 }
@@ -330,8 +328,8 @@ fn put<T: Plain>(
     stage: &Unified<'static, T>,
     from: Range<usize>,
 ) -> Result<()> {
-    let mut to = bank.part_mut(to).ok_or("a slot past the bank")?;
-    cuda.copy(&mut to, &stage.part(from).ok_or("a stage too small")?).map_err(text)
+    let mut to = bank.part_mut(to)?;
+    Ok(cuda.copy(&mut to, &stage.part(from)?)?)
 }
 
 /// Writes each of `coming`, `(i, e, slot)`, expert `e` of layer `i`, to its slot of the layer's cache of `cached`. Of
@@ -362,8 +360,7 @@ fn load<C: std::ops::DerefMut<Target = Cached>>(
         {
             // The host reaches the stage once the GPU has copied what it held.
             let Stage { words, halves, bytes } = &mut *stage;
-            let (mut w, mut h, mut b) =
-                (words.host_mut().map_err(text)?, halves.host_mut().map_err(text)?, bytes.host_mut().map_err(text)?);
+            let (mut w, mut h, mut b) = (words.host_mut()?, halves.host_mut()?, bytes.host_mut()?);
             let mut jobs = vec![];
             for x in &coming {
                 let codes = take(&mut w, x.words.len())?;
@@ -384,8 +381,7 @@ fn load<C: std::ops::DerefMut<Target = Cached>>(
                 {
                     *lock(&failed) = Err(error);
                 }
-            })
-            .map_err(text)?;
+            })?;
             failed.into_inner().unwrap_or_else(PoisonError::into_inner)?;
         }
         for x in &coming {
@@ -513,10 +509,10 @@ pub fn fill_grown(
     }
     for (c, filled) in cached.iter_mut().zip(filled) {
         if filled {
-            c.table.write(&c.held.all()).map_err(text)?;
+            c.table.write(&c.held.all())?;
         }
     }
-    cuda.sync().map_err(text)
+    Ok(cuda.sync()?)
 }
 
 /// Puts in each layer's cache the experts that `swaps` gives it, `(out, e)` each: expert `e`, which it does not hold,
@@ -548,10 +544,10 @@ pub fn swap(
         if !swaps.is_empty() {
             let mut c = c.borrow_mut();
             let held = c.held.all();
-            c.table.write(&held).map_err(text)?;
+            c.table.write(&held)?;
         }
     }
-    cuda.sync().map_err(text)
+    Ok(cuda.sync()?)
 }
 
 /// The checkpoint's types of the codes and of the scales of experts of `format`.
@@ -567,7 +563,7 @@ fn dtypes(format: Format) -> (Dtype, Dtype) {
 /// [`ik_gpu::experts::tile_nvfp4`], so that a tile's run of 64 values is 512 bytes in a row; of MXFP8 as they are.
 fn banked(format: Format, m: usize, k: usize, codes: &mut [u8], scales: &mut [u8]) -> Result<()> {
     match format {
-        Format::Nvfp4 => ik_gpu::experts::tile_nvfp4(m == 0, k, codes, scales).map_err(String::from),
+        Format::Nvfp4 => Ok(ik_gpu::experts::tile_nvfp4(m == 0, k, codes, scales)?),
         Format::Mxfp8 => Ok(()),
     }
 }
@@ -594,7 +590,7 @@ pub fn fill(
     let ((qt, st), (name, rows, k)) = (dtypes(format), matrix(hp, i, m));
     let [qw, sw] = format.row(k);
     ck.read(ck.of(&format!("{name}_weight"), qt, &[hp.n_expert, rows, qw])?, e * rows * qw, codes)?;
-    ck.read(ck.of(&format!("{name}_weight_scale"), st, &[hp.n_expert, rows, sw])?, e * rows * sw, scales)
+    Ok(ck.read(ck.of(&format!("{name}_weight_scale"), st, &[hp.n_expert, rows, sw])?, e * rows * sw, scales)?)
 }
 
 /// The format of layer `i`'s experts and the factors of each one's gate_up and down, which the checkpoint has apart
@@ -604,7 +600,11 @@ pub fn kind(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<(Format, [Vec<f32>; 2]
     let format = match ck.tensor(&format!("{}_weight", matrix(hp, i, 0).0))?.dtype {
         Dtype::U8 => Format::Nvfp4,
         Dtype::F8E4M3 => Format::Mxfp8,
-        d => return Err(format!("layer {i}: experts of {d:?}; the engine reads NVFP4 (U8 codes) or MXFP8 (F8_E4M3)")),
+        d => {
+            return Err(
+                format!("layer {i}: experts of {d:?}; the engine reads NVFP4 (U8 codes) or MXFP8 (F8_E4M3)").into()
+            );
+        }
     };
     let mut factors = vec![];
     for m in 0..2 {
@@ -619,7 +619,7 @@ pub fn kind(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<(Format, [Vec<f32>; 2]
             Format::Mxfp8 => vec![1.0; ne],
         };
         if each.len() != ne {
-            return Err(format!("layer {i}: {} factors of {name} for {ne} experts", each.len()));
+            return Err(format!("layer {i}: {} factors of {name} for {ne} experts", each.len()).into());
         }
         factors.push(each);
     }
@@ -771,11 +771,11 @@ pub fn at_nodes(
     let each = nodes.iter().enumerate().map(|(p, node)| {
         let pairs = pairs(hp.n_ff_exp, p, nodes.len());
         let room = |len| {
-            let mut near = node.zeros::<u8>(len).map_err(text)?;
+            let mut near = node.zeros::<u8>(len)?;
             if let Some(cuda) = pin {
-                drop(cuda.register(&mut near[..]).map_err(text)?);
+                drop(cuda.register(&mut near[..])?);
             }
-            Ok::<_, String>(near)
+            Ok::<_, Error>(near)
         };
         Experts::new(&source, pairs, room).map(Arc::new)
     });

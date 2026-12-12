@@ -29,7 +29,7 @@ fn arg(a: &[String], k: &str) -> Option<String> {
     a.iter().position(|x| x == k).and_then(|i| a.get(i + 1).cloned())
 }
 
-fn main() -> Result<(), String> {
+fn main() -> ik_engine::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let usage = "usage: inkling-server <checkpoint dir> [--host H] [--port P] [--ctx N] [--nodes N] [--slots N] \
          [--batch N] [--long N] [--draft N]";
@@ -80,7 +80,7 @@ fn main() -> Result<(), String> {
     if let Some(d) = &ui
         && !d.join("index.html").is_file()
     {
-        return Err(format!("--ui {}: no index.html there", d.display()));
+        return Err(format!("--ui {}: no index.html there", d.display()).into());
     }
     let tools = a.iter().any(|x| x == "--tools");
     let t0 = std::time::Instant::now();
@@ -103,7 +103,9 @@ fn main() -> Result<(), String> {
         summary_tokens: d.summary_tokens,
     };
     if compaction.enabled && compaction.reserve >= n_ctx / 2 {
-        return Err(format!("--compact-reserve {} must be under half of the context, {n_ctx}", compaction.reserve));
+        return Err(
+            format!("--compact-reserve {} must be under half of the context, {n_ctx}", compaction.reserve).into()
+        );
     }
     eprintln!(
         "sampling unless a request says otherwise: temp {} top-k {} top-p {} min-p {} repeat-penalty {} \

@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use ik_engine::{Decoder, Engine, Options};
+use ik_engine::{Decoder, Engine, Options, Result};
 use ik_model::Checkpoint;
 use ik_model::sampler::argmax;
 
@@ -23,7 +23,7 @@ fn rate((chosen0, held0): (u64, u64), (chosen, held): (u64, u64)) -> f64 {
     100.0 * (held - held0) as f64 / (chosen - chosen0).max(1) as f64
 }
 
-fn main() -> Result<(), String> {
+fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let usage = "usage: ik-bench <checkpoint dir> [n_gen] [--text FILE] [--depth N] [--ctx N] [--batch N] [--long N] \
                  [--slots N] [--nodes N] [--outputs N] [--qkv N] [--head N] [--ring N] [--draft N] [--alone N]";

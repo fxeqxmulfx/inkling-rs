@@ -8,8 +8,8 @@ use ik_model::checkpoint::{Checkpoint, Dtype};
 use ik_model::config::Hp;
 use kernite_cuda::{Buffer, Cuda, Grid, Plain};
 
+use crate::Result;
 use crate::shape::{GATES, HEAD, HEADS, KV, KV_HEADS, REL, WARP_ROWS, att_col};
-use crate::{Result, text};
 
 /// A BF16 matrix, its rows as words of two values, the first in the low half, as `gemv` reads them; made of parts, the
 /// rows of tensors one after another, each part's rounded up to a warp's 32 with rows of 0.
@@ -51,16 +51,18 @@ impl Sketch {
         let (rows, cols) = (head.rows, head.k);
         if !cols.is_multiple_of(SKETCH_STEP) || cols > SKETCH_COLS {
             let most = SKETCH_COLS;
-            return Err(format!("a sketch of rows of {cols} values; it takes multiples of {SKETCH_STEP} to {most}"));
+            return Err(
+                format!("a sketch of rows of {cols} values; it takes multiples of {SKETCH_STEP} to {most}").into()
+            );
         }
         let tiles = rows.div_ceil(16);
-        let mut codes = cuda.alloc::<u32>(tiles * 16 * cols * 3 / 16).map_err(text)?;
-        let (mut s, mut e) = (cuda.alloc::<f32>(rows).map_err(text)?, cuda.alloc::<f32>(rows).map_err(text)?);
-        let grid = Grid { blocks: [tiles as u32, 3, 1], threads: [4, 8, (cols / 128).max(16) as u32], shared: 0 };
-        let [r32, chunks, supers] = [rows, cols / 16, cols / 128].map(|x| x as u32);
+        let mut codes = cuda.alloc::<u32>(tiles * 16 * cols * 3 / 16)?;
+        let (mut s, mut e) = (cuda.alloc::<f32>(rows)?, cuda.alloc::<f32>(rows)?);
+        let grid = Grid::of([tiles, 3, 1], [4, 8, (cols / 128).max(16)]);
+        let [chunks, supers] = [cols / 16, cols / 128];
         let c = SKETCH_ROUNDING;
-        k.sketch(grid, &head.w, &mut codes, &mut s, &mut e, r32, chunks, supers, c).map_err(text)?;
-        cuda.sync().map_err(text)?;
+        k.sketch(grid, &head.w, &mut codes, &mut s, &mut e, rows, chunks, supers, c)?;
+        cuda.sync()?;
         Ok(Sketch { codes, s, e })
     }
 }
@@ -195,14 +197,14 @@ impl Loader<'_> {
     pub fn floats(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
         let t = self.ck.tensor(name)?;
         if t.shape != shape {
-            return Err(format!("{name} is {:?}, not {shape:?}", t.shape));
+            return Err(format!("{name} is {:?}, not {shape:?}", t.shape).into());
         }
-        self.ck.floats(name)
+        Ok(self.ck.floats(name)?)
     }
 
     /// `values` in a buffer of the GPU's.
     pub fn upload<T: Plain>(&self, values: &[T]) -> Result<Buffer<T>> {
-        self.cuda.upload(values).map_err(text)
+        Ok(self.cuda.upload(values)?)
     }
 
     /// The attention's output projection of layer `i`, its columns in the order of the attention's output, as words.

@@ -9,10 +9,10 @@ use std::rc::Rc;
 
 use ik_model::reference::Mat;
 use ik_model::vision::{HEAD, VisionHp, VisionWeights, place, taps_of, turn};
-use kernite_cuda::{Buffer, Cuda, Part, Unified};
+use kernite_cuda::{Buffer, Cuda, Grid, Unified};
 
-use crate::step::{Kernels, gemm, grid};
-use crate::{Result, text};
+use crate::Result;
+use crate::step::{Kernels, gemm};
 
 /// The rows of the tower's products at once at most: of the MLP's, 2048 rows of 4096 floats are 32 MiB.
 const RUN: usize = 2048;
@@ -78,17 +78,6 @@ pub struct Tower {
     vectors: Vec<Vectors>,
 }
 
-/// A part of `b` or an error.
-fn part<T: kernite_cuda::Plain>(b: &Buffer<T>, r: Range<usize>) -> Result<Part<&Buffer<T>>> {
-    b.part(r.clone()).ok_or_else(|| format!("{r:?} is past a buffer of {}", b.len()))
-}
-
-/// A part of `b` to write, or an error.
-fn part_mut<T: kernite_cuda::Plain>(b: &mut Buffer<T>, r: Range<usize>) -> Result<Part<&mut Buffer<T>>> {
-    let len = b.len();
-    b.part_mut(r.clone()).ok_or_else(|| format!("{r:?} is past a buffer of {len}"))
-}
-
 impl Tower {
     /// The tower of shape `hp` and weights `w`, its vectors on the GPU of `cuda`.
     pub fn new(cuda: &Cuda, hp: &VisionHp, w: &VisionWeights) -> Result<Tower> {
@@ -105,8 +94,8 @@ impl Tower {
         let mut vectors = vec![];
         let len = |m: &Mat| m.w.len() / 2;
         let of_layers: usize = w.layers.iter().map(|l| len(&l.qkv) + len(&l.out) + len(&l.fc) + len(&l.proj)).sum();
-        let mut host = cuda.pinned::<u32>(of_layers + len(&w.proj_in) + len(&w.proj_out)).map_err(text)?;
-        let (to, mut at) = (host.host_mut().map_err(text)?, 0);
+        let mut host = cuda.pinned::<u32>(of_layers + len(&w.proj_in) + len(&w.proj_out))?;
+        let (to, mut at) = (host.host_mut()?, 0);
         let mut layers = vec![];
         for l in &w.layers {
             vectors.push(Vectors {
@@ -127,8 +116,8 @@ impl Tower {
             host: Rc::new(host),
             layers,
             merge,
-            patch: cuda.upload(&words(&w.patch)).map_err(text)?,
-            small: cuda.upload(&all).map_err(text)?,
+            patch: cuda.upload(&words(&w.patch))?,
+            small: cuda.upload(&all)?,
             pos,
             class,
             pre,
@@ -156,11 +145,11 @@ impl Tower {
         let (cells, (gx, gy)) = (cols * rows, (2 * cols, 2 * rows));
         let (p, n) = (4 * cells, 1 + 4 * cells);
         if cells == 0 || patches.len() != p * pl {
-            return Err(format!("a picture of {cols} by {rows} cells, of {} values of patches", patches.len()));
+            return Err(format!("a picture of {cols} by {rows} cells, of {} values of patches", patches.len()).into());
         }
         let keys = n.div_ceil(16) * 8;
-        let (e32, n32, pairs, keys32) = (e as u32, n as u32, (e / 2) as u32, keys as u32);
-        let alloc = |len: usize| cuda.alloc::<f32>(len).map_err(text);
+        let (e32, n32, pairs) = (e as u32, n as u32, e / 2);
+        let alloc = |len: usize| cuda.alloc::<f32>(len);
         // The angles of each row's pairs, and the taps of its positions and their weights.
         let at = |t: usize| (t > 0).then(|| place(t - 1, cols));
         let cs: Vec<f32> =
@@ -174,111 +163,116 @@ impl Tower {
                 weights[4 * t + i] = wy * wx;
             }
         }
-        let (cs, taps, weights) =
-            (cuda.upload(&cs).map_err(text)?, cuda.upload(&taps).map_err(text)?, cuda.upload(&weights).map_err(text)?);
+        let (cs, taps, weights) = (cuda.upload(&cs)?, cuda.upload(&taps)?, cuda.upload(&weights)?);
         let (mut x, mut s) = (alloc(n * e)?, alloc(n * e)?);
-        let (mut q, mut kk) = (cuda.alloc::<u16>(n * e).map_err(text)?, cuda.alloc::<u16>(n * e).map_err(text)?);
-        let mut vt = cuda.alloc::<u16>(e * 2 * keys).map_err(text)?;
-        vt.zero().map_err(text)?;
+        let (mut q, mut kk) = (cuda.alloc::<u16>(n * e)?, cuda.alloc::<u16>(n * e)?);
+        let mut vt = cuda.alloc::<u16>(e * 2 * keys)?;
+        vt.zero()?;
         let wide = (3 * e).max(f).max(hp.n_mid);
         let run = RUN.min(n);
         let mut y = alloc(run * wide)?;
         // The weights of the layer worked, and of the next, which the GPU copies beside the work.
         let most = self.layers.iter().chain([&self.merge]).map(Range::len).max().unwrap_or(0);
-        let upload = |to: Buffer<u32>, words: &Range<usize>| {
-            cuda.copy_beside(to, Rc::clone(&self.host), &[(0, words.clone())]).map_err(text)
-        };
+        let upload =
+            |to: Buffer<u32>, words: &Range<usize>| cuda.copy_beside(to, Rc::clone(&self.host), &[(0, words.clone())]);
         let first = self.layers.first().unwrap_or(&self.merge);
-        let (mut w, _) = upload(cuda.alloc::<u32>(most).map_err(text)?, first)?.join().map_err(text)?;
-        let mut spare = Some(cuda.alloc::<u32>(most).map_err(text)?);
-        let v = |r: &Range<usize>| part(&self.small, r.clone());
-        let rowly = |rows: usize| grid([rows, 1, 1], [THREADS.max(e / 4).next_multiple_of(32), 1, 1]);
+        let (mut w, _) = upload(cuda.alloc::<u32>(most)?, first)?.join()?;
+        let mut spare = Some(cuda.alloc::<u32>(most)?);
+        let v = |r: &Range<usize>| self.small.part(r.clone());
+        let rowly = |rows: usize| Grid::of([rows, 1, 1], [THREADS.max(e / 4).next_multiple_of(32), 1, 1]);
         // The patches' products, into rows 1 on, then the class's row and the positions, and the norm before the
         // layers, into `s`: `s` is the rows from then on, and `x` what the products take.
         {
             let mut pt = alloc(run * pl)?;
             for first in (0..p).step_by(RUN) {
                 let c = RUN.min(p - first);
-                part_mut(&mut pt, 0..c * pl)?.write(&patches[first * pl..(first + c) * pl]).map_err(text)?;
-                let mut out = part_mut(&mut x, (1 + first) * e..(1 + first + c) * e)?;
-                gemm(k, &self.patch, &part(&pt, 0..c * pl)?, &mut out, (e, pl), c).map_err(text)?;
+                pt.part_mut(0..c * pl)?.write(&patches[first * pl..(first + c) * pl])?;
+                let mut out = x.part_mut((1 + first) * e..(1 + first + c) * e)?;
+                gemm(k, &self.patch, &pt.part(0..c * pl)?, &mut out, (e, pl), c)?;
             }
         }
         let places = (hp.grid * hp.grid) as u32;
         let (pos, class) = (v(&self.pos)?, v(&self.class)?);
-        k.vision.positions(rowly(n), &mut x, &pos, &class, &taps, &weights, e32, n32, places).map_err(text)?;
+        k.vision.positions(rowly(n), &mut x, &pos, &class, &taps, &weights, e32, n32, places)?;
         let (pw, pb) = (v(&self.pre[0])?, v(&self.pre[1])?);
-        k.vision.layer_norm(rowly(n), &x, &pw, &pb, &mut s, e32, n32, hp.eps).map_err(text)?;
+        k.vision.layer_norm(rowly(n), &x, &pw, &pb, &mut s, e32, n32, hp.eps)?;
         let (mut a, mut s) = (s, x);
         let runs: Vec<Range<usize>> = (0..n).step_by(RUN).map(|r| r..(r + RUN).min(n)).collect();
         for (i, l) in self.vectors.iter().enumerate() {
             let next = self.layers.get(i + 1).unwrap_or(&self.merge);
             let copying = upload(spare.take().ok_or("no buffer for the next layer's weights")?, next)?;
             let at = [0, 3 * e * e, 4 * e * e, (4 * e + f) * e, (4 * e + 2 * f) * e].map(|x| x / 2);
-            let [wq, wo, wf, wp] = [0, 1, 2, 3].map(|i| part(&w, at[i]..at[i + 1]));
+            let [wq, wo, wf, wp] = [0, 1, 2, 3].map(|i| w.part(at[i]..at[i + 1]));
             let (wq, wo, wf, wp) = (wq?, wo?, wf?, wp?);
             let (lw, lb) = (v(&l.ln1[0])?, v(&l.ln1[1])?);
-            k.vision.layer_norm(rowly(n), &a, &lw, &lb, &mut s, e32, n32, hp.eps).map_err(text)?;
+            k.vision.layer_norm(rowly(n), &a, &lw, &lb, &mut s, e32, n32, hp.eps)?;
             let qkv_b = v(&l.qkv_b)?;
             for r in &runs {
                 let c = r.len();
-                let mut out = part_mut(&mut y, 0..c * 3 * e)?;
-                gemm(k, &wq, &part(&s, r.start * e..r.end * e)?, &mut out, (3 * e, e), c).map_err(text)?;
-                let (angles, from) = (part(&cs, r.start * HEAD..r.end * HEAD)?, part(&y, 0..c * 3 * e)?);
-                let (mut qr, mut kr) =
-                    (part_mut(&mut q, r.start * e..r.end * e)?, part_mut(&mut kk, r.start * e..r.end * e)?);
+                let mut out = y.part_mut(0..c * 3 * e)?;
+                gemm(k, &wq, &s.part(r.start * e..r.end * e)?, &mut out, (3 * e, e), c)?;
+                let (angles, from) = (cs.part(r.start * HEAD..r.end * HEAD)?, y.part(0..c * 3 * e)?);
+                let (mut qr, mut kr) = (q.part_mut(r.start * e..r.end * e)?, kk.part_mut(r.start * e..r.end * e)?);
                 let at32 = r.start as u32;
-                k.vision
-                    .turned(rowly(c), &from, &qkv_b, &angles, &mut qr, &mut kr, &mut vt, pairs, c as u32, keys32, at32)
-                    .map_err(text)?;
+                k.vision.turned(
+                    rowly(c),
+                    &from,
+                    &qkv_b,
+                    &angles,
+                    &mut qr,
+                    &mut kr,
+                    &mut vt,
+                    pairs,
+                    c as u32,
+                    keys,
+                    at32,
+                )?;
             }
             let scale = 1.0 / (HEAD as f32).sqrt();
-            let g = grid([heads, n.div_ceil(16), 1], [4, 8, 1]);
-            k.vision.attend(g, &q, &kk, &vt, &mut s, pairs, n32, keys32, scale).map_err(text)?;
+            let g = Grid::of([heads, n.div_ceil(16), 1], [4, 8, 1]);
+            k.vision.attend(g, &q, &kk, &vt, &mut s, pairs, n32, keys, scale)?;
             let (out_b, ls1) = (v(&l.out_b)?, v(&l.ls1)?);
             for r in &runs {
                 let c = r.len();
-                let mut out = part_mut(&mut y, 0..c * e)?;
-                gemm(k, &wo, &part(&s, r.start * e..r.end * e)?, &mut out, (e, e), c).map_err(text)?;
-                let mut onto = part_mut(&mut a, r.start * e..r.end * e)?;
-                k.vision
-                    .scaled_add(rowly(c), &mut onto, &part(&y, 0..c * e)?, &out_b, &ls1, e32, c as u32)
-                    .map_err(text)?;
+                let mut out = y.part_mut(0..c * e)?;
+                gemm(k, &wo, &s.part(r.start * e..r.end * e)?, &mut out, (e, e), c)?;
+                let mut onto = a.part_mut(r.start * e..r.end * e)?;
+                k.vision.scaled_add(rowly(c), &mut onto, &y.part(0..c * e)?, &out_b, &ls1, e32, c as u32)?;
             }
             let (lw, lb) = (v(&l.ln2[0])?, v(&l.ln2[1])?);
-            k.vision.layer_norm(rowly(n), &a, &lw, &lb, &mut s, e32, n32, hp.eps).map_err(text)?;
+            k.vision.layer_norm(rowly(n), &a, &lw, &lb, &mut s, e32, n32, hp.eps)?;
             let (fc_b, proj_b, ls2) = (v(&l.fc_b)?, v(&l.proj_b)?, v(&l.ls2)?);
             let f32_ = f as u32;
             for r in &runs {
                 let c = r.len();
-                let mut up = part_mut(&mut y, 0..c * f)?;
-                gemm(k, &wf, &part(&s, r.start * e..r.end * e)?, &mut up, (f, e), c).map_err(text)?;
-                k.vision.gelu_add(rowly(c), &mut up, &fc_b, f32_, c as u32).map_err(text)?;
-                let mut down = part_mut(&mut s, r.start * e..r.end * e)?;
-                gemm(k, &wp, &part(&y, 0..c * f)?, &mut down, (e, f), c).map_err(text)?;
-                let mut onto = part_mut(&mut a, r.start * e..r.end * e)?;
-                let from = part(&s, r.start * e..r.end * e)?;
-                k.vision.scaled_add(rowly(c), &mut onto, &from, &proj_b, &ls2, e32, c as u32).map_err(text)?;
+                let mut up = y.part_mut(0..c * f)?;
+                gemm(k, &wf, &s.part(r.start * e..r.end * e)?, &mut up, (f, e), c)?;
+                k.vision.gelu_add(rowly(c), &mut up, &fc_b, f32_, c)?;
+                let mut down = s.part_mut(r.start * e..r.end * e)?;
+                gemm(k, &wp, &y.part(0..c * f)?, &mut down, (e, f), c)?;
+                let mut onto = a.part_mut(r.start * e..r.end * e)?;
+                let from = s.part(r.start * e..r.end * e)?;
+                k.vision.scaled_add(rowly(c), &mut onto, &from, &proj_b, &ls2, e32, c)?;
             }
-            let (landed, _) = copying.join().map_err(text)?;
+            let (landed, _) = copying.join()?;
             spare = Some(std::mem::replace(&mut w, landed));
         }
         // Each cell's four rows as one, through the merge's products, a run of cells at a time.
         let (mid, out_w) = (hp.n_mid, hp.n_out);
         let split = mid * 4 * e / 2;
-        let (w_in, w_out) = (part(&w, 0..split)?, part(&w, split..self.merge.len())?);
+        let (w_in, w_out) = (w.part(0..split)?, w.part(split..self.merge.len())?);
         let mut o = alloc(RUN.min(cells) * out_w)?;
         let zeros = v(&self.zeros)?;
         let mut rows_out = Vec::with_capacity(cells * out_w);
         for first in (0..cells).step_by(RUN) {
             let c = RUN.min(cells - first);
-            let joined = part(&a, (1 + 4 * first) * e..(1 + 4 * (first + c)) * e)?;
-            let mut m = part_mut(&mut y, 0..c * mid)?;
-            gemm(k, &w_in, &joined, &mut m, (mid, 4 * e), c).map_err(text)?;
-            k.vision.gelu_add(rowly(c), &mut m, &zeros, mid as u32, c as u32).map_err(text)?;
-            let mut out = part_mut(&mut o, 0..c * out_w)?;
-            gemm(k, &w_out, &part(&y, 0..c * mid)?, &mut out, (out_w, mid), c).map_err(text)?;
-            rows_out.extend(part(&o, 0..c * out_w)?.read().map_err(text)?);
+            let joined = a.part((1 + 4 * first) * e..(1 + 4 * (first + c)) * e)?;
+            let mut m = y.part_mut(0..c * mid)?;
+            gemm(k, &w_in, &joined, &mut m, (mid, 4 * e), c)?;
+            k.vision.gelu_add(rowly(c), &mut m, &zeros, mid, c)?;
+            let mut out = o.part_mut(0..c * out_w)?;
+            gemm(k, &w_out, &y.part(0..c * mid)?, &mut out, (out_w, mid), c)?;
+            rows_out.extend(o.part(0..c * out_w)?.read()?);
         }
         Ok(rows_out)
     }

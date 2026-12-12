@@ -3314,13 +3314,13 @@ mod tests {
             let (mut xc, mut xs) =
                 (cuda.alloc::<u32>(xrows * steps * 16).unwrap(), cuda.alloc::<u32>(xrows * steps * 2).unwrap());
             let mut gs = cuda.alloc::<f32>(xrows).unwrap();
-            let g = Grid { blocks: [1, xrows.div_ceil(4) as u32, 1], threads: [32, 4, 1], shared: 0 };
+            let g = Grid::of([1, xrows.div_ceil(4), 1], [32, 4, 1]);
             k.quantize(g, &xg, &mut xc, &mut xs, &mut gs, steps as u32, xrows as u32).unwrap();
             let (tc, ts) = tiled(up, len, slots, &codes, &scales);
             let (cb, sb, fb) = (cuda.upload(&tc).unwrap(), cuda.upload(&ts).unwrap(), cuda.upload(&factors).unwrap());
             let (ib, tb) = (cuda.upload(&items).unwrap(), cuda.upload(&toks).unwrap());
             let mut y = cuda.alloc::<f32>(pairs * out).unwrap();
-            let g = Grid { blocks: [(rows / 256) as u32, count as u32, 1], threads: [4, 8, 4], shared: 0 };
+            let g = Grid::of([rows / 256, count, 1], [4, 8, 4]);
             let p = [quads, steps, slots, if up { tokens } else { pairs }].map(|x| x as u32);
             match up {
                 true => k.group_fp4::<1>(
@@ -3604,7 +3604,7 @@ mod tests {
                 let none = vec![f32::NAN; tokens * n];
                 let mut x_n = cuda.upload(&none).unwrap();
                 let (mut x_h, mut x_w) = (cuda.upload(&none).unwrap(), cuda.upload(&none).unwrap());
-                let grid = Grid { blocks: [1, tokens as u32, 1], threads: [128, 1, 1], shared: 0 };
+                let grid = Grid::of([1, tokens, 1], [128, 1, 1]);
                 let (t32, q32) = (tokens as u32, quads as u32);
                 k.route(
                     grid,
@@ -3631,7 +3631,7 @@ mod tests {
                 .unwrap();
                 let mut x_b = cuda.upload(&vec![u32::MAX; tokens * n / 2]).unwrap();
                 if host == 0 {
-                    let grid = Grid { blocks: [tokens as u32, 1, 1], threads: [128, 1, 1], shared: 0 };
+                    let grid = Grid::of([tokens, 1, 1], [128, 1, 1]);
                     k.to_host(grid, &places, &x_n, &mut x_b, t32, q32 / 2).unwrap();
                 }
                 let (ids, wts) = (ids.read().unwrap(), wts.read().unwrap());

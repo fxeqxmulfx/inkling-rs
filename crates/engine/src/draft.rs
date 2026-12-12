@@ -14,9 +14,9 @@ use ik_model::reference::Mat;
 use ik_model::{DraftHp, DraftWeights};
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part};
 
+use crate::Result;
 use crate::step::{Kernels, MMA_ROWS, gemm, mma_warps, set_words};
 use crate::weights::Sketch;
-use crate::{Result, text};
 
 /// Of Inkling-2's vocabulary, padded, a bit of each token, the `t % 8`th of byte `t / 8`: those of the 32768 the most
 /// frequent in text of the model's, of each the sum of its shares of the tokens of each source. The sources: the
@@ -67,7 +67,7 @@ fn matrix(cuda: &Cuda, parts: &[&Mat]) -> Result<Buffer<u32>> {
         return Err("the parts of a matrix of rows of more than one length".into());
     }
     let w: Vec<u32> = parts.iter().flat_map(|m| words(m)).collect();
-    cuda.upload(&w).map_err(text)
+    Ok(cuda.upload(&w)?)
 }
 
 /// A drafter's layer on the GPU.
@@ -180,7 +180,7 @@ pub struct Drafter {
 
 /// A grid of a thread for each of `n` elements of each of `tokens`, in blocks of 256, the token along y.
 fn each(n: usize, tokens: usize) -> Grid {
-    Grid { blocks: [n.div_ceil(256) as u32, tokens as u32, 1], threads: [256, 1, 1], shared: 0 }
+    Grid::of([n.div_ceil(256), tokens, 1], [256, 1, 1])
 }
 
 /// The product of tokens, as `gemv` makes it: `y = w x` of `tokens` along x, their inputs `tx` floats apart in `x` and
@@ -201,7 +201,7 @@ fn gemv<const P: usize>(
     (tokens, tx, ty): (usize, usize, usize),
     (products, zx): (usize, usize),
 ) -> Result<()> {
-    let quads = (cols / 8) as u32;
+    let quads = cols / 8;
     let xs = ((products - 1) * zx + (tokens - 1) * tx + cols) / 8;
     let r = match rows {
         8192.. => 32,
@@ -209,48 +209,28 @@ fn gemv<const P: usize>(
         _ => 2,
     };
     if !rows.is_multiple_of(r) || !cols.is_multiple_of(8) {
-        return Err(format!("a product of {rows} rows of {cols}, which `gemv` does not take"));
+        return Err(format!("a product of {rows} rows of {cols}, which `gemv` does not take").into());
     }
-    let (zx, tx, xs, r32, ty) = ((zx / 8) as u32, (tx / 8) as u32, xs as u32, rows as u32, ty as u32);
-    let (zg, gs, p, one) = ((zg / 8) as u32, (((products - 1) * zg + cols) / 8) as u32, products as u32, u32::MAX);
-    let (d, n) = (&k.dense, tokens as u32);
+    let (zx, tx, zg, gs, one) = (zx / 8, tx / 8, zg / 8, ((products - 1) * zg + cols) / 8, u32::MAX);
+    let (d, n, p) = (&k.dense, tokens, products);
     if tokens >= 3 && rows >= MMA_ROWS {
-        let blocks = [rows.div_ceil(16), tokens.div_ceil(8), products].map(|n| n as u32);
-        let grid = Grid { blocks, threads: [4, 8, mma_warps(cols) as u32], shared: 0 };
-        return match mma_warps(cols) {
+        let grid = Grid::of([rows.div_ceil(16), tokens.div_ceil(8), products], [4, 8, mma_warps(cols)]);
+        return Ok(match mma_warps(cols) {
             8 => d.gemv_mma::<8, P, 0>(
-                grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n, w,
+                grid, w, x, x, g, y, rows, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n, w,
             ),
             _ => d.gemv_mma::<16, P, 0>(
-                grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n, w,
+                grid, w, x, x, g, y, rows, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n, w,
             ),
-        }
-        .map_err(text);
+        }?);
     }
     let threads = 32 * cols.div_ceil(256).clamp(1, 16);
-    let grid = Grid {
-        blocks: [tokens as u32, (rows / r) as u32, products as u32],
-        threads: [threads as u32, 1, 1],
-        shared: 0,
-    };
-    match r {
-        32 => d.gemv::<32, P>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
-        8 => d.gemv::<8, P>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
-        _ => d.gemv::<2, P>(grid, w, x, x, g, y, r32, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
-    }
-    .map_err(text)
-}
-
-/// Rows `range` of `b`, or an error that names them.
-fn part<T: kernite_cuda::Plain>(b: &Buffer<T>, range: std::ops::Range<usize>) -> Result<Part<&Buffer<T>>> {
-    let len = b.len();
-    b.part(range.clone()).ok_or_else(|| format!("elements {range:?} of a buffer of {len}"))
-}
-
-/// Rows `range` of `b` to write, or an error that names them.
-fn part_mut<T: kernite_cuda::Plain>(b: &mut Buffer<T>, range: std::ops::Range<usize>) -> Result<Part<&mut Buffer<T>>> {
-    let len = b.len();
-    b.part_mut(range.clone()).ok_or_else(|| format!("elements {range:?} of a buffer of {len}"))
+    let grid = Grid::of([tokens, rows / r, products], [threads, 1, 1]);
+    Ok(match r {
+        32 => d.gemv::<32, P>(grid, w, x, x, g, y, rows, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
+        8 => d.gemv::<8, P>(grid, w, x, x, g, y, rows, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
+        _ => d.gemv::<2, P>(grid, w, x, x, g, y, rows, quads, eps, zx, 0, xs, 0, p, one, one, zg, gs, tx, 0, ty, n),
+    }?)
 }
 
 /// The rows of `count` positions from `pos` on of a ring of `cap` rows, as runs that do not wrap: each its first
@@ -272,12 +252,12 @@ impl Drafter {
         let (n, nh, kv, ff, rank, b) = (hp.n_embd, hp.n_head * hp.head_dim, hp.kv_dim(), hp.n_ff, hp.rank, hp.block);
         if hp.head_dim != DIM || hp.n_head != GROUP * hp.n_head_kv || !n.is_multiple_of(8) || rank % 16 != 0 || rank > n
         {
-            return Err(format!("a drafter of a shape that the GPU's kernels do not take: {hp:?}"));
+            return Err(format!("a drafter of a shape that the GPU's kernels do not take: {hp:?}").into());
         }
         if tokens.is_empty() {
             return Err("a drafter of no tokens to guess".into());
         }
-        let up = |x: &[f32]| cuda.upload(x).map_err(text);
+        let up = |x: &[f32]| cuda.upload(x);
         let layers = dw
             .layers
             .iter()
@@ -320,25 +300,21 @@ impl Drafter {
             norm: up(&dw.norm)?,
             hidden_out: matrix(cuda, &[&dw.hidden_out])?,
             hidden_out_b: up(&dw.hidden_out_b)?,
-            w1: cuda.upload(&words(&dw.w1)).map_err(text)?,
+            w1: cuda.upload(&words(&dw.w1))?,
             vocab: dw.w1.rows,
-            tokens: cuda.upload(tokens).map_err(text)?,
+            tokens: cuda.upload(tokens)?,
             count: tokens.len(),
             rnn: matrix(cuda, &[&Mat::new(3 * rank, 4 * n, rnn)])?,
             rnn_b: up(&dw.rnn_b)?,
             inv: up(&inv)?,
         };
-        let f = |len: usize| cuda.alloc::<f32>(len.max(1)).map_err(text);
+        let f = |len: usize| cuda.alloc::<f32>(len.max(1));
         let caches = hp
             .local
             .iter()
             .map(|&local| {
                 let cap = if local { hp.window + b } else { ctx + b };
-                Ok(Caches {
-                    k: cuda.alloc::<u16>(cap * kv).map_err(text)?,
-                    v: cuda.alloc::<u16>(cap * kv).map_err(text)?,
-                    cap,
-                })
+                Ok(Caches { k: cuda.alloc::<u16>(cap * kv)?, v: cuda.alloc::<u16>(cap * kv)?, cap })
             })
             .collect::<Result<Vec<_>>>()?;
         let (layers, kvh) = (hp.local.len(), hp.n_head_kv);
@@ -362,12 +338,12 @@ impl Drafter {
             hout: f(n)?,
             hidden: f(n)?,
             logits: f(tokens.len().next_multiple_of(4))?,
-            xq: cuda.alloc::<u32>(8 * n / 2).map_err(text)?,
+            xq: cuda.alloc::<u32>(8 * n / 2)?,
             xs: f(8 * 4)?,
             lo: f(8 * tokens.len().div_ceil(16))?,
             hi: f(8 * tokens.len().div_ceil(16))?,
-            keep: cuda.alloc::<u32>(tokens.len().div_ceil(16)).map_err(text)?,
-            picks: cuda.alloc::<u32>(b).map_err(text)?,
+            keep: cuda.alloc::<u32>(tokens.len().div_ceil(16))?,
+            picks: cuda.alloc::<u32>(b)?,
             sure: f(b)?,
             so_far: f(1)?,
             mixes: f((layers + 1) * PIECE * n)?,
@@ -392,52 +368,46 @@ impl Drafter {
         let mut s = self.s.borrow_mut();
         let s = &mut *s;
         let (n, kv, layers, targets) = (hp.n_embd, hp.kv_dim(), hp.local.len(), hp.targets.len());
-        let (kvh, eps, mixes, (n32, kv2)) = (hp.n_head_kv, hp.eps, layers + 1, (n as u32, 2 * kv));
+        let (kvh, eps, mixes, kv2) = (hp.n_head_kv, hp.eps, layers + 1, 2 * kv);
         if t > stride || taps.len() < targets * stride * n {
-            return Err(format!("taps of {} floats, of {t} tokens of {stride}", taps.len()));
+            return Err(format!("taps of {} floats, of {t} tokens of {stride}", taps.len()).into());
         }
         for first in (0..t).step_by(PIECE) {
             let count = PIECE.min(t - first);
             // The mixes of the piece's taps, normed, each its own: the layers' and the head's.
-            let grid =
-                Grid { blocks: [n.div_ceil(256) as u32, count as u32, mixes as u32], threads: [256, 1, 1], shared: 0 };
+            let grid = Grid::of([n.div_ceil(256), count, mixes], [256, 1, 1]);
             let at = first * n..(targets - 1) * stride * n + (first + count) * n;
-            let taps = taps.part(at.clone()).ok_or_else(|| format!("taps {at:?} of {}", taps.len()))?;
-            let (c32, t32) = (count as u32, stride as u32);
-            let out = &mut part_mut(&mut s.mixes, 0..mixes * count * n)?;
-            k.draft.fuse(grid, &taps, &w.fuse, out, n32, c32, t32, targets as u32).map_err(text)?;
+            let taps = taps.part(at.clone())?;
+            let out = &mut s.mixes.part_mut(0..mixes * count * n)?;
+            k.draft.fuse(grid, &taps, &w.fuse, out, n, count, stride, targets)?;
             for z in 0..mixes {
-                let grid = Grid { blocks: [1, 1, count as u32], threads: [1024, 1, 1], shared: 0 };
+                let grid = Grid::of([1, 1, count], [1024, 1, 1]);
                 let at = z * count * n..(z + 1) * count * n;
-                let (x, g) = (part(&s.mixes, at.clone())?, part(&w.mix_norms, z * n..(z + 1) * n)?);
-                k.dense.rms_norm(grid, &x, &g, &mut part_mut(&mut s.normed, at)?, n32, c32, n32, eps).map_err(text)?;
+                let (x, g) = (s.mixes.part(at.clone())?, w.mix_norms.part(z * n..(z + 1) * n)?);
+                k.dense.rms_norm(grid, &x, &g, &mut s.normed.part_mut(at)?, n, count, n, eps)?;
             }
             // Each layer's keys and values of its mix, into its caches at the positions' rows.
             for (l, c) in s.caches.iter_mut().enumerate() {
-                let x = part(&s.normed, l * count * n..(l + 1) * count * n)?;
-                let wl = part(&w.kv_ctx, l * kv2 * n / 2..(l + 1) * kv2 * n / 2)?;
-                let y = &mut part_mut(&mut s.kv_ctx, 0..count * kv2)?;
+                let x = s.normed.part(l * count * n..(l + 1) * count * n)?;
+                let wl = w.kv_ctx.part(l * kv2 * n / 2..(l + 1) * kv2 * n / 2)?;
+                let y = &mut s.kv_ctx.part_mut(0..count * kv2)?;
                 match count {
                     ..=8 => gemv::<0>(k, &wl, (kv2, n), &x, (&x, 0.0, 0), y, (count, n, kv2), (1, 0))?,
-                    _ => gemm(k, &wl, &x, y, (kv2, n), count).map_err(text)?,
+                    _ => gemm(k, &wl, &x, y, (kv2, n), count)?,
                 }
                 // Of more positions than its ring's rows, the last of them.
-                let kn = part(&w.k_ctx_norms, l * DIM..(l + 1) * DIM)?;
+                let kn = w.k_ctx_norms.part(l * DIM..(l + 1) * DIM)?;
                 let skip = count.saturating_sub(c.cap);
                 for (off, row, cnt) in runs(pos + first + skip, count - skip, c.cap) {
                     let off = skip + off;
-                    let x = part(&s.kv_ctx, off * kv2..count * kv2)?;
-                    let grid = Grid { blocks: [kvh as u32, cnt as u32, 1], threads: [DIM as u32, 1, 1], shared: 0 };
-                    let (p32, kvh32) = ((pos + first + off) as u32, kvh as u32);
-                    let q = &mut part_mut(&mut s.q, 0..DIM)?;
-                    for kind in 1..3u32 {
-                        let at = (kind - 1) * kvh32;
-                        k.draft
-                            .rows(
-                                grid, &x, &kn, &kn, &w.inv, q, &mut c.k, &mut c.v, kv2 as u32, cnt as u32, kind, at, 0,
-                                kvh32, p32, row as u32, eps,
-                            )
-                            .map_err(text)?;
+                    let x = s.kv_ctx.part(off * kv2..count * kv2)?;
+                    let grid = Grid::of([kvh, cnt, 1], [DIM, 1, 1]);
+                    let q = &mut s.q.part_mut(0..DIM)?;
+                    for kind in 1..3 {
+                        let (at, p) = ((kind - 1) * kvh, pos + first + off);
+                        k.draft.rows(
+                            grid, &x, &kn, &kn, &w.inv, q, &mut c.k, &mut c.v, kv2, cnt, kind, at, 0, kvh, p, row, eps,
+                        )?;
                     }
                 }
             }
@@ -476,31 +446,29 @@ impl Drafter {
         let mut s = self.s.borrow_mut();
         let s = &mut *s;
         let (n, nh, kv, ff, rank, b) = (hp.n_embd, hp.n_head * hp.head_dim, hp.kv_dim(), hp.n_ff, hp.rank, hp.block);
-        let (kvh, heps, n32, b32) = (hp.n_head_kv, hp.eps, n as u32, b as u32);
+        let (kvh, heps) = (hp.n_head_kv, hp.eps);
         let qkv = nh + 2 * kv;
         if guesses == 0 || guesses >= b {
-            return Err(format!("{guesses} guesses of a block of {b}"));
+            return Err(format!("{guesses} guesses of a block of {b}").into());
         }
-        set_words(k, &mut part_mut(&mut s.picks, 0..1)?, 1, &[[0, anchor]]).map_err(text)?;
+        set_words(k, &mut s.picks.part_mut(0..1)?, 1, &[[0, anchor]])?;
         // The block's rows: the token's first state, and the mask.
-        let one = Grid { blocks: [1, 1, 1], threads: [1024, 1, 1], shared: 0 };
-        k.dense.rms_norm(one, embedded, tok_norm, &mut part_mut(&mut s.x, 0..n)?, n32, 1, n32, eps).map_err(text)?;
-        cuda.copy(&mut part_mut(&mut s.x, n..b * n)?, &w.mask).map_err(text)?;
+        let one = Grid::of([1, 1, 1], [1024, 1, 1]);
+        k.dense.rms_norm(one, embedded, tok_norm, &mut s.x.part_mut(0..n)?, n, 1, n, eps)?;
+        cuda.copy(&mut s.x.part_mut(n..b * n)?, &w.mask)?;
         for (l, (lw, c)) in w.layers.iter().zip(&mut s.caches).enumerate() {
             // q, k and v of the rows normed; q and k normed by head and turned, k and v into the caches.
             gemv::<1>(k, &lw.qkv, (qkv, n), &s.x, (&lw.attn_norm, heps, 0), &mut s.qkv, (b, n, qkv), (1, 0))?;
             for (off, row, cnt) in runs(pos, b, c.cap) {
-                let x = part(&s.qkv, off * qkv..b * qkv)?;
-                let q = &mut part_mut(&mut s.q, off * nh..b * nh)?;
-                let (heads, kvh32, p32) = ((nh / DIM) as u32, kvh as u32, (pos + off) as u32);
-                for (kind, at, count) in [(0, 0, heads), (1, heads, kvh32), (2, heads + kvh32, kvh32)] {
-                    let grid = Grid { blocks: [count, cnt as u32, 1], threads: [DIM as u32, 1, 1], shared: 0 };
-                    k.draft
-                        .rows(
-                            grid, &x, &lw.q_norm, &lw.k_norm, &w.inv, q, &mut c.k, &mut c.v, qkv as u32, cnt as u32,
-                            kind, at, heads, kvh32, p32, row as u32, heps,
-                        )
-                        .map_err(text)?;
+                let x = s.qkv.part(off * qkv..b * qkv)?;
+                let q = &mut s.q.part_mut(off * nh..b * nh)?;
+                let (heads, p) = (nh / DIM, pos + off);
+                for (kind, at, count) in [(0, 0, heads), (1, heads, kvh), (2, heads + kvh, kvh)] {
+                    let grid = Grid::of([count, cnt, 1], [DIM, 1, 1]);
+                    let (qn, kn) = (&lw.q_norm, &lw.k_norm);
+                    k.draft.rows(
+                        grid, &x, qn, kn, &w.inv, q, &mut c.k, &mut c.v, qkv, cnt, kind, at, heads, kvh, p, row, heps,
+                    )?;
                 }
             }
             // The attention of the rows over the context's keys before them, of the window on a local layer, and
@@ -510,49 +478,55 @@ impl Drafter {
             let per = count.div_ceil(CHUNKS).next_multiple_of(32);
             let mut chunks = 0;
             for (_, row, cnt) in runs(from, count, c.cap) {
-                let grid = Grid { blocks: [kvh as u32, cnt.div_ceil(per) as u32, 1], threads: [32, b32, 1], shared: 0 };
+                let grid = Grid::of([kvh, cnt.div_ceil(per), 1], [32, b, 1]);
                 let [a0, a1, a2] = &mut s.acc;
                 let scale = 1.0 / (DIM as f32).sqrt();
-                k.draft
-                    .attend(
-                        grid, &s.q, &c.k, &c.v, a0, a1, a2, &mut s.ms, &mut s.ls, kvh as u32, b32, row as u32,
-                        cnt as u32, per as u32, chunks, scale,
-                    )
-                    .map_err(text)?;
-                chunks += cnt.div_ceil(per) as u32;
+                k.draft.attend(
+                    grid, &s.q, &c.k, &c.v, a0, a1, a2, &mut s.ms, &mut s.ls, kvh, b, row, cnt, per, chunks, scale,
+                )?;
+                chunks += cnt.div_ceil(per);
             }
-            let grid = Grid { blocks: [kvh as u32, b32, GROUP as u32], threads: [DIM as u32, 1, 1], shared: 0 };
+            let grid = Grid::of([kvh, b, GROUP], [DIM, 1, 1]);
             let [a0, a1, a2] = &s.acc;
-            k.draft.merge(grid, a0, a1, a2, &s.ms, &s.ls, &mut s.att, kvh as u32, b32, chunks).map_err(text)?;
+            k.draft.merge(grid, a0, a1, a2, &s.ms, &s.ls, &mut s.att, kvh, b, chunks)?;
             gemv::<0>(k, &lw.wo, (n, nh), &s.att, (&s.att, 0.0, 0), &mut s.o, (b, nh, n), (1, 0))?;
-            k.draft.add(each(b * n, 1), &mut s.x, &s.o, (b * n) as u32).map_err(text)?;
+            k.draft.add(each(b * n, 1), &mut s.x, &s.o, b * n)?;
             // The SwiGLU of the rows normed.
             gemv::<1>(k, &lw.gu, (2 * ff, n), &s.x, (&lw.ffn_norm, heps, 0), &mut s.gu, (b, n, 2 * ff), (1, 0))?;
-            k.draft.swiglu(each(ff, b), &s.gu, &mut s.act, ff as u32, b32).map_err(text)?;
+            k.draft.swiglu(each(ff, b), &s.gu, &mut s.act, ff, b)?;
             gemv::<0>(k, &lw.down, (n, ff), &s.act, (&s.act, 0.0, 0), &mut s.o, (b, ff, n), (1, 0))?;
-            k.draft.add(each(b * n, 1), &mut s.x, &s.o, (b * n) as u32).map_err(text)?;
+            k.draft.add(each(b * n, 1), &mut s.x, &s.o, b * n)?;
         }
-        let grid = Grid { blocks: [1, 1, b32], threads: [1024, 1, 1], shared: 0 };
-        k.dense.rms_norm(grid, &s.x, &w.norm, &mut s.states, n32, b32, n32, heps).map_err(text)?;
+        let grid = Grid::of([1, 1, b], [1024, 1, 1]);
+        k.dense.rms_norm(grid, &s.x, &w.norm, &mut s.states, n, b, n, heps)?;
         // The head, a guess after another, of the mix of the last position committed.
-        s.state.zero().map_err(text)?;
+        s.state.zero()?;
         // Of a position that the last piece committed does not hold, as after the sequence went back, and of none, 0.
         let mix = match pos.checked_sub(1) {
             Some(last) if last >= s.base && last - s.base < s.pieced => (hp.local.len() * s.pieced + last - s.base) * n,
             _ => {
                 let at = (hp.local.len() + 1) * PIECE * n;
-                part_mut(&mut s.normed, at..at + n)?.write(&vec![0.0; n]).map_err(text)?;
+                s.normed.part_mut(at..at + n)?.write(&vec![0.0; n])?;
                 at
             }
         };
-        let (rank32, half) = (rank as u32, (rank / 2) as u32);
+        let half = rank / 2;
         for guess in 1..=guesses {
-            let grid = Grid { blocks: [n.div_ceil(256) as u32, 4, 1], threads: [256, 1, 1], shared: 0 };
-            let (g32, vocab) = (guess as u32, w.vocab as u32);
-            let mix = part(&s.normed, mix..mix + n)?;
-            k.draft
-                .markov_in(grid, &s.state, &w.w1, &s.picks, &s.states, &mix, &mut s.input, g32, vocab, half, n32)
-                .map_err(text)?;
+            let grid = Grid::of([n.div_ceil(256), 4, 1], [256, 1, 1]);
+            let mix = s.normed.part(mix..mix + n)?;
+            k.draft.markov_in(
+                grid,
+                &s.state,
+                &w.w1,
+                &s.picks,
+                &s.states,
+                &mix,
+                &mut s.input,
+                guess,
+                w.vocab,
+                half,
+                n,
+            )?;
             gemv::<0>(
                 k,
                 &w.rnn,
@@ -563,58 +537,56 @@ impl Drafter {
                 (1, 0, 3 * rank),
                 (1, 0),
             )?;
-            k.draft.markov(each(rank, 1), &s.raw, &w.rnn_b, &mut s.state, &mut s.latent, rank32).map_err(text)?;
+            k.draft.markov(each(rank, 1), &s.raw, &w.rnn_b, &mut s.state, &mut s.latent, rank)?;
             gemv::<0>(k, &w.hidden_out, (n, rank), &s.latent, (&s.latent, 0.0, 0), &mut s.hout, (1, 0, n), (1, 0))?;
-            k.draft.hidden(each(n, 1), &s.states, &s.hout, &w.hidden_out_b, &mut s.hidden, g32, n32).map_err(text)?;
-            let (count, rows, quads) = (w.count as u32, head_rows as u32, (n / 8) as u32);
-            let grid = Grid { blocks: [w.count.div_ceil(8) as u32, 1, 1], threads: [32, 8, 1], shared: 0 };
+            k.draft.hidden(each(n, 1), &s.states, &s.hout, &w.hidden_out_b, &mut s.hidden, guess, n)?;
+            let (count, quads) = (w.count, n / 8);
+            let grid = Grid::of([w.count.div_ceil(8), 1, 1], [32, 8, 1]);
             // Of the first guess, whatever the drafter's last guesses left.
             let least = if guess == 1 { f32::NEG_INFINITY } else { least };
             let mut tiles = 0;
             if let Some((sketch, cap)) = screen {
-                tiles = w.count.div_ceil(16) as u32;
-                let one = Grid { blocks: [1, 1, 1], threads: [quads.next_multiple_of(32), 1, 1], shared: 0 };
-                k.dense.sketch_input(one, &s.hidden, &s.hidden, &mut s.xq, &mut s.xs, quads, 0.0, 0).map_err(text)?;
-                let block = Grid { blocks: [tiles, 1, 1], threads: [4, 8, 9], shared: 0 };
-                let (codes, supers) = (&sketch.codes, (n / 128) as u32);
+                tiles = w.count.div_ceil(16);
+                let one = Grid::of([1, 1, 1], [quads.next_multiple_of(32), 1, 1]);
+                k.dense.sketch_input(one, &s.hidden, &s.hidden, &mut s.xq, &mut s.xs, quads, 0.0, 0)?;
+                let block = Grid::of([tiles, 1, 1], [4, 8, 9]);
+                let (codes, supers) = (&sketch.codes, n / 128);
                 let bounds = (&mut s.lo, &mut s.hi);
-                k.dense
-                    .screen::<1>(
-                        block,
-                        codes,
-                        &sketch.s,
-                        &sketch.e,
-                        &s.xq,
-                        &s.xs,
-                        bounds.0,
-                        bounds.1,
-                        count,
-                        count,
-                        supers,
-                        supers / 9,
-                        tiles,
-                        1,
-                        &mut s.logits,
-                        &s.so_far,
-                        least,
-                    )
-                    .map_err(text)?;
-                let one = Grid { blocks: [1, 1, 1], threads: [1024, 1, 1], shared: 0 };
-                k.dense.limit(one, &s.lo, &s.hi, &s.xs, &mut s.keep, tiles, 1, cap).map_err(text)?;
+                k.dense.screen::<1>(
+                    block,
+                    codes,
+                    &sketch.s,
+                    &sketch.e,
+                    &s.xq,
+                    &s.xs,
+                    bounds.0,
+                    bounds.1,
+                    count,
+                    count,
+                    supers,
+                    supers / 9,
+                    tiles,
+                    1,
+                    &mut s.logits,
+                    &s.so_far,
+                    least,
+                )?;
+                let one = Grid::of([1, 1, 1], [1024, 1, 1]);
+                k.dense.limit(one, &s.lo, &s.hi, &s.xs, &mut s.keep, tiles, 1, cap)?;
             }
             let logits = &mut s.logits;
-            k.draft
-                .head(grid, head, &w.tokens, &s.hidden, logits, &s.so_far, least, count, rows, quads, &s.keep, tiles)
-                .map_err(text)?;
-            let best = &mut part_mut(&mut s.picks, guess..guess + 1)?;
-            k.dense.argmax(one, &s.logits, w.count.div_ceil(4) as u32, count, best).map_err(text)?;
-            let quads = w.count.div_ceil(4) as u32;
-            k.draft.sure(one, &s.logits, &s.picks, &mut s.sure, &mut s.so_far, quads, count, g32).map_err(text)?;
-            let single = Grid { blocks: [1, 1, 1], threads: [1, 1, 1], shared: 0 };
-            k.draft.pick(single, &w.tokens, &mut s.picks, count, g32).map_err(text)?;
+            k.draft.head(
+                grid, head, &w.tokens, &s.hidden, logits, &s.so_far, least, count, head_rows, quads, &s.keep, tiles,
+            )?;
+            let best = &mut s.picks.part_mut(guess..guess + 1)?;
+            k.dense.argmax(one, &s.logits, w.count.div_ceil(4), count, best)?;
+            let quads = w.count.div_ceil(4);
+            k.draft.sure(one, &s.logits, &s.picks, &mut s.sure, &mut s.so_far, quads, count, guess)?;
+            let single = Grid::of([1, 1, 1], [1, 1, 1]);
+            k.draft.pick(single, &w.tokens, &mut s.picks, count, guess)?;
         }
-        cuda.copy(out, &part(&s.picks, 1..1 + guesses)?).map_err(text)?;
-        cuda.copy(sure, &part(&s.sure, 1..1 + guesses)?).map_err(text)?;
+        cuda.copy(out, &s.picks.part(1..1 + guesses)?)?;
+        cuda.copy(sure, &s.sure.part(1..1 + guesses)?)?;
         Ok(())
     }
 }
@@ -779,8 +751,7 @@ mod tests {
             cuda.alloc::<f32>(8 * tiles).unwrap(),
             cuda.alloc::<u32>(tiles).unwrap(),
         );
-        let (c32, q32, t32, v32) = (count as u32, quads as u32, tiles as u32, vocab as u32);
-        let heads = Grid { blocks: [count.div_ceil(8) as u32, 1, 1], threads: [32, 8, 1], shared: 0 };
+        let heads = Grid::of([count.div_ceil(8), 1, 1], [32, 8, 1]);
         let first = |y: &[f32]| (0..count).fold(0, |b, i| if y[i] > y[b] { i } else { b });
         for (case, sure) in [(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0), (0, 0.25)] {
             // A random input, one near a row's, one near both alike's, and 0s, each as a drafter's state is, not normed.
@@ -793,10 +764,12 @@ mod tests {
             let (x, so_far) = (cuda.upload(&x).unwrap(), cuda.upload(&[sure]).unwrap());
             let (mut whole, mut y) =
                 (cuda.upload(&vec![-7.0f32; count]).unwrap(), cuda.upload(&vec![-7.0f32; count]).unwrap());
-            k.draft.head(heads, &head_gpu, &tokens_gpu, &x, &mut whole, &so_far, 0.5, c32, v32, q32, &keep, 0).unwrap();
-            let one = Grid { blocks: [1, 1, 1], threads: [q32.next_multiple_of(32), 1, 1], shared: 0 };
-            k.dense.sketch_input(one, &x, &x, &mut xq, &mut xs, q32, 0.0, 0).unwrap();
-            let block = Grid { blocks: [t32, 1, 1], threads: [4, 8, 9], shared: 0 };
+            k.draft
+                .head(heads, &head_gpu, &tokens_gpu, &x, &mut whole, &so_far, 0.5, count, vocab, quads, &keep, 0)
+                .unwrap();
+            let one = Grid::of([1, 1, 1], [quads.next_multiple_of(32), 1, 1]);
+            k.dense.sketch_input(one, &x, &x, &mut xq, &mut xs, quads, 0.0, 0).unwrap();
+            let block = Grid::of([tiles, 1, 1], [4, 8, 9]);
             let supers = (n / 128) as u32;
             let sk = (&sketch.codes, &sketch.s, &sketch.e);
             k.dense
@@ -809,22 +782,24 @@ mod tests {
                     &xs,
                     &mut lo,
                     &mut hi,
-                    c32,
-                    c32,
+                    count,
+                    count,
                     supers,
                     supers / 9,
-                    t32,
+                    tiles,
                     1,
                     &mut y,
                     &so_far,
                     0.5,
                 )
                 .unwrap();
-            let one = Grid { blocks: [1, 1, 1], threads: [1024, 1, 1], shared: 0 };
+            let one = Grid::of([1, 1, 1], [1024, 1, 1]);
             if sure >= 0.5 {
-                k.dense.limit(one, &lo, &hi, &xs, &mut keep, t32, 1, cap).unwrap();
+                k.dense.limit(one, &lo, &hi, &xs, &mut keep, tiles, 1, cap).unwrap();
             }
-            k.draft.head(heads, &head_gpu, &tokens_gpu, &x, &mut y, &so_far, 0.5, c32, v32, q32, &keep, t32).unwrap();
+            k.draft
+                .head(heads, &head_gpu, &tokens_gpu, &x, &mut y, &so_far, 0.5, count, vocab, quads, &keep, tiles)
+                .unwrap();
             let (whole, y, kept) = (whole.read().unwrap(), y.read().unwrap(), keep.read().unwrap());
             if sure < 0.5 {
                 assert!(whole.iter().chain(&y).all(|&v| v == -7.0), "logits of a drafter not sure enough");
