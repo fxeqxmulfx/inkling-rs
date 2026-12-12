@@ -521,8 +521,12 @@ impl Drop for Scratch {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use ik_model::Decoder;
     use ik_model::checkpoint::Checkpoint;
+    use ik_model::decoder::Cancelled;
     use ik_model::reference::{Model, Run, situ};
     use ik_model::sampler::argmax;
 
@@ -1024,6 +1028,39 @@ mod tests {
         let steps = [600, 100, 300].map(|len| engine.long(len).unwrap());
         assert_eq!(steps, [512, 64, 304], "the most tokens of a step");
         let got = script(&mut engine);
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            let (worst, most) = apart(got, want);
+            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
+        }
+    }
+
+    /// A feed whose flag is set stops at the end of the step it is in, with [`Cancelled`], and the sequence keeps the
+    /// tokens of its steps: of a long prompt, a step of more tokens than a batch, whose memory goes back to the cache
+    /// of experts. The prompt fed again goes on from them, and its logits are the reference's, as close as [`PROMPT`]
+    /// says, and those of a token decoded after it. It runs where a GPU is.
+    #[test]
+    fn a_cancelled_feed_keeps_the_tokens_of_its_steps_and_the_prompt_goes_on_from_them() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(5);
+        let dir = Scratch::new("cancel");
+        s.write(&dir.0).unwrap();
+        let tokens: Vec<u32> = (0..600).map(|i| (i * 11 % 50) as u32).collect();
+        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 1024);
+        let want = [reference.feed(&tokens, &mut |_, _| {}).unwrap().0, reference.decode(7).unwrap()];
+        let options = Options { ctx: 1024, nodes: Some(2), batch: Some(64), long: Some(512), ..Options::default() };
+        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        engine.cancel_on(Some(cancel.clone()));
+        let stopped = engine.feed(&tokens, &mut |_, _| cancel.store(true, Ordering::Relaxed));
+        assert!(stopped.is_err_and(|e| e.is::<Cancelled>()), "the feed stops with `Cancelled`");
+        assert_eq!(engine.tokens(), &tokens[..512], "the tokens of the first step");
+        cancel.store(false, Ordering::Relaxed);
+        let (logits, reused) = engine.feed(&tokens, &mut |_, _| {}).unwrap();
+        assert_eq!(reused, 512, "the prompt goes on from the tokens of the first step");
+        let got = [logits, engine.decode(7).unwrap()];
         for (k, (got, want)) in got.iter().zip(&want).enumerate() {
             let (worst, most) = apart(got, want);
             assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");

@@ -1,7 +1,10 @@
 //! What a server needs of an engine: a sequence of tokens that each token fed joins, which gives the logits of the
 //! token after, and goes back to the end of the last prompt, or to a checkpoint.
 
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::sampler::argmax;
 
@@ -14,6 +17,19 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 /// The tokens of a branch that a decoder comes back from to its checkpoint, at most: the server's progress notes'. A
 /// decoder keeps as many rows past each sliding window, which a small GPU has little room for.
 pub const BRANCH: usize = 256;
+
+/// The error of a feed that stopped as its flag was set, as [`Decoder::cancel_on`] says: the sequence keeps what was
+/// fed, for the next prompt.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 /// A model's sequence of tokens.
 pub trait Decoder {
@@ -64,6 +80,13 @@ pub trait Decoder {
     fn picture(&mut self, bytes: &[u8]) -> Result<Range<u32>> {
         let _ = bytes;
         Err("this model takes no pictures".into())
+    }
+
+    /// From now on, a [`feed`](Decoder::feed) or an [`extend`](Decoder::extend) stops after the step in which `cancel`
+    /// is set, with [`Cancelled`]: the sequence keeps the tokens fed, which a prompt that goes on from them reuses. A
+    /// decoder that cannot stop between its steps feeds all.
+    fn cancel_on(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        let _ = cancel;
     }
 }
 

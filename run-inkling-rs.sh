@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Run the Inkling-2-Mini engine (OpenAI-compatible server) on the checkpoint as Thinking Machines publish it.
 #
-# Usage:  ./run-inkling-rs.sh [extra args...]
+# Usage:  ./run-inkling-rs.sh [extra args...]   (an extra flag takes precedence over the default below)
 # Env:    MODEL (~/models/thinkingmachines/Inkling-2-Mini: the safetensors checkpoint, tools/fetch-safetensors.sh)
 #         CTX (131072)  PORT (8080)  HOST (127.0.0.1)
+#         RESERVE (40960)  compaction reserve: compaction starts at CTX - RESERVE tokens (90112 by default)
 #         GPU  the GPUs the kernels are built for: blackwell (sm_120 and sm_121) or ampere (sm_80 to sm_90, which
 #              take Ampere's kernels); by the first GPU's compute capability where it is not set
 #         MEM_MAX (28G)  the server's memory limit: it runs in a systemd scope of its own with this MemoryMax and no
@@ -11,6 +12,7 @@
 #                        The experts take 14.6 GiB, and where the GPU's memory does not hold the caches of K and V of
 #                        CTX, the NUMA nodes hold them, 32 KiB a position: 4 GiB of 131072. MEM_MAX= runs it without a
 #                        limit.
+# Defaults: sampling as the checkpoint's generation_config.json (temperature 1.0, no other sampler), not llama-server's.
 # Endpoints: /v1/chat/completions (stream, reasoning_content, tools), /v1/completions, /v1/models, /props, /health;
 #            the chat UI in a browser at http://HOST:PORT/
 set -euo pipefail
@@ -49,4 +51,9 @@ if [[ -n $MEM_MAX ]]; then
     echo "no systemd user manager: running without the $MEM_MAX memory limit" >&2
   fi
 fi
-exec "${CAP[@]}" "$BIN" "$MODEL" --host "${HOST:-127.0.0.1}" --port "${PORT:-8080}" --ctx "${CTX:-131072}" "${UI_ARGS[@]}" "$@"
+CTX="${CTX:-131072}"
+RESERVE="${RESERVE:-40960}"
+echo "context $CTX, compaction at $((CTX - RESERVE)) tokens" >&2
+# the server takes a flag's first occurrence: the extra args come first
+exec "${CAP[@]}" "$BIN" "$MODEL" "$@" --host "${HOST:-127.0.0.1}" --port "${PORT:-8080}" --ctx "$CTX" "${UI_ARGS[@]}" \
+  --compact-reserve "$RESERVE" --temp 1.0 --top-k 0 --top-p 1.0 --min-p 0

@@ -5,13 +5,14 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use ik_cpu::Matrix;
 use ik_model::checkpoint::Checkpoint;
 use ik_model::config::Hp;
-use ik_model::decoder::{Decoder, Result, Reuse};
+use ik_model::decoder::{Cancelled, Decoder, Result, Reuse};
 use ik_model::vision::{Picture, Pictures, VisionHp, VisionWeights};
 use ik_model::{DraftHp, DraftWeights};
 use kernite_cuda::Cuda;
@@ -115,6 +116,9 @@ pub struct Engine {
     ctx: usize,
     /// Where what is saved was saved, as [`Saved`] numbers them: the end of the last prompt, and the checkpoint.
     saved: [Option<usize>; 2],
+    /// Set while a client's job runs: a feed stops after the step in which it turns true, as
+    /// [`Decoder::cancel_on`] says.
+    cancel: Option<Arc<AtomicBool>>,
     /// The tokens since the cache of experts last took the most used, and how many times it has.
     since: usize,
     rounds: usize,
@@ -556,6 +560,7 @@ impl Engine {
             tokens,
             ctx,
             saved,
+            cancel: None,
             since,
             rounds,
             decoded: 0,
@@ -992,20 +997,28 @@ impl Decoder for Engine {
         self.rebatch(batch)?;
         // The caches take the tokens' positions at once: of 8192 tokens in 4 steps, 1% faster than as the steps came.
         self.grow((self.tokens.len() + tokens.len()).min(self.ctx))?;
-        let mut stepped = Ok(());
+        let (mut stepped, mut fed) = (Ok(()), 0);
         for (k, step) in tokens.chunks(batch).enumerate() {
             let last = (k + 1) * batch >= tokens.len();
             stepped = self.step(step, if last { Want::Logits } else { Want::Nothing }, false, false);
             if stepped.is_err() {
                 break;
             }
+            fed += step.len();
             progress(self.tokens.len());
+            // A client that left stops the feed at a step's end: the caches keep the tokens fed.
+            if !last && self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
         }
         let back = if batch == now { Ok(()) } else { self.rebatch(self.batch) };
         stepped.and(back)?;
         // The cache takes as many experts as it would have after the steps of a batch's tokens.
         if batch > self.batch {
-            self.swap(SWAPS * tokens.len().div_ceil(self.batch).saturating_sub(tokens.len().div_ceil(batch)))?;
+            self.swap(SWAPS * fed.div_ceil(self.batch).saturating_sub(fed.div_ceil(batch)))?;
+        }
+        if fed < tokens.len() {
+            return Err(Cancelled.into());
         }
         if tokens.is_empty() {
             return Ok(vec![]);
@@ -1016,6 +1029,10 @@ impl Decoder for Engine {
 
     fn snapshot_pos(&self) -> Option<usize> {
         self.saved[0]
+    }
+
+    fn cancel_on(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        self.cancel = cancel;
     }
 
     fn rollback(&mut self, _upcoming: usize) -> Result<usize> {

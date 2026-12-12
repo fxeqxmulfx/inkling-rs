@@ -203,11 +203,11 @@ impl Sequences {
         }
     }
 
-    /// The longest prefix of the messages (prefix hashes `h`, roles `roles`) that a sequence stands for, if only
-    /// messages other than the user's follow it (within one turn): its length and the sequence.
-    pub fn find(&self, h: &[u64], roles: &[&str]) -> Option<(usize, &Sequence)> {
-        let first = roles.iter().rposition(|r| *r == "user").map_or(0, |u| u + 1);
-        (first.max(1)..h.len()).rev().find_map(|k| self.0.iter().rev().find(|e| e.hash == h[k]).map(|e| (k, e)))
+    /// The longest prefix of the messages (prefix hashes `h`) that a sequence stands for: its length and the sequence.
+    /// The messages after it may be tool results of the same turn, or a new user message (a new turn after the reply):
+    /// either way the sequence is the cache to the token, which a new rendering of the history need not reproduce.
+    pub fn find(&self, h: &[u64]) -> Option<(usize, &Sequence)> {
+        (1..h.len()).rev().find_map(|k| self.0.iter().rev().find(|e| e.hash == h[k]).map(|e| (k, e)))
     }
 }
 
@@ -788,8 +788,7 @@ mod tests {
         let mut tokens: Vec<u32> = vec![1, 2, 3];
         for call in 0..3 {
             let h = prefix_hashes(seed, &history);
-            let roles: Vec<&str> = history.iter().map(|m| m["role"].as_str().unwrap()).collect();
-            let found = seqs.find(&h, &roles).map(|(k, s)| (k, s.tokens.clone(), s.turn));
+            let found = seqs.find(&h).map(|(k, s)| (k, s.tokens.clone(), s.turn));
             if call > 0 {
                 assert_eq!(found, Some((history.len() - 1, tokens.clone(), 3)), "call {call}");
             } else {
@@ -809,14 +808,16 @@ mod tests {
             history.push(back);
             history.push(json!({"role": "tool", "tool_call_id": tool_call_id(&id, 0), "content": "{\"ok\":true}"}));
         }
-        // a new user message after the reply: a new turn, rendered as before
+        // a new user message after the last reply and its tool result: the last reply's sequence, the rest rendered
         history.push(json!({"role": "user", "content": "Next problem"}));
         let h = prefix_hashes(seed, &history);
-        let roles: Vec<&str> = history.iter().map(|m| m["role"].as_str().unwrap()).collect();
-        assert!(seqs.find(&h, &roles).is_none());
+        assert_eq!(seqs.find(&h).map(|(k, s)| (k, s.tokens.clone())), Some((history.len() - 2, tokens.clone())));
+        // an edited earlier message: no sequence stands for the history any more
+        history[1] = json!({"role": "user", "content": "Problem, edited"});
+        assert!(seqs.find(&prefix_hashes(seed, &history)).is_none());
         // other tools or effort: another rendering, no match
         let h = prefix_hashes(render_seed(None, Some(&json!("max"))), &history[..history.len() - 1]);
-        assert!(seqs.find(&h, &roles[..roles.len() - 1]).is_none());
+        assert!(seqs.find(&h).is_none());
     }
 
     #[test]

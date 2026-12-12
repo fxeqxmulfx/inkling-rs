@@ -28,8 +28,7 @@ the README gave; its own are to be measured.
   and where the GPU's memory does not hold the caches of K and V of `--ctx`, 32 KiB of each position: 4 GiB of
   131072.
 - Rust through rustup: `rust-toolchain.toml` pins 1.100.0, which kernite needs.
-- kernite as its `sm120` branch has it, which is not published yet: `[workspace.dependencies]` in `Cargo.toml` points at
-  a checkout of it, which the build needs at that path, or at the one written there instead.
+- kernite 0.10.0, from crates.io, which cargo fetches with the other dependencies.
 - The checkpoint [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): the
   safetensors weights (BF16 and F32 dense tensors, ModelOpt NVFP4 experts in layers 0-19, MXFP8 experts in 20-23),
   `config.json`, `tokenizer.json` and `chat_template.jinja`. The engine reads the tensors as the files store them;
@@ -44,11 +43,13 @@ tools/fetch-ui.sh           # llama.cpp's chat UI, into ./ui (optional)
 ```
 
 Open http://127.0.0.1:8080 to chat. `run-inkling-rs.sh` reads `MODEL` (the checkpoint's directory), `CTX` (131072),
-`PORT`, `HOST`, `GPU` (`blackwell`, or `ampere`: the GPUs the build is for, by the GPU's compute capability where it
-is not set) and `MEM_MAX` (28G). The server runs in a
-systemd scope of its own, with that memory limit and no swap. If memory runs out, the server stops, not the terminal it
-was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the limit off. The script passes its arguments
-on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below).
+`PORT`, `HOST`, `RESERVE` (40960: compaction starts at `CTX - RESERVE`, 90112 tokens), `GPU` (`blackwell`, or
+`ampere`: the GPUs the build is for, by the GPU's compute capability where it is not set) and `MEM_MAX` (28G). It
+samples as the checkpoint's `generation_config.json` says (temperature 1.0, no other sampler), not with the server's
+llama-server defaults. The server runs in a systemd scope of its own, with that memory limit and no swap. If memory runs
+out, the server stops, not the terminal it was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the
+limit off. The script passes its arguments on to the server, ahead of its own defaults (the first occurrence of a flag
+counts): `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below), `--top-k 40` overrides its sampling.
 
 The server's engine flags: `--ctx N` the longest sequence (16384), or the longest whose caches the GPU's memory holds
 where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the machine's); `--batch N` the most tokens of
@@ -97,10 +98,10 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - Replies the server ended (stop or tool calls) are kept as the token sequence the cache holds, by a hash of the
   messages they stand for: the request's and the reply as a client sends it back (tool-call ids, content and
   arguments; the thinking, which may hold summaries, does not count). When the next request is that history plus
-  messages that are not the user's (tool results), its prompt is the kept sequence and the new messages rendered after
-  it: the cache is reused to the token (the model's own tokenization, which a new rendering of its text need not
-  give), and a compacted turn stays compacted. The latest 16 are kept. A history that matches none (other ids, an
-  edited message, a restarted server) is rendered as it is.
+  new messages (tool results, or the user's next message), its prompt is the kept sequence and the new messages
+  rendered after it: the cache is reused to the token (the model's own tokenization, which a new rendering of its text
+  need not give), and a compacted turn stays compacted. The latest 16 are kept. A history that matches none (other ids,
+  an edited message, a restarted server) is rendered as it is.
 - Tool-call ids are unique (`call_<completion>_<n>`); a tool result's name is its nearest call with that id. Tool-call
   arguments come back as they were written: JSON objects as their text, arguments that do not parse verbatim (a
   malformed call the model wrote renders back as it was, instead of failing the request).
@@ -127,7 +128,8 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   runs on when its connection drops or the page reloads. `GET /v1/stream?conv_id=ID&from=N` sends its bytes from byte N
   and follows, `DELETE /v1/stream?conv_id=ID` stops it (the UI's Stop button), `POST /v1/streams/lookup
   {"conversation_ids": [...]}` lists them; a new request in the same conversation stops the one before. Without the
-  header, a client that leaves stops its request at the next token.
+  header, a client that leaves stops its request at the next token, or during the prompt at the end of the step it is in
+  (the cache keeps the part fed, for the next request).
 - The KV cache is reused when a prompt extends the previous one. When a chat UI sends the history again, the cache is
   rolled back to the end of the last prompt.
 - `--tools` gives the chat UI's model the server tools it knows: `read_file`, `write_file`, `edit_file`,
