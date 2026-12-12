@@ -32,26 +32,27 @@ use crate::{Result, text};
 pub const ROUND: usize = 4;
 
 /// What the nodes' and the GPU's parts of a batch's experts cost, in microseconds, as the engine measures them: a group
-/// of up to 4 of an expert's tokens at the nodes, and an expert that the GPU streams, of NVFP4 and of MXFP8.
+/// of up to 4 of an expert's tokens at the nodes, and an expert that the GPU streams, each of NVFP4 and of MXFP8.
 pub struct Cost {
-    group: AtomicU32,
+    group: [AtomicU32; 2],
     expert: [AtomicU32; 2],
 }
 
 impl Cost {
-    /// What the format's expert costs the GPU, and a group the nodes.
+    /// What the format's expert costs the GPU, and its group the nodes.
     pub fn of(&self, format: Format) -> (f32, f32) {
-        let get = |a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed));
-        (get(&self.expert[usize::from(format == Mxfp8)]), get(&self.group))
+        let (get, f) = (|a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed)), usize::from(format == Mxfp8));
+        (get(&self.expert[f]), get(&self.group[f]))
     }
 
-    /// A node's call that took `seconds` for `groups` groups, of 16 at least: the cost of a group goes a quarter of the
-    /// way to what it took.
-    pub fn took(&self, groups: usize, seconds: f64) {
+    /// A node's call that took `seconds` for `groups` groups of the format's, of 16 at least: the cost of its group
+    /// goes a quarter of the way to what it took.
+    pub fn took(&self, format: Format, groups: usize, seconds: f64) {
         if groups >= 16 {
-            let was = f32::from_bits(self.group.load(Ordering::Relaxed));
+            let group = &self.group[usize::from(format == Mxfp8)];
+            let was = f32::from_bits(group.load(Ordering::Relaxed));
             let now = (seconds * 1e6 / groups as f64) as f32;
-            self.group.store((0.75 * was + 0.25 * now).to_bits(), Ordering::Relaxed);
+            group.store((0.75 * was + 0.25 * now).to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -173,7 +174,7 @@ impl Stream {
             halves: [alloc(cuda, each(0, Nvfp4, 1) / 2)?, alloc(cuda, each(1, Nvfp4, 1) / 2)?],
             bytes: [alloc(cuda, each(0, Mxfp8, 1))?, alloc(cuda, each(1, Mxfp8, 1))?],
             cost: Arc::new(Cost {
-                group: AtomicU32::new(100f32.to_bits()),
+                group: [AtomicU32::new(100f32.to_bits()), AtomicU32::new(100f32.to_bits())],
                 expert: [AtomicU32::new(0), AtomicU32::new(0)],
             }),
         })

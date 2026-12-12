@@ -2445,6 +2445,7 @@ impl Memory {
         // Each node's part of the others, which says what a group of an expert's tokens costs it.
         for (p, &(place, threads)) in cpus.iter().enumerate() {
             let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
+            let format = given.cached[ip].borrow().format;
             let (room, mut picks) = (m.rooms[p].clone(), vec![]);
             let cost = given.stream.as_ref().map(|s| s.borrow().cost.clone());
             let (xb, ids, wts) = (m.xb_host.part(..tn / 2), m.ids_host.part(..t * USED), m.wts_host.part(..t * USED));
@@ -2464,7 +2465,7 @@ impl Memory {
                 node.batch(place.grid(1, threads), xb, &picks, &mut room, out)?;
                 if let Some(cost) = &cost {
                     let groups = tokens.iter().map(|&c| c.div_ceil(4) as usize).sum();
-                    cost.took(groups, start.elapsed().as_secs_f64());
+                    cost.took(format, groups, start.elapsed().as_secs_f64());
                 }
                 Ok(())
             });
