@@ -32,12 +32,13 @@ struct Group {
 }
 
 /// Room for the work of a batch or of tokens each alone at a node, which it keeps from one to the next: the batch's
-/// picks, by expert; the tokens of each expert in groups of 4, and of 2 and 1 where fewer are left, 3 taken as 4; and
-/// of each class of groups, their inputs, `[groups][n np]`, and activations, `[groups][pairs np]`, in the layouts'
-/// order. Of tokens each alone, what [`Alone`] has.
+/// picks, by expert, and the tokens they are of, in order; the tokens of each expert in groups of 4, and of 2 and 1
+/// where fewer are left, 3 taken as 4; and of each class of groups, their inputs, `[groups][n np]`, and activations,
+/// `[groups][pairs np]`, in the layouts' order. Of tokens each alone, what [`Alone`] has.
 #[derive(Default)]
 pub struct Room {
     picks: Vec<(usize, usize, f32)>,
+    tokens: Vec<usize>,
     groups: [Vec<Group>; 3],
     inputs: [Vec<f32>; 3],
     act: [Vec<f32>; 3],
@@ -96,6 +97,10 @@ impl Room {
         self.picks.clear();
         self.picks.extend_from_slice(picks);
         self.picks.sort_unstable_by_key(|&(t, e, _)| (e, t));
+        self.tokens.clear();
+        self.tokens.extend(picks.iter().map(|p| p.0));
+        self.tokens.sort_unstable();
+        self.tokens.dedup();
         self.groups.iter_mut().for_each(Vec::clear);
         for run in self.picks.chunk_by(|a, b| a.1 == b.1) {
             for part in run.chunks(4) {
@@ -238,7 +243,7 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
         alone.group(picks, tokens);
         let Alone { by_expert, experts, most, row, tokens: of_token, act } = alone;
         let most = *most;
-        act.resize((experts.len() - 1) * most * width, 0.0);
+        let act = lined(act, (experts.len() - 1) * most * width);
         let given: Vec<usize> = (0..tokens).filter(|&t| of_token[t] < of_token[t + 1]).collect();
         let mut slot = vec![0; tokens];
         given.iter().enumerate().for_each(|(i, &t)| slot[t] = i);
@@ -285,8 +290,9 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
 
 impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
     /// The node's part of the outputs of a batch of tokens, of inputs `x` `[tokens][n]`, from the experts that `picks`
-    /// give, each a token's number, an expert's and its weight: into `out` `[tokens][n]`, of each token the sum of its
-    /// picks' weights times their down rows, of the node's pairs, times their activations, and 0 of a token of none.
+    /// give, each a token's number, an expert's and its weight: into `out` `[tokens][n]`, of each token of a pick the
+    /// sum of its picks' weights times their down rows, of the node's pairs, times their activations; the rows of the
+    /// others are left as they were, as a batch's picks at the nodes are of a few of its tokens.
     /// The node takes an expert's tokens a group at a time, in `room`. It is three launches of `grid`: of the groups'
     /// inputs, in the layouts' order; of the gate and up rows and their activations, which a thread takes 32 pairs of
     /// one group at once; and of down, which a thread takes 16 rows of, of all the groups, at once.
@@ -305,12 +311,11 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
         assert!(x.len() == tokens * n && out.len() == x.len(), "{} inputs and {} outputs of {n}", x.len(), out.len());
         assert!(picks.iter().all(|&(t, e, _)| t < tokens && e < count), "picks of {tokens} tokens and {count} experts");
         room.group(picks);
-        let Room { groups, inputs, act, .. } = room;
-        for (c, np) in CLASSES.into_iter().enumerate() {
-            inputs[c].resize(groups[c].len() * n * np, 0.0);
-            act[c].resize(groups[c].len() * width * np, 0.0);
-        }
+        let Room { tokens: picked, groups, inputs, act, .. } = room;
         let groups = &*groups;
+        let lens = |c: usize, width: usize| groups[c].len() * width * CLASSES[c];
+        let mut inputs: Vec<_> = inputs.iter_mut().enumerate().map(|(c, v)| lined(v, lens(c, n))).collect();
+        let mut act: Vec<_> = act.iter_mut().enumerate().map(|(c, v)| lined(v, lens(c, width))).collect();
         let zero = vec![0.0; n];
         let items: Vec<_> = inputs
             .iter_mut()
@@ -365,7 +370,7 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
             let mut h = [0.0; 4 * ROWS];
             for (_, mut tile) in &items {
                 let rows = tile.columns();
-                for t in tile.rows() {
+                for &t in picked.iter() {
                     tile.row_mut(t).unwrap_or_default().fill(0.0);
                 }
                 for (c, np) in CLASSES.into_iter().enumerate() {
@@ -381,6 +386,16 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
             }
         })
     }
+}
+
+/// `len` values of `room`, from a cache line on, for the kernels' `x`. Of a `Vec` as the allocator gave it, 16 bytes
+/// past a line, one of each two loads of 32 bytes of it was of two lines, and a product took 40% longer.
+fn lined(room: &mut Vec<f32>, len: usize) -> &mut [f32] {
+    if room.len() < len + LINE {
+        room.resize(len + LINE, 0.0);
+    }
+    let at = room.as_ptr().align_offset(4 * LINE).min(LINE);
+    &mut room[at..][..len]
 }
 
 /// A thread's own copy of rows `rows` of `values`, rows of `width`, one after another, in `room`, from a cache line
@@ -543,8 +558,8 @@ mod tests {
     }
 
     /// A batch's outputs, summed over the parts of the nodes that have the pairs `split`, are what the checkpoint's
-    /// matrices give each token, of each format: of groups of 4, of 3 taken as 4, of 2 and of 1, and 0 of a token of no
-    /// pick.
+    /// matrices give each token, of each format: of groups of 4, of 3 taken as 4, of 2 and of 1; and of a token of no
+    /// pick, its row is left as it was.
     #[test]
     fn a_batch_is_each_tokens_output() {
         let (n, pairs, tokens) = (128, 192, 9);
@@ -573,7 +588,11 @@ mod tests {
                     node.batch(Grid::new(1, 3), &x, &picks, &mut room, &mut out).unwrap();
                     got.iter_mut().zip(&out).for_each(|(g, o)| *g += f64::from(*o));
                 }
-                for t in 0..tokens {
+                assert!(
+                    got[8 * n..][..n].iter().all(|g| g.is_nan()),
+                    "{format:?} {split:?}: token 8's row was written"
+                );
+                for t in 0..8 {
                     let experts: Vec<_> = picks.iter().filter(|p| p.0 == t).map(|&(_, e, w)| (e, w)).collect();
                     let want = layer.output(n, pairs, &x[t * n..][..n], &experts);
                     let scale = want.iter().map(|w: &f64| w.abs()).fold(1.0, f64::max);
