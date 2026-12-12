@@ -678,7 +678,7 @@ fn grep_search(p: &Value, cwd: &Path) -> Result<String, String> {
             return true;
         }
         let t = String::from_utf8_lossy(&b);
-        if whole.as_ref().is_some_and(|w| !(dollar && t.contains('\r')) && !w.is_match(&t).unwrap_or(true)) {
+        if whole.as_ref().is_some_and(|w| !(dollar && t.contains('\r')) && !w.is_match(&*t).unwrap_or(true)) {
             return true;
         }
         for (k, line) in t.lines().enumerate() {

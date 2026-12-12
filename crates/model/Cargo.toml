@@ -6,7 +6,7 @@ license.workspace = true
 description = "Inkling-2-Mini as its checkpoint has it: the configuration, the tensors, the tokenizer, and sampling"
 
 [dependencies]
-fancy-regex = "0.14"
+fancy-regex = "0.21"
 half = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 rustix = { version = "1", features = ["fs"] }

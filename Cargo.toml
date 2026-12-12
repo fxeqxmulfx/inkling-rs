@@ -21,11 +21,10 @@ opt-level = 1
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# kernite as its branch for sm_120 and the safe kernels that the engine needs has it: not published yet.
 [workspace.dependencies]
-kernite-macros = { path = "../../../../kgen/.claude/worktrees/sm120/crates/macros" }
-kernite-cuda = { path = "../../../../kgen/.claude/worktrees/sm120/crates/cuda" }
-kernite-cpu = { path = "../../../../kgen/.claude/worktrees/sm120/crates/cpu" }
-kernite-graph = { path = "../../../../kgen/.claude/worktrees/sm120/crates/graph" }
-kernite-graph-engine = { path = "../../../../kgen/.claude/worktrees/sm120/crates/graph-engine" }
-kernite-dense = { path = "../../../../kgen/.claude/worktrees/sm120/crates/dense" }
+kernite-macros = "0.10.0"
+kernite-cuda = "0.10.0"
+kernite-cpu = "0.10.0"
+kernite-graph = "0.10.0"
+kernite-graph-engine = "0.10.0"
+kernite-dense = "0.10.0"
