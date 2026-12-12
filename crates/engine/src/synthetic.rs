@@ -529,6 +529,7 @@ mod tests {
     use ik_model::decoder::Cancelled;
     use ik_model::reference::{Model, Run, situ};
     use ik_model::sampler::argmax;
+    use ik_model::{Sampler, SamplingParams};
 
     use super::*;
     use crate::engine::{REST, SETTLE};
@@ -553,12 +554,30 @@ mod tests {
     /// tokens that the calls have taken leave them, and its checkpoint is where they were. It runs where a GPU is.
     #[test]
     fn a_drafters_cycles_decode_the_tokens_of_greedy_decoding() {
+        cycles_decode_greedily("draft", Sampler::greedy);
+    }
+
+    /// A draw of a temperature of `1e-4`, which the GPU makes, of steps and of a drafter's cycles, decodes the tokens
+    /// that greedy decoding does: the weight of each token but the most likely is below the least share, `e^-30`,
+    /// where the most likely's logit is `0.003` or more past its, as of a model of random weights, which gives none
+    /// that near. Of a cycle, the draw takes each guess that is the most likely, and of each that is not, it draws
+    /// the most likely of the others. It runs where a GPU is.
+    #[test]
+    fn a_draw_near_a_temperature_of_0_decodes_the_tokens_of_greedy_decoding_by_steps_and_by_cycles() {
+        let params =
+            SamplingParams { temperature: 1e-4, top_k: 0, top_p: 1.0, min_p: 0.0, seed: 3, ..Default::default() };
+        cycles_decode_greedily("drawn", || Sampler::new(params.clone()));
+    }
+
+    /// Greedy decoding of plain steps, and then of a `sampler`'s of plain steps and of a drafter's cycles, as
+    /// [`a_drafters_cycles_decode_the_tokens_of_greedy_decoding`] says, of a checkpoint in a scratch directory `name`d.
+    fn cycles_decode_greedily(name: &str, sampler: impl Fn() -> Sampler) {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
         let s = Synthetic::new(11);
-        let dir = Scratch::new("draft");
+        let dir = Scratch::new(name);
         s.write(&dir.0).unwrap();
         let dhp = draft_hp(&s.hp);
         s.write_draft(&dir.0, &dhp, 5).unwrap();
@@ -567,14 +586,20 @@ mod tests {
         let mut d = Engine::load(&dir.0, &plain).unwrap();
         let mut want = vec![argmax(&d.feed(&prompt, &mut |_, _| {}).unwrap().0)];
         for _ in 0..count {
-            want.push(d.decode_greedy(*want.last().unwrap()).unwrap());
+            want.push(d.decode_sampled(*want.last().unwrap(), &mut Sampler::greedy()).unwrap());
         }
+        let mut s = sampler();
+        let mut stepped = vec![argmax(&d.feed(&prompt, &mut |_, _| {}).unwrap().0)];
+        for _ in 0..count {
+            stepped.push(d.decode_sampled(*stepped.last().unwrap(), &mut s).unwrap());
+        }
+        assert_eq!(stepped, want);
         drop(d);
         let sequence = [&prompt[..], &want].concat();
         let mut d = Engine::load(&dir.0, &Options { draft: guesses, ..plain }).unwrap();
         d.unpaced();
         d.feed(&prompt, &mut |_, _| {}).unwrap();
-        let (mut got, mut cycle) = (vec![want[0]], 0);
+        let (mut got, mut cycle, mut s) = (vec![want[0]], 0, sampler());
         while got.len() <= count {
             // Of each cycle, the drafter's guesses, all the model's, or all but one; of which it checks all, or the
             // first alone, of which the drafter is sure and of the others not.
@@ -593,7 +618,7 @@ mod tests {
             if got.len() == 30 {
                 d.checkpoint().unwrap();
             }
-            got.push(d.decode_greedy(*got.last().unwrap()).unwrap());
+            got.push(d.decode_sampled(*got.last().unwrap(), &mut s).unwrap());
         }
         assert_eq!(got, want);
         assert_eq!(d.tokens(), &sequence[..prompt.len() + count]);
@@ -604,7 +629,7 @@ mod tests {
         let at = d.tokens().len() - prompt.len();
         let mut again = vec![want[at]];
         while again.len() < count - at {
-            again.push(d.decode_greedy(*again.last().unwrap()).unwrap());
+            again.push(d.decode_sampled(*again.last().unwrap(), &mut s).unwrap());
         }
         assert_eq!(again, want[at..count]);
     }
@@ -666,7 +691,7 @@ mod tests {
         d.back_to_checkpoint().unwrap();
         // The most likely token after 7 is the greatest of the logits after it.
         d.checkpoint().unwrap();
-        let best = d.decode_greedy(7).unwrap();
+        let best = d.decode_sampled(7, &mut Sampler::greedy()).unwrap();
         d.back_to_checkpoint().unwrap();
         out.push(d.decode(7).unwrap());
         assert_eq!(best, argmax(out.last().unwrap()), "the most likely token after 7");
@@ -855,12 +880,12 @@ mod tests {
             d.unpaced();
             let mut tokens = vec![argmax(&d.feed(&prompt, &mut |_, _| {}).unwrap().0)];
             while tokens.len() <= count {
-                tokens.push(d.decode_greedy(*tokens.last().unwrap()).unwrap());
+                tokens.push(d.decode_sampled(*tokens.last().unwrap(), &mut Sampler::greedy()).unwrap());
             }
             let after = [&prompt[..], &tokens[..count], &more].concat();
             tokens.push(argmax(&d.feed(&after, &mut |_, _| {}).unwrap().0));
             for _ in 0..8 {
-                tokens.push(d.decode_greedy(*tokens.last().unwrap()).unwrap());
+                tokens.push(d.decode_sampled(*tokens.last().unwrap(), &mut Sampler::greedy()).unwrap());
             }
             tokens
         };

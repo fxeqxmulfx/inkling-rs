@@ -31,5 +31,6 @@ pub mod attention;
 pub mod draft;
 pub mod experts;
 pub mod prefill;
+pub mod sample;
 pub mod vector;
 pub mod vision;

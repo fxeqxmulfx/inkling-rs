@@ -165,17 +165,17 @@ impl Noter {
     }
 }
 
-/// What the server holds of the token after the sequence: its logits, or of a greedy sampler with no tokens banned, the
-/// most likely token alone, which the engine finds without giving the host the logits.
+/// What the server holds of the token after the sequence: its logits, or where no tokens are banned, the token its
+/// sampler takes, which an engine that has the logits elsewhere than the host gives alone.
 enum Next {
     Logits(Vec<f32>),
-    Best(u32),
+    Token(u32),
 }
 
-/// The token after `token`, which joins the sequence of `eng`, as `greedy` says the server holds it.
-fn decode_next(eng: &mut dyn Decoder, token: u32, greedy: bool) -> Result<Next, Error> {
-    match greedy {
-        true => eng.decode_greedy(token).map(Next::Best),
+/// The token after `token`, which joins the sequence of `eng`, as `drawn` says the server holds it: of `sampler`.
+fn decode_next(eng: &mut dyn Decoder, token: u32, sampler: &mut Sampler, drawn: bool) -> Result<Next, Error> {
+    match drawn {
+        true => eng.decode_sampled(token, sampler).map(Next::Token),
         false => eng.decode(token).map(Next::Logits),
     }
 }
@@ -187,15 +187,15 @@ fn decode_next(eng: &mut dyn Decoder, token: u32, greedy: bool) -> Result<Next, 
 fn generate(
     eng: &mut dyn Decoder,
     tok: &Tokenizer,
-    mut logits: Vec<f32>,
+    logits: Vec<f32>,
     cap: usize,
     params: &SamplingParams,
     on: &mut dyn FnMut(&str, usize) -> bool,
 ) -> Result<Option<Vec<u32>>, Error> {
     let mut sampler = Sampler::new(SamplingParams { temperature: params.temperature.min(0.6), ..params.clone() });
     let (mut out, mut utf8, mut lines) = (vec![], Utf8Buf::default(), compact::Lines::default());
+    let mut t = sampler.sample(&logits, eng.tokens(), &[]);
     for step in 1..=cap {
-        let t = sampler.sample(&logits, eng.tokens(), &[]);
         if tok.is_control(t) || tok.eos.contains(&t) {
             break;
         }
@@ -210,7 +210,7 @@ fn generate(
         if step == cap || lines.repeats >= 4 {
             break;
         }
-        logits = eng.decode(t)?;
+        t = eng.decode_sampled(t, &mut sampler)?;
     }
     Ok(Some(out))
 }
@@ -844,7 +844,7 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
         let (mut n, mut n_think, mut closed, mut line_end) = (0, 0, false, true);
         let mut finish = "length";
         let banned: Vec<u32> = vec![];
-        let (greedy, mut next) = (sampler.is_greedy() && banned.is_empty(), Next::Logits(logits));
+        let (drawn, mut next) = (banned.is_empty(), Next::Logits(logits));
         let mut notes = Noter { cfg: job.notes.clone(), system: system_role, since: 0, wait: 0, count: 0, secs: 0.0 };
         // the reply's tool calls (name, arguments), to store the sequence by the message a client sends back
         let calls = std::cell::RefCell::new(Vec::<(String, String)>::new());
@@ -940,7 +940,7 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
             let t = match &next {
                 _ if closing => None,
                 Next::Logits(logits) => Some(sampler.sample(logits, eng.tokens(), &banned)),
-                &Next::Best(t) => Some(t),
+                &Next::Token(t) => Some(t),
             };
             // the thinking ends (closed, or the model ends it): the last note, before the end goes into the cache
             if thinking && notes.last_due() && (closing || t == end_message) {
@@ -972,7 +972,7 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
                         }
                     }
                     n += 1;
-                    next = match decode_next(&mut *eng, t, greedy) {
+                    next = match decode_next(&mut *eng, t, &mut sampler, drawn) {
                         Ok(next) => next,
                         Err(e) => {
                             let _ = job.tx.send(Event::Error(e));
@@ -1025,7 +1025,7 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
                 finish = "stop";
                 break;
             }
-            next = match decode_next(&mut *eng, t, greedy) {
+            next = match decode_next(&mut *eng, t, &mut sampler, drawn) {
                 Ok(next) => next,
                 Err(e) => {
                     let _ = job.tx.send(Event::Error(e));

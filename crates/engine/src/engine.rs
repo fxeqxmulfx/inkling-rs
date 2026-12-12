@@ -14,7 +14,7 @@ use ik_model::checkpoint::Checkpoint;
 use ik_model::config::Hp;
 use ik_model::decoder::{Cancelled, Decoder, Result, Reuse};
 use ik_model::vision::{Picture, Pictures, VisionHp, VisionWeights};
-use ik_model::{DraftHp, DraftWeights};
+use ik_model::{DraftHp, DraftWeights, Sampler};
 use kernite_cuda::Cuda;
 use kernite_graph::{CpuPlace, Gpu, Graph, QueuePlace};
 use kernite_graph_engine::{Near, Node, nodes};
@@ -857,10 +857,12 @@ impl Engine {
 
     /// A drafter's cycle of `token`, the token after the sequence, and of the guesses after it that the last cycle made
     /// where it made them after this token, of `guesses`, those that [`checked`] says of how sure the drafter is of
-    /// them: the most likely token after it, which joins the sequence with each guess that is the most likely after
-    /// the one before, up to the first that is not, and whose most likely after the calls of
-    /// [`decode_greedy`](Decoder::decode_greedy) that take them take, a token each.
-    fn cycle(&mut self, token: u32, guesses: usize) -> Result<u32> {
+    /// them: the token after it that the step `want`s, the most likely or one `sampler` draws, which joins the
+    /// sequence with each guess that is the token so after the one before, up to the first that is not, and whose
+    /// tokens after the calls of [`decode_sampled`](Decoder::decode_sampled) that take them take, a token each. A
+    /// draw takes a guess with its chance, and of one it does not take, another token with its chance of the others,
+    /// which is speculative sampling of a drafter that guesses one token: each token is drawn with its chance.
+    fn cycle(&mut self, token: u32, guesses: usize, want: Want, sampler: &mut Sampler) -> Result<u32> {
         let pos = self.tokens.len();
         let mut tokens = vec![token];
         if let Some((after, at, picks, sure)) = &self.picks
@@ -868,7 +870,8 @@ impl Engine {
         {
             tokens.extend(picks.iter().take(checked(sure)).take(self.ctx.saturating_sub(pos + 1)));
         }
-        self.step(&tokens, Want::Best, true, true)?;
+        self.drawn(&tokens, sampler)?;
+        self.step(&tokens, want, true, true)?;
         let (kept, next) = match self.memory.kept.host(&self.graph)? {
             &[kept, _, next] => (kept as usize, next),
             _ => return Err("no tokens kept".into()),
@@ -885,6 +888,22 @@ impl Engine {
         self.cycles = (self.cycles.0 + 1, self.cycles.1 + kept);
         self.ahead = best.iter().skip(1).copied().collect();
         Ok(best[0])
+    }
+
+    /// Writes what the GPU draws the token after each of `tokens` by, of `sampler`'s [`draw`](Sampler::draw), where
+    /// it makes one: the draw's scale and least share, and of each token, the next of them, its guess, and two numbers
+    /// drawn.
+    fn drawn(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<()> {
+        let Some(draw) = sampler.draw() else {
+            return Ok(());
+        };
+        self.memory.want.host_mut(&self.graph)?[1..3].copy_from_slice(&[draw.scale.to_bits(), draw.least.to_bits()]);
+        let draws = self.memory.draws.host_mut(&self.graph)?;
+        for (j, d) in draws.as_chunks_mut::<3>().0.iter_mut().take(tokens.len()).enumerate() {
+            let guess = tokens.get(j + 1).copied().unwrap_or(u32::MAX);
+            d.copy_from_slice(&[guess, sampler.uniform().to_bits(), sampler.uniform().to_bits()]);
+        }
+        Ok(())
     }
 
     /// Goes back from the tokens that the drafter's last cycle kept and that no call has taken: the sequence ends at
@@ -931,9 +950,18 @@ impl Decoder for Engine {
         self.extend(&[token], &mut |_| {})
     }
 
-    /// The GPU finds the greatest logit, and copies its index alone to the host. Of a drafter, of the tokens its
-    /// last cycle kept, the next after `token`, where it is the next of them; else a cycle of `token`'s.
-    fn decode_greedy(&mut self, token: u32) -> Result<u32> {
+    /// The GPU finds the greatest logit, or makes the sampler's draw, and copies the token alone to the host; of
+    /// another sampler, the host samples the logits. Of a drafter, of the tokens its last cycle kept, the next after
+    /// `token`, where it is the next of them; else a cycle of `token`'s.
+    fn decode_sampled(&mut self, token: u32, sampler: &mut Sampler) -> Result<u32> {
+        let want = match sampler.draw() {
+            _ if sampler.is_greedy() => Want::Best,
+            Some(_) => Want::Sample,
+            None => {
+                let logits = self.decode(token)?;
+                return Ok(sampler.sample(&logits, self.tokens(), &[]));
+            }
+        };
         if let Some((_, guesses)) = &self.graph.env().draft {
             let guesses = *guesses;
             if self.unfed > 0 && self.tokens.get(self.tokens.len() - self.unfed) == Some(&token) {
@@ -945,7 +973,7 @@ impl Decoder for Engine {
                 let pos = self.tokens.len();
                 let guessed = self.picks.as_ref().is_some_and(|(after, at, ..)| (*after, *at) == (token, pos));
                 let started = Instant::now();
-                let next = self.cycle(token, guesses)?;
+                let next = self.cycle(token, guesses, want, sampler)?;
                 let took = started.elapsed();
                 if guessed {
                     self.pace.cycled(self.cycled, (!self.wrote).then_some(took));
@@ -954,11 +982,13 @@ impl Decoder for Engine {
             }
         }
         let started = Instant::now();
-        self.step(&[token], Want::Best, true, false)?;
+        self.drawn(&[token], sampler)?;
+        self.step(&[token], want, true, false)?;
         let best = self.memory.best_host.host(&self.graph)?;
         let took = started.elapsed();
         self.pace.stepped((!self.wrote).then_some(took));
-        best.first().copied().ok_or_else(|| "no most likely token".into())
+        let vocab = self.hp.n_vocab;
+        best.first().copied().filter(|&t| (t as usize) < vocab).ok_or_else(|| "no token of the logits".into())
     }
 
     fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize)> {

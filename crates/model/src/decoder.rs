@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::sampler::argmax;
+use crate::Sampler;
 
 /// What an engine's calls give: an error of any kind, which says its words, as `?` makes it of any error.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -42,11 +42,12 @@ pub trait Decoder {
     /// The logits after `token`, which joins the sequence.
     fn decode(&mut self, token: u32) -> Result<Vec<f32>>;
 
-    /// The token most likely after `token`, which joins the sequence: of the logits that [`decode`](Decoder::decode)
-    /// gives, the index of the greatest, as [`argmax`] gives it. An engine that has the logits elsewhere than the host
-    /// finds it there, and gives the host the index alone.
-    fn decode_greedy(&mut self, token: u32) -> Result<u32> {
-        self.decode(token).map(|logits| argmax(&logits))
+    /// The token after `token`, which joins the sequence, as `sampler` samples it of the logits that
+    /// [`decode`](Decoder::decode) gives. An engine that has the logits elsewhere than the host finds the most likely
+    /// there, or makes the sampler's [`draw`](Sampler::draw), and gives the host the token alone.
+    fn decode_sampled(&mut self, token: u32, sampler: &mut Sampler) -> Result<u32> {
+        let logits = self.decode(token)?;
+        Ok(sampler.sample(&logits, self.tokens(), &[]))
     }
 
     /// Feeds `prompt`, from what of it the sequence has: the logits after its last token, and how many of its tokens

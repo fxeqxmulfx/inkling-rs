@@ -56,6 +56,7 @@ pub struct Kernels {
     pub prefill: ik_gpu::prefill::kernels::Kernels,
     pub draft: ik_gpu::draft::kernels::Kernels,
     pub vision: ik_gpu::vision::kernels::Kernels,
+    pub sample: ik_gpu::sample::kernels::Kernels,
     /// The GPU's SMs.
     pub sms: usize,
 }
@@ -70,6 +71,7 @@ impl Kernels {
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda)?,
             draft: ik_gpu::draft::kernels::Kernels::load(cuda)?,
             vision: ik_gpu::vision::kernels::Kernels::load(cuda)?,
+            sample: ik_gpu::sample::kernels::Kernels::load(cuda)?,
             sms: cuda.multiprocessors() as usize,
         })
     }
@@ -600,11 +602,13 @@ pub struct Memory {
     anchor: Mem<Common<f32>>,
     pub picks: Mem<Common<u32>>,
     pub sure: Mem<Common<f32>>,
-    /// The tokens, the first one's position, and what the host wants of the last one, as [`Want`] numbers it, which the
-    /// host writes before a run.
+    /// The tokens, the first one's position, and what the host wants of the last one, as [`Want`] numbers it, with the
+    /// bits of a draw's scale and least share, which the host writes before a run; and of a draw, of each token, the
+    /// guess after it and the bits of two numbers drawn, as [`sample`](ik_gpu::sample::kernels) takes them.
     pub token: Mem<[u32]>,
     pub pos: Mem<[u32]>,
     pub want: Mem<[u32]>,
+    pub draws: Mem<Common<u32>>,
     /// What is saved of the sequence, as [`Saved`] numbers them: the rings, and the sliding windows' rows at the end of
     /// the prompt, `[slots of a window][2][window][1024]`.
     saved_kv: [Mem<Common<f32>>; 2],
@@ -871,7 +875,8 @@ impl Memory {
             sure: common(g, cuda, ALONE)?,
             token: g.memory(vec![0u32; b])?,
             pos: g.memory(vec![0u32])?,
-            want: g.memory(vec![1u32])?,
+            want: g.memory(vec![1u32, 0, 0])?,
+            draws: common(g, cuda, 3 * ALONE)?,
             saved_kv: [common(g, cuda, slots * 2 * KV * 4)?, common(g, cuda, slots * 2 * KV * 4)?],
             saved_n: [common(g, cuda, slots * 2 * n * 4)?, common(g, cuda, slots * 2 * n * 4)?],
             windows: common(g, cuda, swa.len() * 2 * hp.n_swa * KV)?,
@@ -1141,6 +1146,9 @@ pub enum Want {
     Logits,
     /// The index of the greatest logit, the most likely token, in [`Memory::best_host`], and not the logits.
     Best,
+    /// A token drawn of the logits, as [`Memory::want`] and [`Memory::draws`] have the draw, in
+    /// [`Memory::best_host`], and not the logits.
+    Sample,
 }
 
 /// What a call gives the graph.
@@ -1747,14 +1755,20 @@ impl Memory {
             });
         }
         // Of a step that wants the most likely token alone, its index, and not the logits; of each token's: of the
-        // tiles of rows that the screen keeps, where it screens.
+        // tiles of rows that the screen keeps, where it screens. Of one that wants a token drawn, each token's.
         let (padded, vocab) = (hp.n_vocab_padded, hp.n_vocab);
-        let access = (&m.want, m.logits.part(..heads * padded), &m.keep, m.best_host.part_mut(..heads));
-        gpu.call(g, access, move |(want, logits, keep, mut most)| -> Done {
+        let access = (&m.want, m.logits.part(..heads * padded), (&m.keep, &m.draws), m.best_host.part_mut(..heads));
+        gpu.call(g, access, move |(want, logits, (keep, draws), mut most)| -> Done {
+            let (block, quads) = (Grid::of([heads, 1, 1], [1024, 1, 1]), padded / 4);
+            if let &[w, scale, least] = want
+                && w == Want::Sample as u32
+            {
+                let (scale, least) = (f32::from_bits(scale), f32::from_bits(least));
+                return Ok(k.sample.sample(block, &logits, &draws, &mut most, quads, vocab, scale, least)?);
+            }
             if !best(want) {
                 return Ok(());
             }
-            let (block, quads) = (Grid::of([heads, 1, 1], [1024, 1, 1]), padded / 4);
             if screens {
                 let tiles = (padded / 16) as u32;
                 return Ok(k.dense.best(block, &logits, &keep, &mut most, tiles, quads, vocab, cap)?);

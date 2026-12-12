@@ -75,7 +75,9 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   `frequency_penalty`, `repeat_last_n`, `seed`; otherwise the server's, set by `--temp`, `--top-k`, `--top-p`,
   `--min-p`, `--repeat-penalty`, `--presence-penalty`, `--frequency-penalty`, `--repeat-last-n` (llama-server's
   defaults: 1.0, 40, 0.95, 0.05, 1.0, 0, 0, 64). The checkpoint's `generation_config.json` sets temperature 1.0 and no
-  other sampler.
+  other sampler. A token's weight is its share of the most likely's, `e^((l - m) / temperature)`; a token below
+  `min_p`, or below `e^-30`, where all the vocabulary's together are less than `2^-24` of the most likely's, has none.
+  Of a temperature and no top-k, top-p or penalties, the GPU draws the token, and gives the host the token alone.
 - The server ends a thinking block (it writes the tokens that close it, then the model answers) at
   `thinking_budget_tokens`, when a finite `max_tokens` has a quarter (at most 1024) left for the answer, or on
   `POST /v1/chat/completions/control {"action": "reasoning_end", "id": <completion id>}`.
@@ -189,16 +191,19 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   128 keys of a token's window, those before the ring's end and those after it apart, and one of their merges: on this
   PC, of a cycle of 8 tokens, it takes 2.0 ms where a launch of each token's took 6.4, and of 2 tokens 1.0 ms where 1.3;
   of a step of one token, its partials take 539 us where they took 587.
-- The vocabulary head of a step that wants only each token's most likely, as greedy decoding and the drafter's cycles
-  do: where the GPU holds all of the head and room beside it, the engine keeps a sketch of each row, its values as whole
-  numbers of 6 bits times a scale of the row's, and a bound of how far the sketch's product of any input is from the
-  row's, of the norms of what the sketch leaves of the row and of the row. A step bounds each row's logit by the sketch
-  and the input as two parts of whole numbers of 8 bits, whose products the tensor cores' `mma` of 8-bit integers sums
-  exactly, a tile of 16 rows by 8 tokens, and the head's product then reads only the tiles of 16 rows whose upper
-  bound, capped, is not below the greatest lower bound, capped: of 12564, some 14 a token of Rust code and 50 of English
-  prose. Each token's most likely is the whole head's. On this PC, the sketch's 347 MB take 419 us a step of 1 to 8
-  tokens, where `dp4a`'s sums took 415 of 1 token and 879 of 8; plain steps decode at 116.3 t/s, where with a sketch of
-  8 bits they did at 114.3 and with the whole head at 108.5.
+- The vocabulary head of a step that wants only each token's most likely, as greedy decoding and the drafter's greedy
+  cycles do: where the GPU holds all of the head and room beside it, the engine keeps a sketch of each row, its values
+  as whole numbers of 6 bits times a scale of the row's, and a bound of how far the sketch's product of any input is
+  from the row's, of the norms of what the sketch leaves of the row and of the row. A step bounds each row's logit by
+  the sketch and the input as two parts of whole numbers of 8 bits, whose products the tensor cores' `mma` of 8-bit
+  integers sums exactly, a tile of 16 rows by 8 tokens, and the head's product then reads only the tiles of 16 rows
+  whose upper bound, capped, is not below the greatest lower bound, capped: of 12564, some 14 a token of Rust code and
+  50 of English prose. Each token's most likely is the whole head's. On this PC, the sketch's 347 MB take 419 us a step
+  of 1 to 8 tokens, where `dp4a`'s sums took 415 of 1 token and 879 of 8; plain steps decode at 116.3 t/s, where with a
+  sketch of 8 bits they did at 114.3 and with the whole head at 108.5. A step that draws a token reads the whole head:
+  one block a token finds the greatest logit, sums the weights of each thread's tokens, and the thread whose run of the
+  sums holds the number drawn walks its tokens to the one that holds it. On this PC, of Rust code at temperature 1.0,
+  plain steps decode at 109.6 t/s, where with the host's draw of the logits copied to it they did at 103.9.
 - Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
   model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
   the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and of
@@ -214,9 +219,15 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   tokens the model writes the most, the 6th of the vocabulary (`crates/engine/src/guessed.bits`). The engine times its
   cycles and its steps of a token, and pauses the cycles while their tokens come slower, twice as long each time. On
   this PC, past 2000 tokens of a prompt, it decodes Rust code with `--draft 7` at 181 to 196 tokens a second, of 3.7 to
-  4.3 tokens a cycle, and English prose at 136, of 2.1 tokens a cycle, where plain steps decode 102. A cycle of no
-  guess takes 14.6 ms where a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2 ms each;
-  and its 700 MB take 160 experts from the cache.
+  4.3 tokens a cycle, and English prose at 136, of 2.1 tokens a cycle, where plain steps decode 102. A cycle of no guess
+  takes 14.6 ms where a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2 ms each; and its
+  700 MB take 160 experts from the cache. A sampled decoding's cycle, of a draw on the GPU, is speculative sampling of a
+  drafter that guesses one token: the draw after each token takes the guess after it with its chance, and of a guess it
+  does not take, another token with its chance of the others, so that each token is drawn with its chance. Its tokens
+  differ from run to run, of a seed too: a cycle draws as many numbers as it has tokens, which the engine's pacing of
+  its cycles by their times sets. At temperature 1.0 with `--draft 7`, of five runs, Rust code decodes at 109 to 191
+  t/s, 128 the median, of 1.6 to 3.4 tokens a cycle, and English prose at 146 in each of two, of 2.0, where plain steps
+  decode 109.6 and 109 to 111.
 - Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
   f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: on Blackwell,
   NVFP4's in FP4 with the block scales, the inputs as two terms of NVFP4, the second of what the first leaves, each
