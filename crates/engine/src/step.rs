@@ -56,6 +56,8 @@ pub struct Kernels {
     pub prefill: ik_gpu::prefill::kernels::Kernels,
     pub draft: ik_gpu::draft::kernels::Kernels,
     pub vision: ik_gpu::vision::kernels::Kernels,
+    /// The GPU's SMs.
+    pub sms: usize,
 }
 
 impl Kernels {
@@ -68,6 +70,7 @@ impl Kernels {
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda).map_err(text)?,
             draft: ik_gpu::draft::kernels::Kernels::load(cuda).map_err(text)?,
             vision: ik_gpu::vision::kernels::Kernels::load(cuda).map_err(text)?,
+            sms: cuda.multiprocessors() as usize,
         })
     }
 }
@@ -1270,8 +1273,27 @@ fn rows_product(
     tokens: usize,
 ) -> Done {
     let w = d.w.part(at.start * d.k / 2..at.end * d.k / 2).ok_or("rows past the matrix's")?;
-    let g = grid([at.len().div_ceil(64), tokens.div_ceil(32), 1], [4, 8, 1]);
-    Ok(k.dense.gemm(g, &w, x, y, (at.len() / 4) as u32, (d.k / 8) as u32, tokens as u32)?)
+    gemm(k, &w, x, y, (at.len(), d.k), tokens)
+}
+
+/// `y`, the products of the `tokens` rows of `x` and `rows` of `w`, of `values` each, by `gemm`: a block for each 64
+/// rows and 32 tokens, of 4 warps that split each row's values where the blocks are fewer than 16 an SM, as of the k
+/// and v of a batch of 2048, which took 253 us of a warp and 197 of 4, and a controller's `down`, 135 and 52; else of
+/// one, as the blocks of an SM then keep more of the tokens' tile in L1: the q took 960 us of one, and 1200 of 4.
+pub(crate) fn gemm(
+    k: &Kernels,
+    w: &impl Reads<u32>,
+    x: &impl Reads<f32>,
+    y: &mut impl Writes<f32>,
+    (rows, values): (usize, usize),
+    tokens: usize,
+) -> Done {
+    let (quads, runs, t) = ((rows / 4) as u32, (values / 8) as u32, tokens as u32);
+    let blocks = [rows.div_ceil(64), tokens.div_ceil(32), 1];
+    Ok(match blocks[0] * blocks[1] < 16 * k.sms {
+        true => k.dense.gemm::<4>(grid(blocks, [4, 8, 4]), w, x, y, quads, runs, t),
+        false => k.dense.gemm::<1>(grid(blocks, [4, 8, 1]), w, x, y, quads, runs, t),
+    }?)
 }
 
 /// The keys of a token at position `pos` of a cache of `cap` rows and a window of `window`: the runs of their rows, to
@@ -2806,8 +2828,7 @@ impl Memory {
             gpu.call(g, (m.both.part(..2 * tn), m.gates.part_mut(..t * GATES)), move |(x, mut y)| -> Done {
                 let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
                 let down = c.down.w.part(first * downs..(first + 1) * downs).ok_or("a controller past the layer's")?;
-                let g = grid([GATES.div_ceil(64), t.div_ceil(32), 1], [4, 8, 1]);
-                Ok(k.dense.gemm(g, &down, &x, &mut y, (GATES / 4) as u32, (n / 4) as u32, t32)?)
+                gemm(&k, &down, &x, &mut y, (GATES, 2 * n), t)
             });
         }
         let (k, w) = (given.kernels.clone(), given.weights.clone());
@@ -2818,8 +2839,7 @@ impl Memory {
             gpu.call(g, access, move |(gates, mut sums)| -> Done {
                 let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
                 let fg = c.fg.part(first * fgs..(first + 1) * fgs).ok_or("a controller past the layer's")?;
-                let g = grid([(2 * n).div_ceil(64), t.div_ceil(32), 1], [4, 8, 1]);
-                Ok(k.dense.gemm(g, &fg, &gates, &mut sums, (n / 2) as u32, (GATES / 8) as u32, t32)?)
+                gemm(&k, &fg, &gates, &mut sums, (2 * n, GATES), t)
             });
             let k = given.kernels.clone();
             let access = (

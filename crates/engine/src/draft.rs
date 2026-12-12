@@ -14,7 +14,7 @@ use ik_model::reference::Mat;
 use ik_model::{DraftHp, DraftWeights};
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part};
 
-use crate::step::{Kernels, MMA_ROWS, mma_warps, set_words};
+use crate::step::{Kernels, MMA_ROWS, gemm, mma_warps, set_words};
 use crate::weights::Sketch;
 use crate::{Result, text};
 
@@ -419,14 +419,7 @@ impl Drafter {
                 let y = &mut part_mut(&mut s.kv_ctx, 0..count * kv2)?;
                 match count {
                     ..=8 => gemv::<0>(k, &wl, (kv2, n), &x, (&x, 0.0, 0), y, (count, n, kv2), (1, 0))?,
-                    _ => {
-                        let grid = Grid {
-                            blocks: [kv2.div_ceil(64) as u32, count.div_ceil(32) as u32, 1],
-                            threads: [4, 8, 1],
-                            shared: 0,
-                        };
-                        k.dense.gemm(grid, &wl, &x, y, (kv2 / 4) as u32, (n / 8) as u32, c32).map_err(text)?;
-                    }
+                    _ => gemm(k, &wl, &x, y, (kv2, n), count).map_err(text)?,
                 }
                 // Of more positions than its ring's rows, the last of them.
                 let kn = part(&w.k_ctx_norms, l * DIM..(l + 1) * DIM)?;

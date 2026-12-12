@@ -11,7 +11,7 @@ use ik_model::reference::Mat;
 use ik_model::vision::{HEAD, VisionHp, VisionWeights, place, taps_of, turn};
 use kernite_cuda::{Buffer, Cuda, Part, Unified};
 
-use crate::step::{Kernels, grid};
+use crate::step::{Kernels, gemm, grid};
 use crate::{Result, text};
 
 /// The rows of the tower's products at once at most: of the MLP's, 2048 rows of 4096 floats are 32 MiB.
@@ -160,7 +160,6 @@ impl Tower {
         }
         let keys = n.div_ceil(16) * 8;
         let (e32, n32, pairs, keys32) = (e as u32, n as u32, (e / 2) as u32, keys as u32);
-        let row_runs = (e / 8) as u32;
         let alloc = |len: usize| cuda.alloc::<f32>(len).map_err(text);
         // The angles of each row's pairs, and the taps of its positions and their weights.
         let at = |t: usize| (t > 0).then(|| place(t - 1, cols));
@@ -194,7 +193,6 @@ impl Tower {
         let mut spare = Some(cuda.alloc::<u32>(most).map_err(text)?);
         let v = |r: &Range<usize>| part(&self.small, r.clone());
         let rowly = |rows: usize| grid([rows, 1, 1], [THREADS.max(e / 4).next_multiple_of(32), 1, 1]);
-        let product = |rows: usize, tokens: usize| grid([rows.div_ceil(64), tokens.div_ceil(32), 1], [4, 8, 1]);
         // The patches' products, into rows 1 on, then the class's row and the positions, and the norm before the
         // layers, into `s`: `s` is the rows from then on, and `x` what the products take.
         {
@@ -203,10 +201,7 @@ impl Tower {
                 let c = RUN.min(p - first);
                 part_mut(&mut pt, 0..c * pl)?.write(&patches[first * pl..(first + c) * pl]).map_err(text)?;
                 let mut out = part_mut(&mut x, (1 + first) * e..(1 + first + c) * e)?;
-                let (quads, runs) = ((e / 4) as u32, (pl / 8) as u32);
-                k.dense
-                    .gemm(product(e, c), &self.patch, &part(&pt, 0..c * pl)?, &mut out, quads, runs, c as u32)
-                    .map_err(text)?;
+                gemm(k, &self.patch, &part(&pt, 0..c * pl)?, &mut out, (e, pl), c).map_err(text)?;
             }
         }
         let places = (hp.grid * hp.grid) as u32;
@@ -228,17 +223,7 @@ impl Tower {
             for r in &runs {
                 let c = r.len();
                 let mut out = part_mut(&mut y, 0..c * 3 * e)?;
-                k.dense
-                    .gemm(
-                        product(3 * e, c),
-                        &wq,
-                        &part(&s, r.start * e..r.end * e)?,
-                        &mut out,
-                        3 * e32 / 4,
-                        row_runs,
-                        c as u32,
-                    )
-                    .map_err(text)?;
+                gemm(k, &wq, &part(&s, r.start * e..r.end * e)?, &mut out, (3 * e, e), c).map_err(text)?;
                 let (angles, from) = (part(&cs, r.start * HEAD..r.end * HEAD)?, part(&y, 0..c * 3 * e)?);
                 let (mut qr, mut kr) =
                     (part_mut(&mut q, r.start * e..r.end * e)?, part_mut(&mut kk, r.start * e..r.end * e)?);
@@ -254,9 +239,7 @@ impl Tower {
             for r in &runs {
                 let c = r.len();
                 let mut out = part_mut(&mut y, 0..c * e)?;
-                k.dense
-                    .gemm(product(e, c), &wo, &part(&s, r.start * e..r.end * e)?, &mut out, e32 / 4, row_runs, c as u32)
-                    .map_err(text)?;
+                gemm(k, &wo, &part(&s, r.start * e..r.end * e)?, &mut out, (e, e), c).map_err(text)?;
                 let mut onto = part_mut(&mut a, r.start * e..r.end * e)?;
                 k.vision
                     .scaled_add(rowly(c), &mut onto, &part(&y, 0..c * e)?, &out_b, &ls1, e32, c as u32)
@@ -269,14 +252,10 @@ impl Tower {
             for r in &runs {
                 let c = r.len();
                 let mut up = part_mut(&mut y, 0..c * f)?;
-                k.dense
-                    .gemm(product(f, c), &wf, &part(&s, r.start * e..r.end * e)?, &mut up, f32_ / 4, row_runs, c as u32)
-                    .map_err(text)?;
+                gemm(k, &wf, &part(&s, r.start * e..r.end * e)?, &mut up, (f, e), c).map_err(text)?;
                 k.vision.gelu_add(rowly(c), &mut up, &fc_b, f32_, c as u32).map_err(text)?;
                 let mut down = part_mut(&mut s, r.start * e..r.end * e)?;
-                k.dense
-                    .gemm(product(e, c), &wp, &part(&y, 0..c * f)?, &mut down, e32 / 4, f32_ / 8, c as u32)
-                    .map_err(text)?;
+                gemm(k, &wp, &part(&y, 0..c * f)?, &mut down, (e, f), c).map_err(text)?;
                 let mut onto = part_mut(&mut a, r.start * e..r.end * e)?;
                 let from = part(&s, r.start * e..r.end * e)?;
                 k.vision.scaled_add(rowly(c), &mut onto, &from, &proj_b, &ls2, e32, c as u32).map_err(text)?;
@@ -295,13 +274,10 @@ impl Tower {
             let c = RUN.min(cells - first);
             let joined = part(&a, (1 + 4 * first) * e..(1 + 4 * (first + c)) * e)?;
             let mut m = part_mut(&mut y, 0..c * mid)?;
-            k.dense.gemm(product(mid, c), &w_in, &joined, &mut m, (mid / 4) as u32, e32 / 2, c as u32).map_err(text)?;
+            gemm(k, &w_in, &joined, &mut m, (mid, 4 * e), c).map_err(text)?;
             k.vision.gelu_add(rowly(c), &mut m, &zeros, mid as u32, c as u32).map_err(text)?;
             let mut out = part_mut(&mut o, 0..c * out_w)?;
-            let runs = (mid / 8) as u32;
-            k.dense
-                .gemm(product(out_w, c), &w_out, &part(&y, 0..c * mid)?, &mut out, (out_w / 4) as u32, runs, c as u32)
-                .map_err(text)?;
+            gemm(k, &w_out, &part(&y, 0..c * mid)?, &mut out, (out_w, mid), c).map_err(text)?;
             rows_out.extend(part(&o, 0..c * out_w)?.read().map_err(text)?);
         }
         Ok(rows_out)
