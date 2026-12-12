@@ -15,7 +15,7 @@ the README gave; its own are to be measured.
 
 ## Requirements
 
-- Linux on x86-64 with AVX2 and FMA: each CPU kernel checks them where it is called.
+- Linux on x86-64 with AVX2, FMA and F16C: each CPU kernel checks them where it is called.
 - An NVIDIA GPU, Ampere (`sm_86`) or Blackwell (`sm_120`), and its driver. The engine is built for one of the two, which
   differ in the experts' FP4: Blackwell's kernels decode it by the instruction for it, Ampere's by arithmetic, and the
   driver runs Ampere's on Ada and Hopper too. The kernels are PTX built with the crate, ISA 7.0 at most for Ampere and
