@@ -2069,60 +2069,57 @@ impl Memory {
                 Ok(k.attention.reduce(g, &a0, &a1, &a2, &ml, &gate, &mut att, chunks, rows, all)?)
             });
         } else {
-            // Each query head of each kv head's place, a launch of `flash`: of a slot of full attention whose positions
-            // before the queries' windows the nodes hold, after the softmax of those, which it merges.
+            // The query heads of each kv head's place, a launch of `flash`, a warp each: of a slot of full attention
+            // whose positions before the queries' windows the nodes hold, after the softmax of those, which it merges.
             let window = if swa { hp.n_swa } else { host.map_or(cap, |h| h.window(cap, cap)) };
             let pad = given.weights.pad;
             if let (Some(far), Some(jf)) = (&mut m.far, full) {
                 let given = (&given.cuda, &given.kernels);
                 far.batch(g, gpu, given, &m.pos, (&m.q, &m.qproj), (qrows, sp.clone()), (jf, cap, t, scale));
             }
-            for j in 0..GROUP {
-                let (k, w, kv) = (given.kernels.clone(), given.weights.clone(), m.kv.clone());
-                let held = match (&m.far, full) {
-                    (Some(far), Some(_)) => (far.acc.part(..t * nh), far.ml.part(..t * far::STATS)),
-                    _ => (m.q.part(..t * nh), m.q.part(..t * far::STATS)),
-                };
-                let access = (
-                    (m.pos.part(..), m.q.part(..t * nh), m.r.part(..t * HEADS * REL), m.qproj.part(..t * qrows)),
-                    held,
-                    m.att.part_mut(..t * nh),
-                );
-                gpu.call(g, access, move |((pos, q, r, qp), (held, stats), mut out)| -> Done {
-                    let ([kc, vc], at) = kv.caches(il)?;
-                    let (kc, vc) = (kc.borrow(), vc.borrow());
-                    let (kc, vc) = (part(&kc, at.clone())?, part(&vc, at)?);
-                    let first = pos.first().map_or(0, |&p| p as usize);
-                    let merged = u32::from(host.is_some_and(|h| h.before(first + t - 1, cap) > 0));
-                    let g = grid([KV_HEADS, t.div_ceil(16), 1], [4, 2, 4]);
-                    let [first, cap, window, extent, pad] = [first, cap, window, extent, pad].map(|x| x as u32);
-                    let [qstride, sinks, gates] = [qrows / 4, sp.start, gp.start / 4].map(|x| x as u32);
-                    Ok(k.prefill.flash(
-                        g,
-                        &q,
-                        &r,
-                        &qp,
-                        &kc,
-                        &vc,
-                        &w.layers[ip].profiles,
-                        &held,
-                        &stats,
-                        &mut out,
-                        t32,
-                        first,
-                        cap,
-                        window,
-                        extent,
-                        pad,
-                        qstride,
-                        sinks,
-                        gates,
-                        j as u32,
-                        merged,
-                        scale,
-                    )?)
-                });
-            }
+            let (k, w, kv) = (given.kernels.clone(), given.weights.clone(), m.kv.clone());
+            let held = match (&m.far, full) {
+                (Some(far), Some(_)) => (far.acc.part(..t * nh), far.ml.part(..t * far::STATS)),
+                _ => (m.q.part(..t * nh), m.q.part(..t * far::STATS)),
+            };
+            let access = (
+                (m.pos.part(..), m.q.part(..t * nh), m.r.part(..t * HEADS * REL), m.qproj.part(..t * qrows)),
+                held,
+                m.att.part_mut(..t * nh),
+            );
+            gpu.call(g, access, move |((pos, q, r, qp), (held, stats), mut out)| -> Done {
+                let ([kc, vc], at) = kv.caches(il)?;
+                let (kc, vc) = (kc.borrow(), vc.borrow());
+                let (kc, vc) = (part(&kc, at.clone())?, part(&vc, at)?);
+                let first = pos.first().map_or(0, |&p| p as usize);
+                let merged = u32::from(host.is_some_and(|h| h.before(first + t - 1, cap) > 0));
+                let g = grid([KV_HEADS, t.div_ceil(16), 1], [4, 8, GROUP]);
+                let [first, cap, window, extent, pad] = [first, cap, window, extent, pad].map(|x| x as u32);
+                let [qstride, sinks, gates] = [qrows / 4, sp.start, gp.start / 4].map(|x| x as u32);
+                Ok(k.prefill.flash(
+                    g,
+                    &q,
+                    &r,
+                    &qp,
+                    &kc,
+                    &vc,
+                    &w.layers[ip].profiles,
+                    &held,
+                    &stats,
+                    &mut out,
+                    t32,
+                    first,
+                    cap,
+                    window,
+                    extent,
+                    pad,
+                    qstride,
+                    sinks,
+                    gates,
+                    merged,
+                    scale,
+                )?)
+            });
         }
         // The output's projection, and its convolution onto the stream: a visit that starts a block writes it to the
         // row after its input's. Where the nodes hold the projection, each takes a token's rows as many as another, or
