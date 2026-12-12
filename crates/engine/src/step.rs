@@ -655,12 +655,12 @@ pub fn node_rows(rows: usize, p: usize, nodes: usize) -> Range<usize> {
 
 /// A buffer of the GPU's of `len` elements, one at least, all zero, in `g`.
 fn buffer<T: Plain + 'static>(g: &mut G<impl Sized>, cuda: &Cuda, len: usize) -> Result<Mem<Buffer<T>>> {
-    Ok(g.memory(Box::new(cuda.alloc::<T>(len.max(1))?))?)
+    Ok(g.memory(cuda.alloc::<T>(len.max(1))?)?)
 }
 
 /// Memory of `len` elements, all zero, that the host and the GPU of `cuda` both reach, in `g`.
 fn common<T: Plain + 'static>(g: &mut G<impl Sized>, cuda: &Cuda, len: usize) -> Result<Mem<Common<T>>> {
-    Ok(g.memory(Box::new(Common::<T>::new(Some(cuda), len.max(1))?))?)
+    Ok(g.memory(Common::<T>::new(Some(cuda), len.max(1))?)?)
 }
 
 /// What sizes the GPU's memory of a batch: [`Memory::batched`] gives it each buffer whose elements a batch's tokens
@@ -699,11 +699,11 @@ struct Empty<'a, E> {
 
 impl<E> Size for Empty<'_, E> {
     fn gpu<T: Plain + 'static>(&mut self, x: &mut Mem<Buffer<T>>, _: usize) -> Result<()> {
-        Ok(self.g.replace(x, Box::new(self.cuda.alloc::<T>(1)?))?)
+        Ok(self.g.replace(x, self.cuda.alloc::<T>(1)?)?)
     }
 
     fn values(&mut self, x: &mut Mem<Buffer<f32>>, _: &[f32]) -> Result<()> {
-        Ok(self.g.replace(x, Box::new(self.cuda.upload(&[1.0])?))?)
+        Ok(self.g.replace(x, self.cuda.upload(&[1.0])?)?)
     }
 }
 
@@ -715,11 +715,11 @@ struct Make<'a, E> {
 
 impl<E> Size for Make<'_, E> {
     fn gpu<T: Plain + 'static>(&mut self, x: &mut Mem<Buffer<T>>, len: usize) -> Result<()> {
-        Ok(self.g.replace(x, Box::new(self.cuda.alloc::<T>(len.max(1))?))?)
+        Ok(self.g.replace(x, self.cuda.alloc::<T>(len.max(1))?)?)
     }
 
     fn values(&mut self, x: &mut Mem<Buffer<f32>>, values: &[f32]) -> Result<()> {
-        Ok(self.g.replace(x, Box::new(self.cuda.upload(values)?))?)
+        Ok(self.g.replace(x, self.cuda.upload(values)?)?)
     }
 }
 
@@ -1072,7 +1072,7 @@ impl Memory {
         let lens = (self.rings_k.len(), self.rings_n.len());
         let hists = (&self.hist_k, &self.hist_v, &self.hist_n);
         let rings = (&mut self.rings_k, &mut self.rings_v, &mut self.rings_n);
-        gpu.call(g, (hists, rings), move |(hists, mut rings)| -> Done { back_to(c, &hists, &mut rings, kept, lens) });
+        gpu.call(g, (hists, rings), move |(hists, mut rings)| back_to(c, &hists, &mut rings, kept, lens));
         Ok(())
     }
 
@@ -1597,7 +1597,7 @@ impl Memory {
             // The messages of the pass before.
             if lp {
                 let s = v.bank;
-                gpu.call(g, (m.bank.part(..s * tn), m.msgs.part_mut(..4 * tn)), move |(bank, mut msgs)| -> Done {
+                gpu.call(g, (m.bank.part(..s * tn), m.msgs.part_mut(..4 * tn)), move |(bank, mut msgs)| {
                     let msg_q = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.msg_q;
                     mix(k, s, &bank, msg_q, &mut msgs, n, 4, t)
                 });
@@ -1607,7 +1607,7 @@ impl Memory {
             if let Some((_, queries)) = &l.attn_q {
                 let (s, queries) = (v.x + 1, *queries);
                 let access = (m.stack.part(..s * tn), m.ins.part_mut(..queries * tn));
-                gpu.call(g, access, move |(stack, mut ins)| -> Done {
+                gpu.call(g, access, move |(stack, mut ins)| {
                     let aq = &w.layers[ip].attn_q.as_ref().ok_or("no queries")?.0;
                     mix(k, s, &stack, aq, &mut ins, n, queries, t)
                 });
@@ -1642,7 +1642,7 @@ impl Memory {
                 let (x, apart) = inputs_of(&m.stack, &m.ins, &m.ctl, tn, inputs)?;
                 let all = l.qkv.rows;
                 let (xs, norms) = (if apart == 0 { tn } else { 3 * tn }, if swa { 0 } else { n });
-                gpu.call(g, (x, m.qproj.part_mut(..t * all)), move |(x, mut y)| -> Done {
+                gpu.call(g, (x, m.qproj.part_mut(..t * all)), move |(x, mut y)| {
                     let (l, tokens) = (&w.layers[ip], Tokens::of(t, n, all));
                     let (ends, gs) = ([l.k.at.start, l.v.at.start], if swa { n } else { 3 * n });
                     gemv_three(k, &l.qkv, ends, &x, xs, &l.in_norms, gs, [apart, norms], &mut y, eps, tokens)
@@ -1668,7 +1668,7 @@ impl Memory {
                         _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
                     };
                     let x = m.normed.part(j * tn..(j + 1) * tn);
-                    gpu.call(g, (x, y), move |(x, mut y)| -> Done {
+                    gpu.call(g, (x, y), move |(x, mut y)| {
                         let l = &w.layers[ip];
                         rows_product(k, &l.qkv, &[&l.q, &l.k, &l.v][which].at, &x, &mut y, t)
                     });
@@ -1680,7 +1680,7 @@ impl Memory {
         // The output: the mix of the streams by its query; of the last token's, the unembedding, which norms it, and
         // the soft cap.
         let s = last + 1;
-        gpu.call(g, (m.stack.part(..s * tn), m.out.part_mut(..tn)), move |(stack, mut out)| -> Done {
+        gpu.call(g, (m.stack.part(..s * tn), m.out.part_mut(..tn)), move |(stack, mut out)| {
             mix(k, s, &stack, &w.out_q, &mut out, n, 1, t)
         });
         for (at, _) in m.tapped.iter().enumerate().filter(|&(_, &target)| target == count) {
@@ -1699,7 +1699,7 @@ impl Memory {
         let (x, y) = (m.out.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
         let screen = (&mut m.screen_x, &mut m.screen_s, &mut m.screen_lo);
         let access = (&m.want, x, y, screen, &mut m.screen_hi, &mut m.keep);
-        gpu.call(g, access, move |(want, x, mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| -> Done {
+        gpu.call(g, access, move |(want, x, mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| {
             if nothing(want) || w.unembed.rows == 0 {
                 return Ok(());
             }
@@ -1821,7 +1821,7 @@ impl Memory {
             let lens = (m.rings_k.len(), m.rings_n.len());
             let hists = (&m.hist_k, &m.hist_v, &m.hist_n);
             let rings = (&mut m.rings_k, &mut m.rings_v, &mut m.rings_n);
-            gpu.call(g, (&m.kept, hists, rings), move |(kept, hists, mut rings)| -> Done {
+            gpu.call(g, (&m.kept, hists, rings), move |(kept, hists, mut rings)| {
                 back_to(c, &hists, &mut rings, kept.first().map_or(0, |&k| k as usize), lens)
             });
         }
@@ -1835,7 +1835,7 @@ impl Memory {
             (given.hp.eps, given.weights.unembed.rows.min(given.hp.n_vocab) / 32 * 32, given.hp.softcap);
         let outs = (m.picks.part_mut(..guesses), m.sure.part_mut(..guesses));
         let access = ((&m.kept, &m.pos), &m.anchor, outs);
-        gpu.call(g, access, move |((kept, pos), x, (mut picks, mut sure))| -> Done {
+        gpu.call(g, access, move |((kept, pos), x, (mut picks, mut sure))| {
             let next = *kept.get(2).ok_or("no token after those kept")?;
             let screen = w.guessed.as_ref().map(|sketch| (sketch, cap));
             let (head, at) = ((&w.unembed.w, rows, screen), first(pos) + first(kept));
@@ -2113,11 +2113,9 @@ impl Memory {
         // a batch's tokens so, of the attention's output in page-locked memory, and the GPU takes their products back.
         let at_nodes = given.wo.get(ip).ok_or("a layer past the projections")?;
         if at_nodes.is_empty() {
-            gpu.call(g, (m.att.part(..t * nh), m.a.part_mut(..t * n)), move |(x, mut y)| -> Done {
-                match alone {
-                    true => gemv(k, &w.layers[ip].wo, &x, &mut y, Tokens::of(t, nh, n)),
-                    false => product(k, &w.layers[ip].wo, &x, &mut y, t),
-                }
+            gpu.call(g, (m.att.part(..t * nh), m.a.part_mut(..t * n)), move |(x, mut y)| match alone {
+                true => gemv(k, &w.layers[ip].wo, &x, &mut y, Tokens::of(t, nh, n)),
+                false => product(k, &w.layers[ip].wo, &x, &mut y, t),
             });
         } else {
             gpu.call(g, (m.att.part(..t * nh), m.att_host.part_mut(..t * nh)), move |(x, mut y)| c.copy(&mut y, &x));
@@ -2267,7 +2265,7 @@ impl Memory {
         let lp = l.controllers.as_ref().filter(|_| v.looped).is_some();
         let x = if v.starts { v.x + 1 } else { v.x };
         let s = x + 1;
-        gpu.call(g, (m.stack.part(..s * tn), m.ffn.part_mut(..tn)), move |(stack, mut out)| -> Done {
+        gpu.call(g, (m.stack.part(..s * tn), m.ffn.part_mut(..tn)), move |(stack, mut out)| {
             mix(k, s, &stack, &w.layers[ip].ffn_q, &mut out, n, 1, t)
         });
         let src = if lp {
@@ -2360,7 +2358,7 @@ impl Memory {
         // The copies of the experts that the GPU streams, beside the work of the cache's.
         if let Some(st) = &given.stream {
             let mut order = vec![];
-            gpu.call(g, &m.stream_of, move |stream_of| -> Done {
+            gpu.call(g, &m.stream_of, move |stream_of| {
                 order.clear();
                 order.extend((0..crate::shape::EXPERTS).filter(|&e| stream_of[e] != NONE));
                 order.sort_by_key(|&e| stream_of[e]);
@@ -2391,7 +2389,7 @@ impl Memory {
             let access = ((&m.count, &m.stream_of, &m.items, &m.toks), m.xn.part(..tn));
             let terms = (&mut m.terms.0, &mut m.terms.1, &mut m.terms.2);
             let outs = (&mut m.act, &mut m.y, terms);
-            gpu.call(g, (access, outs), move |(read, (mut act, mut y, (mut qc, mut qs, mut qg)))| -> Done {
+            gpu.call(g, (access, outs), move |(read, (mut act, mut y, (mut qc, mut qs, mut qg)))| {
                 let ((count, stream_of, items, toks), x) = read;
                 order.clear();
                 order.extend((0..crate::shape::EXPERTS).filter(|&e| stream_of[e] != NONE));
@@ -2779,7 +2777,7 @@ impl Memory {
             });
             let access = (m.msgs.part(first * tn..(first + 1) * tn), m.both.part_mut(n..2 * tn));
             gpu.call(g, access, move |(x, mut y)| k.dense.rms_norm(norms(t), &x, &w.ones, &mut y, n, t, 2 * n, eps));
-            gpu.call(g, (m.both.part(..2 * tn), m.gates.part_mut(..t * GATES)), move |(x, mut y)| -> Done {
+            gpu.call(g, (m.both.part(..2 * tn), m.gates.part_mut(..t * GATES)), move |(x, mut y)| {
                 let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
                 let down = c.down.w.part(first * downs..(first + 1) * downs)?;
                 gemm(k, &down, &x, &mut y, (GATES, 2 * n), t)
@@ -2789,7 +2787,7 @@ impl Memory {
             // A batch's sums of forget's and gain's rows times each token's gates, on the tensor cores, into `both`,
             // whose gates are made; then the controller, of them.
             let access = (m.gates.part(..t * GATES), m.both.part_mut(..2 * tn));
-            gpu.call(g, access, move |(gates, mut sums)| -> Done {
+            gpu.call(g, access, move |(gates, mut sums)| {
                 let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
                 let fg = c.fg.part(first * fgs..(first + 1) * fgs)?;
                 gemm(k, &fg, &gates, &mut sums, (2 * n, GATES), t)

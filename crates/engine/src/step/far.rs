@@ -148,7 +148,7 @@ impl Far {
         let to = |cpus: &[usize]| kernite_cpu::launch(kernite_cpu::Grid::new(1, 1).on(cpus), |_| ());
         for node in nodes {
             to(node.cpus().get(..1).ok_or("a node of no CPU")?)?;
-            stores.push(g.memory(Box::new(Common::<u16>::new(Some(cuda), len)?))?);
+            stores.push(g.memory(Common::<u16>::new(Some(cuda), len)?)?);
         }
         match home {
             Some(cpu) => to(&[cpu])?,
