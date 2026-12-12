@@ -703,6 +703,23 @@ impl Size for Count {
     }
 }
 
+/// Frees the memory of a batch in `g`, by `cuda`, before [`Make`] makes it again: a buffer of one element in the place
+/// of each, so that the memory of the new and the old is never taken at once.
+struct Empty<'a> {
+    g: &'a mut Graph<'static>,
+    cuda: &'a Cuda,
+}
+
+impl Size for Empty<'_> {
+    fn gpu<T: Plain + 'static>(&mut self, x: &mut Mem<Buffer<T>>, _: usize) -> Result<()> {
+        self.g.replace(x, Box::new(self.cuda.alloc::<T>(1).map_err(text)?)).map_err(text)
+    }
+
+    fn values(&mut self, x: &mut Mem<Buffer<f32>>, _: &[f32]) -> Result<()> {
+        self.g.replace(x, Box::new(self.cuda.upload(&[1.0]).map_err(text)?)).map_err(text)
+    }
+}
+
 /// Makes the memory of a batch in `g`, by `cuda`, in the place of each memory there was.
 struct Make<'a> {
     g: &'a mut Graph<'static>,
@@ -974,6 +991,7 @@ impl Memory {
             return Err(format!("batches of {b} tokens; the memory was made for {} at most", self.most));
         }
         g.clear_pages();
+        self.batched(&mut Empty { g, cuda }, hp, w, b)?;
         let kv = Rc::get_mut(&mut self.kv).ok_or("the graph has calls that hold the caches of K and V")?;
         kv.rewindow(cuda, ring(hp, b), pos, hp.n_swa)?;
         self.batched(&mut Make { g, cuda }, hp, w, b)?;

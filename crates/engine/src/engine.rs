@@ -234,6 +234,11 @@ pub(crate) const SETTLE: usize = 256;
 /// The most tokens of a decoding's steps past [`SETTLE`]: a cycle's, [`ALONE`](shape::ALONE), in the least batch.
 pub(crate) const REST: usize = 16;
 
+/// The GPU's memory that the steps of a batch of more tokens than [`Options::batch`]'s keep free, of the reserve at
+/// most, and the cache of experts the rest: the steps make none of theirs. Of a prompt of 8192 tokens in steps of
+/// 2048, the cache then held 93.8% of the experts used, where it held 92.5% with the reserve's 484 MB free.
+const LONG_KEEP: usize = 64 << 20;
+
 /// The experts of a layer that the cache takes then at most: a round's reads and copies, of each layer at once, take
 /// some milliseconds, and a cache that starts cold holds most of what is used within some hundreds of tokens.
 const SWAPS: usize = 4;
@@ -670,10 +675,11 @@ impl Engine {
         self.graph.clear_pages();
         self.batched = None;
         let (cuda, hp, old) = (self.given.cuda.clone(), &self.hp, self.memory.rows().unwrap_or(rows));
+        let keep = self.keep(self.memory.batch());
         let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
         let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
         if rows > old {
-            give(&cuda, hp, &mut cached, &self.given.uses, self.memory.growth(rows) + self.reserve)?;
+            give(&cuda, hp, &mut cached, &self.given.uses, self.memory.growth(rows) + keep)?;
         }
         self.memory.resize(&cuda, rows, self.tokens.len())?;
         if rows < old {
@@ -733,6 +739,11 @@ impl Engine {
         Ok(b.max(self.batch))
     }
 
+    /// The GPU's memory that steps of `batch` tokens keep free: the reserve, or [`LONG_KEEP`] of a long prompt's.
+    fn keep(&self, batch: usize) -> usize {
+        if batch > self.batch { LONG_KEEP.min(self.reserve) } else { self.reserve }
+    }
+
     /// Makes the steps `b` tokens at most: more than now with memory that the cache of experts gives back, of the
     /// least used experts of each layer, and fewer giving it back to the cache, which reads them again.
     fn rebatch(&mut self, b: usize) -> Result<()> {
@@ -744,17 +755,31 @@ impl Engine {
         self.graph.clear_pages();
         self.batched = None;
         let (cuda, hp, w) = (self.given.cuda.clone(), &self.hp, &self.given.weights);
+        let keep = self.keep(b);
         let cached = Rc::get_mut(&mut self.given.cached).ok_or("the graph has calls that hold the cache of experts")?;
         let mut cached: Vec<&mut Cached> = cached.iter_mut().map(RefCell::get_mut).collect();
         if b > old {
             let granule = cuda.granule().map_err(text)?;
             let more = self.memory.bytes(hp, w, b, granule)?.saturating_sub(self.memory.bytes(hp, w, old, granule)?);
-            give(&cuda, hp, &mut cached, &self.given.uses, more + self.reserve)?;
+            give(&cuda, hp, &mut cached, &self.given.uses, more + keep)?;
         }
         self.memory.rebatch(&mut self.graph, &cuda, hp, w, b, self.tokens.len())?;
         if b < old {
             let given = (&*self.given.uses, &mut self.stage, self.given.stream.as_deref());
             take(&cuda, (hp, &self.ck), &mut cached, given, (self.reserve, self.most))?;
+        }
+        Ok(())
+    }
+
+    /// Has the caches of full attention hold `len` positions: they grow by a quarter at least, so that a long sequence
+    /// copies its rows few times, to a ring's rows at most.
+    fn grow(&mut self, len: usize) -> Result<()> {
+        let most = self.memory.ring().unwrap_or(usize::MAX);
+        if let Some(rows) = self.memory.rows()
+            && len + 16 > rows
+            && rows < most
+        {
+            self.fit(full_rows(len.max(rows + rows / 4), self.ctx).min(most))?;
         }
         Ok(())
     }
@@ -768,15 +793,7 @@ impl Engine {
         if pos + tokens.len() > self.ctx {
             return Err(format!("a sequence of {} tokens; the engine was made for {}", pos + tokens.len(), self.ctx));
         }
-        // The caches of full attention grow by a quarter at least, so that a long sequence copies its rows few times,
-        // to a ring's rows at most.
-        let most = self.memory.ring().unwrap_or(usize::MAX);
-        if let Some(rows) = self.memory.rows()
-            && pos + tokens.len() + 16 > rows
-            && rows < most
-        {
-            self.fit(full_rows((pos + tokens.len()).max(rows + rows / 4), self.ctx).min(most))?;
-        }
+        self.grow(pos + tokens.len())?;
         let (t, alone) = (tokens.len(), alone || tokens.len() == 1);
         self.decoded = if alone { self.decoded + t } else { 0 };
         if self.decoded > SETTLE && self.memory.batch() > REST && self.memory.ring().is_none() {
@@ -963,6 +980,8 @@ impl Decoder for Engine {
         let now = self.memory.batch();
         let batch = if tokens.len() <= now { now } else { self.long(tokens.len())? };
         self.rebatch(batch)?;
+        // The caches take the tokens' positions at once: of 8192 tokens in 4 steps, 1% faster than as the steps came.
+        self.grow((self.tokens.len() + tokens.len()).min(self.ctx))?;
         let mut stepped = Ok(());
         for (k, step) in tokens.chunks(batch).enumerate() {
             let last = (k + 1) * batch >= tokens.len();
