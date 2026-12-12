@@ -244,7 +244,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kernite"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-build",
  "kernite-lang",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "kernite-build"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-compile",
  "kernite-lang",
@@ -262,32 +262,32 @@ dependencies = [
 
 [[package]]
 name = "kernite-compile"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-core",
 ]
 
 [[package]]
 name = "kernite-core"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "kernite-cpu"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-launch",
 ]
 
 [[package]]
 name = "kernite-cuda"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-launch",
 ]
 
 [[package]]
 name = "kernite-dense"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-cuda",
  "kernite-macros",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "kernite-graph"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-cpu",
  "kernite-cuda",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "kernite-graph-engine"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-cpu",
  "kernite-cuda",
@@ -312,22 +312,22 @@ dependencies = [
 
 [[package]]
 name = "kernite-lang"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "kernite-launch"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "kernite-macros"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite",
 ]
 
 [[package]]
 name = "kernite-ptx"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-build",
  "kernite-compile",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "kernite-x86"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "kernite-build",
  "kernite-compile",
