@@ -111,11 +111,13 @@ type Copies = Vec<Beside<Buffer<u8>, Frozen8>>;
 /// that it does not fill.
 type Swap = (Option<usize>, usize);
 
-/// Swaps of a layer's cache, a round's at most, and the copies of their experts `e` to a stage.
+/// Swaps of a layer's cache, a round's at most, and the copies of their experts `e` to a stage: the spare, or one of
+/// the others.
 struct Swaps {
     layer: usize,
     swaps: Vec<Swap>,
     copies: Copies,
+    spare: bool,
 }
 
 /// What the GPU streams the experts with.
@@ -125,6 +127,11 @@ pub struct Stream {
     /// The stages that no copy holds: each the layout's bytes of a round's experts, of each matrix of each node,
     /// `[m * nodes + p]`, of `room` bytes, room for a round's experts of either format. There are [`STAGES`].
     stages: Vec<Vec<Buffer<u8>>>,
+    /// The stage that swaps take beside, where no copy holds it: of a batch's steps, the only one, so that the
+    /// stream keeps its [`STAGES`].
+    spare: Vec<Vec<Buffer<u8>>>,
+    /// Whether the steps are a batch's, whose experts the GPU streams.
+    pub batching: bool,
     room: Vec<usize>,
     /// How many experts a round has.
     pub round: usize,
@@ -180,6 +187,8 @@ impl Stream {
         Ok(Stream {
             frozen: vec![],
             stages: (0..STAGES).map(|_| stage()).collect::<Result<_>>()?,
+            spare: vec![stage()?],
+            batching: false,
             room,
             round,
             copying: VecDeque::new(),
@@ -231,10 +240,12 @@ impl Stream {
     }
 
     /// Starts the swaps of each layer's cache, `swaps[i]` `(out, e)` each: the GPU copies each expert `e` from the
-    /// nodes beside the runs, as many of a layer's at a time as a stage holds, into the stages that no copy holds, and
-    /// [`land`](Stream::land) puts them in the slots of the experts `out`. A swap that takes the host's reads of the
-    /// checkpoint and a wait for the copies between two runs kept the GPU waiting 80 ms after a prompt, where it put 81
-    /// experts in the cache, and 12 to 24 ms after each 32 tokens of the next 100.
+    /// nodes beside the runs, as many of a layer's at a time as a stage holds, into the stages that no copy holds, of
+    /// a batch's steps the spare alone, and [`land`](Stream::land) puts them in the slots of the experts `out`. A swap
+    /// that takes the host's reads of the checkpoint and a wait for the copies between two runs kept the GPU waiting
+    /// 80 ms after a prompt, where it put 81 experts in the cache, and 12 to 24 ms after each 32 tokens of the next
+    /// 100. Of a prompt of 8192 tokens in 4 steps, where the swaps after a step took the stages that the next streams
+    /// in, it waited 106 ms for them, and 1.86 s took 1.79 with a spare.
     pub fn swap(&mut self, cuda: &Cuda, swaps: &[Vec<(usize, usize)>]) -> Done {
         for (layer, swaps) in swaps.iter().enumerate() {
             for round in swaps.chunks(self.holds(layer)) {
@@ -269,10 +280,18 @@ impl Stream {
         !(self.waiting.is_empty() && self.swapping.is_empty())
     }
 
-    /// Starts the copies of the swaps waiting, as many rounds as there are stages that no copy holds.
+    /// Starts the copies of the swaps waiting, as many rounds as there are stages that no copy holds: of a batch's
+    /// steps, the spare's alone.
     fn copy_swaps(&mut self, cuda: &Cuda) -> Done {
         while !self.waiting.is_empty() {
-            let Some(stage) = self.stages.pop() else { break };
+            let (stage, spare) = match (self.spare.pop(), self.batching) {
+                (Some(stage), _) => (stage, true),
+                (None, true) => break,
+                (None, false) => match self.stages.pop() {
+                    Some(stage) => (stage, false),
+                    None => break,
+                },
+            };
             let (layer, swaps) = self.waiting.pop_front().ok_or("no swaps waiting")?;
             let frozen = self.frozen.get(layer).ok_or("a layer past the frozen experts")?;
             let nodes = frozen.len();
@@ -284,14 +303,16 @@ impl Stream {
                     swaps.iter().enumerate().map(|(z, &(_, e))| (z * each, e * each..(e + 1) * each)).collect();
                 copies.push(cuda.copy_beside(to, Rc::clone(from), &pieces)?);
             }
-            self.swapping.push_back(Swaps { layer, swaps, copies });
+            self.swapping.push_back(Swaps { layer, swaps, copies, spare });
         }
         Ok(())
     }
 
     /// Puts in their slots of the caches, `cached`, the experts of the swaps whose copies have ended, or with `all` of
-    /// every swap started, as the GPU puts back the experts it streams, in the kernels' order: the runs before see the
-    /// experts that the slots held, and those after the experts swapped in, as the tables and the nodes then say.
+    /// every swap started, and of a batch's steps of every swap started before one of the stages that the stream
+    /// takes, as the GPU puts back the experts it streams, in the kernels' order: the work before sees the experts
+    /// that the slots held, and the work after the experts swapped in, as the tables and the nodes then say, so that
+    /// no node's work may be in flight.
     pub fn land(&mut self, (cuda, k, hp): (&Cuda, &Kernels, &Hp), cached: &[RefCell<Cached>], all: bool) -> Done {
         let (n, nff) = (hp.n_embd, hp.n_ff_exp);
         loop {
@@ -300,10 +321,11 @@ impl Stream {
             for copy in &front.copies {
                 ended = ended && copy.done()?;
             }
-            if !(all || ended) {
+            let taken = self.batching && self.swapping.iter().any(|s| !s.spare);
+            if !(all || ended || taken) {
                 return Ok(());
             }
-            let Swaps { layer, swaps, copies } = self.swapping.pop_front().ok_or("no swaps copied")?;
+            let Swaps { layer, swaps, copies, spare } = self.swapping.pop_front().ok_or("no swaps copied")?;
             let mut stage = Vec::with_capacity(copies.len());
             for copy in copies {
                 stage.push(copy.join()?.0);
@@ -333,7 +355,11 @@ impl Stream {
             let held = c.held.all();
             retable(k, &mut c.table, &before, &held)?;
             drop(c);
-            self.stages.push(stage);
+            if spare {
+                self.spare.push(stage)
+            } else {
+                self.stages.push(stage)
+            }
             self.copy_swaps(cuda)?;
         }
     }

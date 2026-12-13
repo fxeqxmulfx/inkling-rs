@@ -84,7 +84,8 @@ pub struct Given {
     pub cuda: Cuda,
     pub kernels: Rc<Kernels>,
     pub weights: Rc<Weights>,
-    /// Each layer's cache of experts, which a swap changes between runs, whose calls read it as they run.
+    /// Each layer's cache of experts, which a swap changes between runs, and a batch's steps at a visit's start too,
+    /// whose calls read it as they run.
     pub cached: Vec<RefCell<experts::Cached>>,
     /// Each layer's experts at each node.
     pub at_nodes: Vec<Vec<Arc<Experts<Near<u8>>>>>,
@@ -1597,8 +1598,12 @@ impl Memory {
             if let (false, Some(st)) = (alone, &given.stream) {
                 let (ip, mut guessed) = (v.ip, vec![]);
                 gpu.call(g, &mut m.guess, move |guess| -> Done {
+                    // First the swaps whose copies have ended, in their slots before the routing reads them: no node
+                    // works, as the sum of the visit before waited for them.
+                    let mut st = st.borrow_mut();
+                    st.land((cuda, &given.kernels, &given.hp), &given.cached, false)?;
                     let held = given.cached[ip].borrow().held.all();
-                    st.borrow_mut().prefetch(cuda, ip, &held, &mut guessed)?;
+                    st.prefetch(cuda, ip, &held, &mut guessed)?;
                     guess.fill(NONE);
                     guess.iter_mut().zip(&guessed).for_each(|(at, &e)| *at = e as u32);
                     Ok(())

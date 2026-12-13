@@ -813,9 +813,13 @@ impl Engine {
             self.rebatch(REST)?;
         }
         let batch = (!alone).then_some((t, cycle));
-        // A batch's step may stream experts, in the stages that swaps take.
+        // A batch's step may stream experts, in the stages that swaps take: those it waits for, and the swaps
+        // after take the spare alone, which the step puts in their slots as their copies end.
+        if let Some(stream) = &self.graph.env().stream {
+            stream.borrow_mut().batching = !alone;
+        }
         if !alone {
-            self.land(true)?;
+            self.land(false)?;
         }
         let written = self.graph.turn(batch.map_or(page(t, cycle), |_| BATCHES)) && (alone || self.batched == batch);
         self.wrote = !written;

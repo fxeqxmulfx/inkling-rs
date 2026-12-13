@@ -1159,6 +1159,38 @@ mod tests {
         }
     }
 
+    /// Where the GPU streams a batch's experts, the cache's swaps after a batch's step take the spare stage beside
+    /// the next, which puts them in their slots at visits' starts as their copies end: the experts chosen come into
+    /// the cache as a prompt of 5 steps is fed, and the logits of the prompt and of a token decoded after are the
+    /// reference's, as close as [`PROMPT`] says. The router of each layer chooses the same experts for every token.
+    /// It runs where a GPU is.
+    #[test]
+    fn swaps_beside_a_prompts_steps_give_the_references_logits() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(4);
+        let dir = Scratch::new("swaps_beside");
+        s.write(&dir.0).unwrap();
+        let prompt: Vec<u32> = (0..320).map(|i| (i * 7 % 50) as u32).collect();
+        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 512);
+        let want =
+            [reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.feed(&[21, 3], &mut |_, _| {}).unwrap().0];
+        let options = Options { ctx: 512, nodes: Some(2), slots: Some(USED), batch: Some(64), ..Options::default() };
+        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        let got = [engine.feed(&prompt, &mut |_, _| {}).unwrap().0, engine.feed(&[21, 3], &mut |_, _| {}).unwrap().0];
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            let (worst, most) = apart(got, want);
+            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
+        }
+        let chosen = |i: usize, e: usize| (e + 5 * i).is_multiple_of(16);
+        for (i, held) in engine.held().iter().enumerate() {
+            let wanted: Vec<bool> = (0..held.len()).map(|e| chosen(i, e)).collect();
+            assert_eq!(held, &wanted, "the experts of layer {i} that the cache holds");
+        }
+    }
+
     /// The reference's decoder goes back as it starts again: its script's logits are those of the same tokens fed
     /// to a new sequence.
     #[test]
