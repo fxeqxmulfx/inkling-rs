@@ -86,8 +86,9 @@ pub mod kernels {
     /// that `far` keeps in `held` and `stats`, which a launch of 0 does not read. The output, times the sigmoid of its
     /// gate, goes to `out` `[tokens][3072]`, dimension `16 m + i` of head `3 ctaid.x + j` at `1024 j + 128 m + 16
     /// ctaid.x + i`, as `reduce` writes it. Rows past the keys written may be read, so the caches are zeros before.
-    /// Of 168 registers at most, 4 blocks an SM, as many as its shared memory holds: though some spill, a prefill of
-    /// 8192 tokens took 143 ms of flash, of 200 registers 160 and of 224, 3 blocks an SM, 162.
+    /// Of 168 registers at most, 4 blocks an SM, as many as its shared memory holds: though 8 bytes spill, a prefill of
+    /// 8192 tokens took 133 ms of flash; of 200 registers, before the stages' addresses were constants, 160, and of
+    /// 224, 3 blocks an SM, 162.
     #[maxnreg(168)]
     pub extern "ptx-kernel" fn flash(
         q: *const f32,
@@ -121,10 +122,12 @@ pub mod kernels {
         // them for the scores' products: lane L has rows `L + 32 (4 nt + cg)`, of key `8 nt + L % 8` and dimensions `8
         // (4 cg + L / 8)` on.
         let (kt0, kt1, kt2): (shared<[u32; 1024], 16>, shared<[u32; 1024], 16>, shared<[u32; 1024], 16>);
-        // Of each stage, lane `c + 4 g` reads a row of each from `mine` and `kmine` on; it copies key `g + 8 h`'s
-        // dimensions `8 (c + 4 q)` on to a row of V from `vput` on, and of K from `kput` on. The stages are variables
-        // of their own, which kernite tells apart where a copy to one is in flight while the warps read another.
-        let (mine, kmine, vput, kput): ([u32; 3], [u32; 3], [u32; 3], [u32; 3]);
+        // Of each stage, lane `c + 4 g` reads a row of each from `mine` on past the stage's start, and copies key `g +
+        // 8 h`'s dimensions `8 (c + 4 q)` on to a row of each from `put` on past it. The stages are variables of their
+        // own, which kernite tells apart where a copy to one is in flight while the warps read another: each address
+        // is worked out where it is used, of the stage's own, a constant that the load or the copy takes. Of 12
+        // registers that held them, ptxas spilled some, and the warps waited for them at each `ldmatrix`.
+        let (mine, put): (u32, u32);
         let j: u32;
         let (kp, vp): (u64, u64);
         mov.u64(kp, k);
@@ -132,34 +135,10 @@ pub mod kernels {
         mov.u32(c, tid.x);
         mov.u32(g, tid.y);
         mov.u32(j, tid.z);
-        for st in 0..3 {
-            if st == 0 {
-                mov.u32(e, vs0);
-            }
-            if st == 1 {
-                mov.u32(e, vs1);
-            }
-            if st == 2 {
-                mov.u32(e, vs2);
-            }
-            mad.lo.u32(mine[st], g, 64, e);
-            mad.lo.u32(mine[st], c, 16, mine[st]);
-            mad.lo.u32(vput[st], g, 16, e);
-            mad.lo.u32(vput[st], c, 128, vput[st]);
-            if st == 0 {
-                mov.u32(e, kt0);
-            }
-            if st == 1 {
-                mov.u32(e, kt1);
-            }
-            if st == 2 {
-                mov.u32(e, kt2);
-            }
-            mad.lo.u32(kmine[st], g, 64, e);
-            mad.lo.u32(kmine[st], c, 16, kmine[st]);
-            mad.lo.u32(kput[st], g, 16, e);
-            mad.lo.u32(kput[st], c, 128, kput[st]);
-        }
+        mul.lo.u32(mine, g, 64);
+        mad.lo.u32(mine, c, 16, mine);
+        mul.lo.u32(put, g, 16);
+        mad.lo.u32(put, c, 128, put);
         // Each stage zero: a copy past the cache leaves a row as it was, zero or a key before, which a key of weight 0
         // then reads.
         let zero: u32;
@@ -180,19 +159,40 @@ pub mod kernels {
         if past {
             bra(zero_k);
         }
+        let (vat, kat): (u32, u32);
         for st in 0..3 {
+            if st == 0 {
+                mov.u32(vat, vs0);
+            }
+            if st == 1 {
+                mov.u32(vat, vs1);
+            }
+            if st == 2 {
+                mov.u32(vat, vs2);
+            }
+            add.u32(vat, vat, put);
             for h in 0..2 {
                 for q in 0..4 {
-                    st.shared.v4.b32([vput[st] + (512 * h + 1024 * q) as u32], (zero, zero, zero, zero));
+                    st.shared.v4.b32([vat + (512 * h + 1024 * q) as u32], (zero, zero, zero, zero));
                 }
             }
         }
         bra(zeroed);
         label(zero_k);
         for st in 0..3 {
+            if st == 0 {
+                mov.u32(kat, kt0);
+            }
+            if st == 1 {
+                mov.u32(kat, kt1);
+            }
+            if st == 2 {
+                mov.u32(kat, kt2);
+            }
+            add.u32(kat, kat, put);
             for h in 0..2 {
                 for q in 0..4 {
-                    st.shared.v4.b32([kput[st] + (2048 * h + 512 * q) as u32], (zero, zero, zero, zero));
+                    st.shared.v4.b32([kat + (2048 * h + 512 * q) as u32], (zero, zero, zero, zero));
                 }
             }
         }
@@ -390,7 +390,17 @@ pub mod kernels {
                 } else {
                     mov.u32(frow, (16 * ahead) as u32);
                 }
-                copy(kp, vp, frow, c, g, j, kvh, cv16, vput[ahead], kput[ahead]);
+                if ahead == 0 {
+                    mov.u32(vat, vs0);
+                    mov.u32(kat, kt0);
+                }
+                if ahead == 1 {
+                    mov.u32(vat, vs1);
+                    mov.u32(kat, kt1);
+                }
+                add.u32(vat, vat, put);
+                add.u32(kat, kat, put);
+                copy(kp, vp, frow, c, g, j, kvh, cv16, vat, kat);
                 cp.r#async.commit_group();
             }
             label(each_triple);
@@ -428,7 +438,21 @@ pub mod kernels {
                 } else {
                     mov.u32(frow, fk);
                 }
-                copy(kp, vp, frow, c, g, j, kvh, cv16, vput[(st + 2) % 3], kput[(st + 2) % 3]);
+                if (st + 2) % 3 == 0 {
+                    mov.u32(vat, vs0);
+                    mov.u32(kat, kt0);
+                }
+                if (st + 2) % 3 == 1 {
+                    mov.u32(vat, vs1);
+                    mov.u32(kat, kt1);
+                }
+                if (st + 2) % 3 == 2 {
+                    mov.u32(vat, vs2);
+                    mov.u32(kat, kt2);
+                }
+                add.u32(vat, vat, put);
+                add.u32(kat, kat, put);
+                copy(kp, vp, frow, c, g, j, kvh, cv16, vat, kat);
                 cp.r#async.commit_group();
                 // The biases of distance d, row `ki + qt + pk` of `proj`: none where the tile's nearest key and query,
                 // its first key and the warp's first query, are further apart than the profiles go, `first + 16 y -
@@ -470,6 +494,20 @@ pub mod kernels {
                 }
                 // Of keys `8 nt` on, dimensions `32 cg` on: the second operands of the products of dimensions `16 (2 cg
                 // + h)` on.
+                if st == 0 {
+                    mov.u32(vat, vs0);
+                    mov.u32(kat, kt0);
+                }
+                if st == 1 {
+                    mov.u32(vat, vs1);
+                    mov.u32(kat, kt1);
+                }
+                if st == 2 {
+                    mov.u32(vat, vs2);
+                    mov.u32(kat, kt2);
+                }
+                add.u32(vat, vat, mine);
+                add.u32(kat, kat, mine);
                 for nt in 0..2 {
                     for cg in 0..4 {
                         let kf: [f16x2; 4];
@@ -479,7 +517,7 @@ pub mod kernels {
                             .m8n8
                             .x4
                             .shared
-                            .b16((kf[0], kf[1], kf[2], kf[3]), [kmine[st] + (512 * (4 * nt + cg)) as u32]);
+                            .b16((kf[0], kf[1], kf[2], kf[3]), [kat + (512 * (4 * nt + cg)) as u32]);
                         for h in 0..2 {
                             let ks = 2 * cg + h;
                             mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
@@ -623,7 +661,7 @@ pub mod kernels {
                         .x4
                         .trans
                         .shared
-                        .b16((lo[0], lo[1], lo[2], lo[3]), [mine[st] + (1024 * mu) as u32]);
+                        .b16((lo[0], lo[1], lo[2], lo[3]), [vat + (1024 * mu) as u32]);
                     ldmatrix
                         .sync
                         .aligned
@@ -631,7 +669,7 @@ pub mod kernels {
                         .x4
                         .trans
                         .shared
-                        .b16((hi[0], hi[1], hi[2], hi[3]), [mine[st] + (1024 * mu + 512) as u32]);
+                        .b16((hi[0], hi[1], hi[2], hi[3]), [vat + (1024 * mu + 512) as u32]);
                     for z in 0..2 {
                         let mt = 2 * mu + z;
                         for n in 0..2 {
