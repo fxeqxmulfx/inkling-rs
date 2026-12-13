@@ -138,12 +138,14 @@ fn att_order(wo: &[u16], n: usize) -> Vec<u32> {
 }
 
 /// The relative profiles `rel`, BF16 `[16][extent]`, as `flash` reads them: `[pad + extent][16]` as words, two values
-/// each, the first in the low half, the first `pad` rows 0.
+/// each, the first in the low half, values `2i` and `2i + 1` at word `2 (i % 4) + i / 4`, so that a lane's operand of
+/// an `mma`, values 2c and 2c + 1 and 8 after, is 8 bytes; the first `pad` rows 0.
 fn profiles(rel: &[u16], extent: usize, pad: usize) -> Vec<u32> {
     let mut words = vec![0u32; (pad + extent) * REL / 2];
     for (d, row) in words[pad * REL / 2..].as_chunks_mut::<{ REL / 2 }>().0.iter_mut().enumerate() {
-        for (i, w) in row.iter_mut().enumerate() {
-            *w = u32::from(rel[2 * i * extent + d]) | u32::from(rel[(2 * i + 1) * extent + d]) << 16;
+        for i in 0..REL / 2 {
+            row[2 * (i % 4) + i / 4] =
+                u32::from(rel[2 * i * extent + d]) | u32::from(rel[(2 * i + 1) * extent + d]) << 16;
         }
     }
     words
@@ -431,14 +433,15 @@ mod tests {
         assert_eq!(att_col(4, 37), 1024 + 128 * 2 + 16 + 5);
     }
 
-    /// Row `pad + d` of the profiles as `flash` reads them has value `i` of distance `d`, and the rows before are 0.
+    /// Row `pad + d` of the profiles as `flash` reads them has value `i` of distance `d` at its word `2 (i / 2 % 4) +
+    /// i / 8`, and the rows before are 0.
     #[test]
     fn the_profiles_are_by_distance_after_the_pad() {
         let (extent, pad) = (5, 3);
         let rel: Vec<u16> = (0..REL * extent).map(|i| i as u16 + 1).collect();
         let words = profiles(&rel, extent, pad);
         assert_eq!(words.len(), (pad + extent) * REL / 2);
-        let value = |row: usize, i: usize| (words[row * REL / 2 + i / 2] >> (16 * (i % 2))) as u16;
+        let value = |row: usize, i: usize| (words[row * REL / 2 + 2 * (i / 2 % 4) + i / 8] >> (16 * (i % 2))) as u16;
         for i in 0..REL {
             for row in 0..pad {
                 assert_eq!(value(row, i), 0);
