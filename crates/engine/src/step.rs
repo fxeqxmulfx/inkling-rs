@@ -2353,12 +2353,6 @@ impl Memory {
             m.token_experts(g, given, gpu, cpus, v, t);
             return Ok(());
         }
-        // The input of the tokens that the nodes have experts of, to the host in BF16, while node 0 groups the others'.
-        let access = (m.places.part(..t * USED), m.xn.part(..tn), m.xb_host.part_mut(..tn / 2));
-        gpu.call(g, access, move |(places, xn, mut xb)| -> Done {
-            let octs = (n / 8) as u32;
-            Ok(k.experts.to_host(Grid::of([t, 1, 1], [128, 1, 1]), &places, &xn, &mut xb, t, octs)?)
-        });
         // The cache's experts, in items that the host groups; and those that the GPU streams, chosen by what each part
         // costs, in rounds of items after them.
         let (held, slots) = (given.cached[ip].borrow().held.clone(), given.cached[ip].borrow().slots);
@@ -2411,6 +2405,15 @@ impl Memory {
                 k.vector.copy_words(gt, &toks, &mut tk, nt)?;
             }
             Ok(k.vector.copy_words(gr, &rows, &mut r, nr)?)
+        });
+        // The input of the tokens that the nodes have experts of, whose pairs have no row of the GPU's, to the host in
+        // BF16. Of a prompt of 8192 tokens, 28% of the tokens of a visit had an expert that the cache did not hold, and
+        // 3.9% one that the GPU did not stream either: copied before the grouping, they slowed the bus's copies of the
+        // experts.
+        let access = (m.rows.part(..t * USED), m.xn.part(..tn), m.xb_host.part_mut(..tn / 2));
+        gpu.call(g, access, move |(rows, xn, mut xb)| -> Done {
+            let octs = (n / 8) as u32;
+            Ok(k.experts.to_host(Grid::of([t, 1, 1], [128, 1, 1]), &rows, &xn, &mut xb, t, octs)?)
         });
         // The copies of the experts that the GPU streams, beside the work of the cache's.
         if let Some(st) = &given.stream {

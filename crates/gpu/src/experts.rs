@@ -399,7 +399,7 @@ pub mod kernels {
         label(copied);
     }
 
-    /// Of token `ctaid.x` of `tokens`, one of whose 8 experts `places` `[tokens][8]` gives no slot, `u32::MAX`: its
+    /// Of token `ctaid.x` of `tokens`, one of whose 8 pairs `places` `[tokens][8]` gives no place, `u32::MAX`: its
     /// input `x_n` `[tokens][octs]`, runs of 8 floats, as BF16 into `x_b` `[tokens][octs][4]`, two a word, the first in
     /// the low half, memory that the host reads, for the experts that the CPUs have. The bus took 592 us of a step of
     /// 2048 tokens to move them as floats, which the nodes waited for. Each warp stores 32 runs one after another, 512
