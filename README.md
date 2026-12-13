@@ -10,8 +10,10 @@ serves an OpenAI-compatible API and llama.cpp's chat UI.
 
 The model is a mixture of experts (128 experts, 8 per token) whose middle layers run three times per token; its
 checkpoint is 19 GB, more than most GPUs hold. The GPU keeps the dense weights, the caches of K and V, and as many
-experts as the rest of its memory holds; the CPU runs the others. This engine replaces the one before it, whose speeds
-the README gave; its own are to be measured.
+experts as the rest of its memory holds; the CPU runs the others. On this PC, an RTX 5070 Ti of 16 GB on PCIe 3 x16
+and two Xeon E5-2680 v4 (two NUMA nodes of 14 cores), it reads a prompt of 8K tokens at 5296 tokens a second, and of
+32K at 4869; it decodes at 117 t/s, and with its drafter, Rust code at 222 to 242 and English prose at 167 to 169
+(below).
 
 ## Requirements
 
@@ -218,21 +220,24 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   commits the step's taps of those, and guesses after the next, in the same graph. Its head takes the rows of the 32768
   tokens the model writes the most, the 6th of the vocabulary (`crates/engine/src/guessed.bits`). The engine times its
   cycles and its steps of a token, and pauses the cycles while their tokens come slower, twice as long each time. On
-  this PC, past 2000 tokens of a prompt, it decodes Rust code with `--draft 7` at 181 to 196 tokens a second, of 3.7 to
-  4.3 tokens a cycle, and English prose at 136, of 2.1 tokens a cycle, where plain steps decode 102. A cycle of no guess
-  takes 14.6 ms where a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2 ms each; and its
-  700 MB take 160 experts from the cache. A sampled decoding's cycle, of a draw on the GPU, is speculative sampling of a
-  drafter that guesses one token: the draw after each token takes the guess after it with its chance, and of a guess it
-  does not take, another token with its chance of the others, so that each token is drawn with its chance. Its tokens
-  differ from run to run, of a seed too: a cycle draws as many numbers as it has tokens, which the engine's pacing of
-  its cycles by their times sets. At temperature 1.0 with `--draft 7`, of five runs, Rust code decodes at 109 to 191
-  t/s, 128 the median, of 1.6 to 3.4 tokens a cycle, and English prose at 146 in each of two, of 2.0, where plain steps
-  decode 109.6 and 109 to 111.
-- Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in
-  f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: on Blackwell,
-  NVFP4's in FP4 with the block scales, the inputs as two terms of NVFP4, the second of what the first leaves, each
-  term times the expert's codes; on Ampere, in f16. The nodes take the others grouped by expert, 4, 2 or 1 tokens at
-  once.
+  this PC, past 2000 tokens of a prompt, it decodes Rust code with `--draft 7` at 222 to 242 tokens a second, of 3.5 to
+  4.0 tokens a cycle, and English prose at 167 to 169, of 2.2 tokens a cycle, where plain steps decode it at 119. A
+  cycle of no guess takes 14.6 ms where a plain step takes 10: the drafter's layers, and its heads of its N guesses, 0.2
+  ms each; and its 700 MB take 160 experts from the cache. A sampled decoding's cycle, of a draw on the GPU, is
+  speculative sampling of a drafter that guesses one token: the draw after each token takes the guess after it with its
+  chance, and of a guess it does not take, another token with its chance of the others, so that each token is drawn with
+  its chance. Its tokens differ from run to run, of a seed too: a cycle draws as many numbers as it has tokens, which
+  the engine's pacing of its cycles by their times sets. At temperature 1.0 with `--draft 7`, of three runs, Rust code
+  decodes at 137 to 145 t/s, of 2.0 tokens a cycle, and English prose at 146 and 161 of two, of 2.0 and 2.3, where plain
+  steps decode 110.
+- Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in f16,
+  and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: on Blackwell, NVFP4's
+  in FP4 with the block scales, the inputs as two terms of NVFP4, the second of what the first leaves, each term times
+  the expert's codes; on Ampere, in f16. The nodes take the others grouped by expert, 4, 2 or 1 tokens at once. A
+  product whose blocks fill the GPU stages 128 rows and 128 tokens in shared memory, kernite-dense's `gemm_shared`: on
+  this PC, of a step of 2048 tokens, the queries' product takes 739 us where `gemm` took 955. A batch's controller makes
+  its sums of the gates, of its forget and gain rows, on the tensor cores itself, in 72 us where a product of them and
+  the controller took 122.
 - Streaming: where the GPU's cache cannot hold every expert, the GPU streams those of a batch that the nodes would
   take longer for: the experts with the most tokens, as many as make the longer of the two parts shortest, by the
   bytes of an expert over the speed of a copy measured at load, and a node's time for a group of tokens, which the
@@ -243,23 +248,23 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   stages in turn: a batch's first two rounds while the GPU runs its cache's experts, and each round after while it
   runs the round before. The nodes' memory is page-locked once before it is written, as the system would otherwise
   move pages that it holds for movable memory off their node as it locks them. On this PC's RTX 5070 Ti, held to 1800
-  MiB free, a 2K prompt reads at 226 t/s (75 without), and a 4K one at 223 with a batch of 256; with all its memory,
-  in steps of 512, an 8K one at 1511 (925 without), and a 16K one at 1470.
+  MiB free, a 2K prompt reads at 261 t/s, and a 4K one at 258 with a batch of 256; with all its memory, in steps of
+  512, an 8K one at 3036, and a 16K one at 2933.
 - Long prompts: a prompt of more than 4 batches takes steps of more tokens, by `--long`, with memory that the cache of
   experts gives back, each layer's least used experts, and the sliding windows' rings made again for them, each window's
   positions copied to the rows they go to; as the prompt ends, the cache takes back as many, the most used first, read
   from the checkpoint as swaps are, and swaps as many more as the steps of a batch would have. A larger step gives each
   expert more tokens, and does the work that does not grow with them fewer times. On this PC's RTX 5070 Ti, a 4K prompt
-  reads at 1625 t/s (1414 in steps of 512), an 8K one at 1819 (1498), a 16K one at 1872 (1485) and a 32K one at 1808
-  (1326), and the tokens after decode as fast; held to 7000 MiB free, an 8K one at 1300 (656), and to 3500 MiB, at 474
-  (462).
+  reads at 5005 t/s (2935 in steps of 512), an 8K one at 5296 (3036), a 16K one at 5256 (2933) and a 32K one at 4869
+  (2773), and the tokens after decode about as fast; held to 7000 MiB free, an 8K one at 2386 (897), and to 3500 MiB,
+  at 577 (578).
 - Long decodings: past 256 tokens decoded after a prompt, the steps take 16 tokens at most, and the cache takes the
   memory of the batch's, read as the long prompt's end reads them, or where the GPU streams experts copied from the
   nodes beside the steps as swaps are, until a prompt of more tokens takes it back. On this PC, the cache holds some 90
   experts more, the GPU's 98.6% of the routing's experts where it held 97.9% with the drafter; giving the memory and
   reading the experts, and writing the graph's pages again, took some 100 ms, of which the reads, 74 ms, are now
   copies beside the steps: of 1024 tokens decoded with `--draft 7`, English prose decodes at 170.6 t/s where it did at
-  169.5, and plain steps at 101.4 where they did at 100.7.
+  169.5, and plain steps at 101.4 where they did at 100.7, and now at 193.1 and 119.4.
 - The CPU's experts: each NUMA node holds, in its own memory, a range of each expert's pairs of gate and up rows, whole
   groups of 64, and the down columns of the same pairs, in a layout of groups of 64 values that its AVX2 kernels decode
   exactly: 32 bytes of NVFP4 codes and 4 of scales, or 64 bytes of MXFP8 codes and 2 of scales. A node computes its
