@@ -500,11 +500,12 @@ impl Stream {
                 Nvfp4 => Scales::Nvfp4(&self.halves[m]),
                 Mxfp8 => Scales::Mxfp8(&self.bytes[m]),
             };
-            let mut a = act.part_mut(32 * to * nff..32 * end * nff)?;
+            // Of halves two a word, 32 pairs an item.
+            let mut a = act.part_mut(16 * to * nff..16 * end * nff)?;
             let (gu, down) = ((&self.codes[0], scales(0)), (&self.codes[1], scales(1)));
             let q = (&mut *qc, &mut *qs, &mut *qg);
             products::<1>(k, hp, gu, &c.factors[0], self.round, mine, x, &mut a, count, tokens, q)?;
-            let mut out = y.part_mut(32 * to * n..32 * end * n)?;
+            let mut out = y.part_mut(16 * to * n..16 * end * n)?;
             let q = (&mut *qc, &mut *qs, &mut *qg);
             products::<0>(k, hp, down, &c.factors[1], self.round, mine, &a, &mut out, count, tokens, q)?;
             (first, self.streamed) = (end, self.streamed + round.len());

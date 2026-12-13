@@ -543,8 +543,8 @@ pub struct Memory {
     att_xn: Mem<Buffer<f32>>,
     a: Mem<Buffer<f32>>,
     /// The router's logits, the experts, their weights and their slots of the cache, `[t][8]`; the cache's experts'
-    /// activations and outputs, of a token `[8][nff]` and `[8][n]`, and of a batch of its pairs' rows, are in
-    /// `qproj_act` and `ins_y`.
+    /// activations and outputs, of a token `[8][nff]` and `[8][n]`, and of a batch of its pairs' rows, f16 and BF16
+    /// two a word, `[pairs][nff / 2]` and `[pairs][n / 2]`, are in `qproj_act` and `ins_y`.
     logits_r: Mem<Buffer<f32>>,
     ids: Mem<Buffer<u32>>,
     wts: Mem<Buffer<f32>>,
@@ -924,13 +924,13 @@ impl Memory {
             (&mut self.stack, rows * b * n),
             (&mut self.prelude, b * n),
             (&mut self.bank, rows * b * n),
-            (&mut self.ins_y, (3 * b * n).max(pairs.max(USED) * n)),
+            (&mut self.ins_y, (3 * b * n).max(pairs.max(USED) * n / 2)),
             (&mut self.ctl, 4 * b * n),
             (&mut self.both, b * 2 * n),
             (&mut self.gates, b.max(3 * b.min(ALONE)) * GATES),
             (&mut self.msgs, 4 * b * n),
             (&mut self.normed, 3 * b * n),
-            (&mut self.qproj_act, (b * qrows).max(b.min(ALONE) * qkv).max(pairs.max(USED) * nff)),
+            (&mut self.qproj_act, (b * qrows).max(b.min(ALONE) * qkv).max(pairs.max(USED) * nff / 2)),
             (&mut self.kproj_xw, ((b + 4) * kvrows).max(b * n)),
             (&mut self.vproj, (b + 4) * kvrows),
             (&mut self.taus, b),
@@ -1441,9 +1441,10 @@ type Terms<'a, 'b> =
 
 /// The products of `count` items of 32 pairs of a bank of `slots` slots, its `codes` and `scales`, whose experts have
 /// `factors`, of `items` and `toks` as [`group`] gives them: with `UP`, gate and up of the pairs' tokens of `x`
-/// `[tokens][n]`, into the SITU of each pair's in `out` `[pairs][nff]`; else down of the pairs' rows of `x`, into `out`
-/// `[pairs][n]`. Of NVFP4, where the GPU multiplies FP4, `quantize` writes the rows of `x` to `terms` first, which
-/// `group_fp4` multiplies; else the products take `x` as it is, in f16.
+/// `[tokens][n]`, into the SITU of each pair's in `out` `[pairs][nff / 2]`, f16 two a word; else down of the pairs'
+/// rows of `x`, so written, into `out` `[pairs][n / 2]`, BF16 two a word. Of NVFP4, where the GPU multiplies FP4,
+/// `quantize` writes the rows of `x` to `terms` first, which `group_fp4` multiplies; else the products take `x` as it
+/// is, in f16.
 #[allow(clippy::too_many_arguments)]
 fn products<const UP: usize>(
     k: &Kernels,
@@ -1473,7 +1474,12 @@ fn products<const UP: usize>(
         Scales::Nvfp4(s) if tiles % 4 == 0 => {
             let ((xc, xs, xg), steps) = (terms, groups / 2);
             let rows = [32 * count as u32, tokens as u32][UP];
-            ex.quantize(Grid::of([1, (rows as usize).div_ceil(4), 1], [32, 4, 1]), x, xc, xs, xg, steps, rows)?;
+            let q = Grid::of([1, (rows as usize).div_ceil(4), 1], [32, 4, 1]);
+            // The tokens' rows are f32, the pairs' f16.
+            match UP {
+                1 => ex.quantize::<0>(q, x, xc, xs, xg, steps, rows)?,
+                _ => ex.quantize::<1>(q, x, xc, xs, xg, steps, rows)?,
+            }
             let (xc, xs, xg) = (&*xc, &*xs, &*xg);
             let g = Grid::of([tiles / 4, count, 1], [4, 8, 4]);
             ex.group_fp4::<UP>(g, codes, s, factors, items, toks, xc, xs, xg, out, quads, steps, slots, last, beta, lb)?
@@ -2498,12 +2504,12 @@ impl Memory {
         let access = (&m.count, &m.ins_y, m.wts.part(..t * USED), m.rows.part(..t * USED));
         gpu.call(g, (access, m.parts.part(..nodes * tn), m.a.part_mut(..tn)), move |(sums, parts, mut a)| {
             let (count, y, wts, rows) = sums;
-            let (g, pairs, ex) = (each(n, t), 32 * count.iter().sum::<u32>(), &k.experts);
+            let (g, pairs, ex) = (each(n / 2, t), 32 * count.iter().sum::<u32>(), &k.experts);
             match nodes {
-                1 => ex.moe_sum::<1>(g, &y, &wts, &rows, &parts, &mut a, n, t, pairs)?,
-                2 => ex.moe_sum::<2>(g, &y, &wts, &rows, &parts, &mut a, n, t, pairs)?,
-                4 => ex.moe_sum::<4>(g, &y, &wts, &rows, &parts, &mut a, n, t, pairs)?,
-                8 => ex.moe_sum::<8>(g, &y, &wts, &rows, &parts, &mut a, n, t, pairs)?,
+                1 => ex.moe_sum::<1>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
+                2 => ex.moe_sum::<2>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
+                4 => ex.moe_sum::<4>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
+                8 => ex.moe_sum::<8>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
                 _ => return Err(format!("{nodes} nodes; the engine has 1, 2, 4 or 8").into()),
             }
             Done::Ok(())
