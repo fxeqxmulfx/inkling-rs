@@ -1415,18 +1415,38 @@ pub mod kernels {
         mul.rn.f16x2(h, h, sc);
     }
 
-    /// The SITU of a gate and an up, `beta tanh(g / beta) sigmoid(g) lb tanh(u / lb)`, into `g`.
-    fn situ(g: f32, u: f32, beta: f32, lb: f32) {
-        let (t, s): (f32, f32);
-        div.rn.f32(t, g, beta);
-        tanh(t);
+    /// The SITU of a gate and an up, `beta tanh(g / beta) sigmoid(g) lb tanh(u / lb)`, into `g`, of `rb = 1 / beta`
+    /// and `rl = 1 / lb`: each quotient a product, and those of `tanh` and `sigmoid` by `rcp.approx`, of an error of
+    /// an ulp. With `div.rn` and `rcp.rn`, a block of `group_fp4::<1>`'s spent 29% of its time after its products, and
+    /// 2048 tokens' pairs 1438 µs in place of 1258.
+    fn situ(g: f32, u: f32, beta: f32, rb: f32, lb: f32, rl: f32) {
+        let (t, s, e): (f32, f32, f32);
+        mul.rn.f32(t, g, rb);
+        fast_tanh(t);
         mul.rn.f32(t, t, beta);
-        sigmoid(s, g);
-        mul.rn.f32(t, t, s);
-        div.rn.f32(s, u, lb);
-        tanh(s);
+        mul.rn.f32(s, g, -1.442_695);
+        ex2.approx.f32(s, s);
+        add.rn.f32(s, s, 1.0);
+        rcp.approx.f32(e, s);
+        mul.rn.f32(t, t, e);
+        mul.rn.f32(s, u, rl);
+        fast_tanh(s);
         mul.rn.f32(s, s, lb);
         mul.rn.f32(g, t, s);
+    }
+
+    /// `tanh(v)`, into `v`, as [`tanh`] works it out but for its quotient, by `rcp.approx`.
+    fn fast_tanh(v: f32) {
+        let (a, e, d): (f32, f32, f32);
+        abs.f32(a, v);
+        mul.rn.f32(a, a, -2.885_39);
+        ex2.approx.f32(e, a);
+        mov.f32(d, 1.0);
+        sub.rn.f32(d, d, e);
+        add.rn.f32(e, e, 1.0);
+        rcp.approx.f32(e, e);
+        mul.rn.f32(d, d, e);
+        copysign.f32(v, v, d);
     }
 
     /// The f16 pair of the E4M3 codes of bytes `B` and `B + 1` of `w`, the first's in the low half: a code's bits 6..0
@@ -1459,12 +1479,15 @@ pub mod kernels {
         mov.u32(g, tid.y);
         let tiles = 16 - 8 * UP;
         if UP == 1 {
+            let (rb, rl): (f32, f32);
+            rcp.rn.f32(rb, beta);
+            rcp.rn.f32(rl, lb);
             for n in 0..4 {
                 for j in 0..2 {
                     for h in 0..2 {
                         for p in 0..2 {
                             let k = 16 * n + 8 * j + 4 * h + p;
-                            situ(acc[k], acc[k + 2], beta, lb);
+                            situ(acc[k], acc[k + 2], beta, rb, lb, rl);
                             mov.f32(acc[8 * n + 4 * j + 2 * h + p], acc[k]);
                         }
                     }
@@ -2577,16 +2600,26 @@ pub mod kernels {
         for i in 0..64 {
             mov.f32(acc[i], 0.0);
         }
-        // A step's operands: of tile m, `wa` the lane's words of runs `2 s` and `2 s + 1` of rows g and g + 8, and `sa`
-        // the 4 scales of the two runs of the row that the lane gives them of; of tile n, `xb[4 n + 2 t + q]` the
-        // lane's word of term t of the 32 values `32 q` on of the row of `x` of pair g, and `sb[2 n + t]` the term's 4
-        // scales.
-        let (wa, xb): ([b32; 4], [b32; 16]);
-        let (sa, s0, s1): (u32, u32, u32);
+        // A step's operands: of tile m, `wa[4 m..4 m + 4]` the lane's words of runs `2 s` and `2 s + 1` of rows g and
+        // g + 8, and `sa[m]` the 4 scales of the two runs of the row that the lane gives them of; of tile n, `xb[4 n +
+        // 2 t + q]` the lane's word of term t of the 32 values `32 q` on of the row of `x` of pair g, and `sb[2 n + t]`
+        // the term's 4 scales. Zeros first, as a way past the products of a step reads them unloaded.
+        let (wa, xb): ([b32; 16], [b32; 16]);
+        let (sa, s0, s1): ([u32; 4], u32, u32);
         let sb: [u32; 8];
+        for i in 0..16 {
+            mov.b32(wa[i], 0);
+            mov.b32(xb[i], 0);
+        }
+        for i in 0..8 {
+            mov.u32(sb[i], 0);
+        }
+        for i in 0..4 {
+            mov.u32(sa[i], 0);
+        }
         // Round `s` of 4 steps: in its step k, each thread waits for its copies of step `s + k - 3` and the block
         // for all of them, at the barrier, past which each is done with stage k, of step `s + k - 4`, which it copies
-        // step `s + k` into; then it multiplies step `s + k - 3`, of stage `(k + 1) % 4`, where it is one. Round 0
+        // step `s + k` into, as it multiplies step `s + k - 3`, of stage `(k + 1) % 4`, where it is one. Round 0
         // copies steps 0 to 3 alone. The rounds end at the top alone, where the copies in flight are those of the
         // stages the round after reads last.
         let steps3: u32;
@@ -2602,254 +2635,282 @@ pub mod kernels {
             cp.r#async.wait_group(2);
             bar.sync(0);
             add.u32(sc, s, k as u32);
-            setp.ge.u32(past, c, 4);
-            if past {
-                bra(copied);
-            }
-            setp.ge.u32(past, g, 8);
-            if past {
-                bra(copied);
-            }
-            setp.ge.u32(past, w, 4);
-            if past {
-                bra(copied);
-            }
-            setp.gt.u32(past, sq, slots);
-            if past {
-                bra(copied);
-            }
-            setp.gt.u32(past, kh, 1);
-            if past {
-                bra(copied);
-            }
-            setp.gt.u32(past, kq, 1);
-            if past {
-                bra(copied);
-            }
-            setp.gt.u32(past, cq, 1);
-            if past {
-                bra(copied);
-            }
-            setp.gt.u32(past, sg, 7);
-            if past {
-                bra(copied);
-            }
-            setp.gt.u32(past, sh, 1);
-            if past {
-                bra(copied);
-            }
-            mul.lo.u32(sr, sq, rows);
-            mad.lo.u32(dc, kh, 8, sr);
-            mad.lo.u32(ds, sh, 8, sr);
-            if UP == 1 {
-                mad.lo.u32(ds, cq, 16, ds);
-            } else {
-                mad.lo.u32(ds, cq, nx16, ds);
-            }
-            if k == 0 {
-                mov.u32(base, wc0);
-            }
-            if k == 1 {
-                mov.u32(base, wc1);
-            }
-            if k == 2 {
-                mov.u32(base, wc2);
-            }
-            if k == 3 {
-                mov.u32(base, wc3);
-            }
-            add.u32(base, base, wcopy);
-            for m in 0..4 {
-                add.u32(e, dc, rm[m]);
-                mul.lo.u32(e, e, groups);
-                mad.lo.u32(e, sc, 16, e);
-                mad.lo.u32(e, g, 2, e);
-                add.u32(e, e, kq);
-                setp.lt.u32(inside, e, tw);
-                mad.wide.u32(at, e, 16, codes);
-                if inside {
-                    cp.r#async.ca.shared.global([base + (2048 * m) as u32], [at], 16);
+            // In halves h, of tiles 2 h and 2 h + 1: the fragments of step `s + k - 3`, where it is one; the copies of
+            // step `s + k` of the two tiles' codes, and with h = 0 the scales and with h = 1 x's; then the products,
+            // so that the tensor cores work while the warp copies.
+            for h in 0..2 {
+                setp.ge.u32(past, sc, steps3);
+                if past {
+                    bra(fragments);
                 }
-            }
-            if k == 0 {
-                mov.u32(base, ws0);
-            }
-            if k == 1 {
-                mov.u32(base, ws1);
-            }
-            if k == 2 {
-                mov.u32(base, ws2);
-            }
-            if k == 3 {
-                mov.u32(base, ws3);
-            }
-            add.u32(base, base, soff);
-            for j in 0..2 {
-                add.u32(e, ds, rs[j]);
-                mul.lo.u32(e, e, steps);
-                mad.lo.u32(e, sc, 8, e);
-                add.u32(e, e, sg);
-                setp.lt.u32(inside, e, ts);
-                mad.wide.u32(at, e, 4, scales);
-                if inside {
-                    cp.r#async.ca.shared.global([base + (512 * j) as u32], [at], 4);
+                setp.lt.u32(past, sc, 3);
+                if past {
+                    bra(fragments);
                 }
-            }
-            if UP == 1 {
-                setp.gt.u32(past, xq, xrows);
+                if h == 0 {
+                    if kk == 0 {
+                        mov.u32(base, xc0);
+                    }
+                    if kk == 1 {
+                        mov.u32(base, xc1);
+                    }
+                    if kk == 2 {
+                        mov.u32(base, xc2);
+                    }
+                    if kk == 3 {
+                        mov.u32(base, xc3);
+                    }
+                    add.u32(base, base, xread);
+                    for n in 0..4 {
+                        ld.shared
+                            .v4
+                            .b32((xb[4 * n], xb[4 * n + 1], xb[4 * n + 2], xb[4 * n + 3]), [base + (512 * n) as u32]);
+                    }
+                    if kk == 0 {
+                        mov.u32(base, xs0);
+                    }
+                    if kk == 1 {
+                        mov.u32(base, xs1);
+                    }
+                    if kk == 2 {
+                        mov.u32(base, xs2);
+                    }
+                    if kk == 3 {
+                        mov.u32(base, xs3);
+                    }
+                    add.u32(base, base, xsread);
+                    for n in 0..4 {
+                        ld.shared.v2.u32((sb[2 * n], sb[2 * n + 1]), [base + (128 * n) as u32]);
+                    }
+                }
+                for m in 2 * h..2 * h + 2 {
+                    if kk == 0 {
+                        mov.u32(base, wc0);
+                    }
+                    if kk == 1 {
+                        mov.u32(base, wc1);
+                    }
+                    if kk == 2 {
+                        mov.u32(base, wc2);
+                    }
+                    if kk == 3 {
+                        mov.u32(base, wc3);
+                    }
+                    add.u32(base, base, woff);
+                    ldmatrix
+                        .sync
+                        .aligned
+                        .m8n8
+                        .x4
+                        .shared
+                        .b16((wa[4 * m], wa[4 * m + 1], wa[4 * m + 2], wa[4 * m + 3]), [base + (2048 * m) as u32]);
+                    if kk == 0 {
+                        mov.u32(base, ws0);
+                    }
+                    if kk == 1 {
+                        mov.u32(base, ws1);
+                    }
+                    if kk == 2 {
+                        mov.u32(base, ws2);
+                    }
+                    if kk == 3 {
+                        mov.u32(base, ws3);
+                    }
+                    add.u32(base, base, sread);
+                    ld.shared.v2.u32((s0, s1), [base + (512 * (m / 2) + 64 * (m % 2)) as u32]);
+                    selp.b32(sa[m], s1, s0, odd);
+                    and.b32(sa[m], sa[m], 0x7F7F_7F7F);
+                }
+                label(fragments);
+                setp.ge.u32(past, c, 4);
                 if past {
                     bra(copied);
                 }
-            } else {
-                mov.u32(xq, pr);
-            }
-            if k == 0 {
-                mov.u32(base, xc0);
-            }
-            if k == 1 {
-                mov.u32(base, xc1);
-            }
-            if k == 2 {
-                mov.u32(base, xc2);
-            }
-            if k == 3 {
-                mov.u32(base, xc3);
-            }
-            add.u32(base, base, xoff);
-            mad.lo.u32(e, xq, steps, sc);
-            mad.lo.u32(e, e, 4, c);
-            setp.lt.u32(inside, e, tx);
-            mad.wide.u32(at, e, 16, xc);
-            if inside {
-                cp.r#async.ca.shared.global([base], [at], 16);
-            }
-            setp.ge.u32(past, c, 2);
-            if past {
-                bra(copied);
-            }
-            if k == 0 {
-                mov.u32(base, xs0);
-            }
-            if k == 1 {
-                mov.u32(base, xs1);
-            }
-            if k == 2 {
-                mov.u32(base, xs2);
-            }
-            if k == 3 {
-                mov.u32(base, xs3);
-            }
-            add.u32(base, base, xsoff);
-            mad.lo.u32(e, xq, steps, sc);
-            mad.lo.u32(e, e, 2, c);
-            setp.lt.u32(inside, e, tx2);
-            mad.wide.u32(at, e, 4, xs);
-            if inside {
-                cp.r#async.ca.shared.global([base], [at], 4);
-            }
-            label(copied);
-            cp.r#async.commit_group();
-            add.u32(e, s, k as u32);
-            setp.ge.u32(past, e, steps3);
-            if past {
-                bra(computed);
-            }
-            setp.lt.u32(past, e, 3);
-            if past {
-                bra(computed);
-            }
-            if kk == 0 {
-                mov.u32(base, xc0);
-            }
-            if kk == 1 {
-                mov.u32(base, xc1);
-            }
-            if kk == 2 {
-                mov.u32(base, xc2);
-            }
-            if kk == 3 {
-                mov.u32(base, xc3);
-            }
-            add.u32(base, base, xread);
-            for n in 0..4 {
-                ld.shared.v4.b32((xb[4 * n], xb[4 * n + 1], xb[4 * n + 2], xb[4 * n + 3]), [base + (512 * n) as u32]);
-            }
-            if kk == 0 {
-                mov.u32(base, xs0);
-            }
-            if kk == 1 {
-                mov.u32(base, xs1);
-            }
-            if kk == 2 {
-                mov.u32(base, xs2);
-            }
-            if kk == 3 {
-                mov.u32(base, xs3);
-            }
-            add.u32(base, base, xsread);
-            for n in 0..4 {
-                ld.shared.v2.u32((sb[2 * n], sb[2 * n + 1]), [base + (128 * n) as u32]);
-            }
-            for m in 0..4 {
-                if kk == 0 {
+                setp.ge.u32(past, g, 8);
+                if past {
+                    bra(copied);
+                }
+                setp.ge.u32(past, w, 4);
+                if past {
+                    bra(copied);
+                }
+                setp.gt.u32(past, sq, slots);
+                if past {
+                    bra(copied);
+                }
+                setp.gt.u32(past, kh, 1);
+                if past {
+                    bra(copied);
+                }
+                setp.gt.u32(past, kq, 1);
+                if past {
+                    bra(copied);
+                }
+                setp.gt.u32(past, cq, 1);
+                if past {
+                    bra(copied);
+                }
+                setp.gt.u32(past, sg, 7);
+                if past {
+                    bra(copied);
+                }
+                setp.gt.u32(past, sh, 1);
+                if past {
+                    bra(copied);
+                }
+                mul.lo.u32(sr, sq, rows);
+                mad.lo.u32(dc, kh, 8, sr);
+                mad.lo.u32(ds, sh, 8, sr);
+                if UP == 1 {
+                    mad.lo.u32(ds, cq, 16, ds);
+                } else {
+                    mad.lo.u32(ds, cq, nx16, ds);
+                }
+                if k == 0 {
                     mov.u32(base, wc0);
                 }
-                if kk == 1 {
+                if k == 1 {
                     mov.u32(base, wc1);
                 }
-                if kk == 2 {
+                if k == 2 {
                     mov.u32(base, wc2);
                 }
-                if kk == 3 {
+                if k == 3 {
                     mov.u32(base, wc3);
                 }
-                add.u32(base, base, woff);
-                ldmatrix.sync.aligned.m8n8.x4.shared.b16((wa[0], wa[1], wa[2], wa[3]), [base + (2048 * m) as u32]);
-                if kk == 0 {
-                    mov.u32(base, ws0);
-                }
-                if kk == 1 {
-                    mov.u32(base, ws1);
-                }
-                if kk == 2 {
-                    mov.u32(base, ws2);
-                }
-                if kk == 3 {
-                    mov.u32(base, ws3);
-                }
-                add.u32(base, base, sread);
-                ld.shared.v2.u32((s0, s1), [base + (512 * (m / 2) + 64 * (m % 2)) as u32]);
-                selp.b32(sa, s1, s0, odd);
-                and.b32(sa, sa, 0x7F7F_7F7F);
-                for n in 0..4 {
-                    for t in 0..2 {
-                        let (j, b) = (16 * n + 4 * m, 4 * n + 2 * t);
-                        mma.sync
-                            .aligned
-                            .m16n8k64
-                            .row
-                            .col
-                            .kind__mxf4nvf4
-                            .block_scale
-                            .scale_vec__4X
-                            .f32
-                            .e2m1
-                            .e2m1
-                            .f32
-                            .ue4m3(
-                                (acc[j], acc[j + 1], acc[j + 2], acc[j + 3]),
-                                (wa[0], wa[1], wa[2], wa[3]),
-                                (xb[b], xb[b + 1]),
-                                (acc[j], acc[j + 1], acc[j + 2], acc[j + 3]),
-                                sa,
-                                (z, z),
-                                sb[2 * n + t],
-                                (z, z),
-                            );
+                add.u32(base, base, wcopy);
+                for m in 2 * h..2 * h + 2 {
+                    add.u32(e, dc, rm[m]);
+                    mul.lo.u32(e, e, groups);
+                    mad.lo.u32(e, sc, 16, e);
+                    mad.lo.u32(e, g, 2, e);
+                    add.u32(e, e, kq);
+                    setp.lt.u32(inside, e, tw);
+                    mad.wide.u32(at, e, 16, codes);
+                    if inside {
+                        cp.r#async.ca.shared.global([base + (2048 * m) as u32], [at], 16);
                     }
                 }
+                if h == 0 {
+                    if k == 0 {
+                        mov.u32(base, ws0);
+                    }
+                    if k == 1 {
+                        mov.u32(base, ws1);
+                    }
+                    if k == 2 {
+                        mov.u32(base, ws2);
+                    }
+                    if k == 3 {
+                        mov.u32(base, ws3);
+                    }
+                    add.u32(base, base, soff);
+                    for j in 0..2 {
+                        add.u32(e, ds, rs[j]);
+                        mul.lo.u32(e, e, steps);
+                        mad.lo.u32(e, sc, 8, e);
+                        add.u32(e, e, sg);
+                        setp.lt.u32(inside, e, ts);
+                        mad.wide.u32(at, e, 4, scales);
+                        if inside {
+                            cp.r#async.ca.shared.global([base + (512 * j) as u32], [at], 4);
+                        }
+                    }
+                } else {
+                    if UP == 1 {
+                        setp.gt.u32(past, xq, xrows);
+                        if past {
+                            bra(copied);
+                        }
+                    } else {
+                        mov.u32(xq, pr);
+                    }
+                    if k == 0 {
+                        mov.u32(base, xc0);
+                    }
+                    if k == 1 {
+                        mov.u32(base, xc1);
+                    }
+                    if k == 2 {
+                        mov.u32(base, xc2);
+                    }
+                    if k == 3 {
+                        mov.u32(base, xc3);
+                    }
+                    add.u32(base, base, xoff);
+                    mad.lo.u32(e, xq, steps, sc);
+                    mad.lo.u32(e, e, 4, c);
+                    setp.lt.u32(inside, e, tx);
+                    mad.wide.u32(at, e, 16, xc);
+                    if inside {
+                        cp.r#async.ca.shared.global([base], [at], 16);
+                    }
+                    setp.ge.u32(past, c, 2);
+                    if past {
+                        bra(copied);
+                    }
+                    if k == 0 {
+                        mov.u32(base, xs0);
+                    }
+                    if k == 1 {
+                        mov.u32(base, xs1);
+                    }
+                    if k == 2 {
+                        mov.u32(base, xs2);
+                    }
+                    if k == 3 {
+                        mov.u32(base, xs3);
+                    }
+                    add.u32(base, base, xsoff);
+                    mad.lo.u32(e, xq, steps, sc);
+                    mad.lo.u32(e, e, 2, c);
+                    setp.lt.u32(inside, e, tx2);
+                    mad.wide.u32(at, e, 4, xs);
+                    if inside {
+                        cp.r#async.ca.shared.global([base], [at], 4);
+                    }
+                }
+                label(copied);
+                setp.ge.u32(past, sc, steps3);
+                if past {
+                    bra(computed);
+                }
+                setp.lt.u32(past, sc, 3);
+                if past {
+                    bra(computed);
+                }
+                for m in 2 * h..2 * h + 2 {
+                    for n in 0..4 {
+                        for t in 0..2 {
+                            let (j, b) = (16 * n + 4 * m, 4 * n + 2 * t);
+                            mma.sync
+                                .aligned
+                                .m16n8k64
+                                .row
+                                .col
+                                .kind__mxf4nvf4
+                                .block_scale
+                                .scale_vec__4X
+                                .f32
+                                .e2m1
+                                .e2m1
+                                .f32
+                                .ue4m3(
+                                    (acc[j], acc[j + 1], acc[j + 2], acc[j + 3]),
+                                    (wa[4 * m], wa[4 * m + 1], wa[4 * m + 2], wa[4 * m + 3]),
+                                    (xb[b], xb[b + 1]),
+                                    (acc[j], acc[j + 1], acc[j + 2], acc[j + 3]),
+                                    sa[m],
+                                    (z, z),
+                                    sb[2 * n + t],
+                                    (z, z),
+                                );
+                        }
+                    }
+                }
+                label(computed);
             }
-            label(computed);
+            cp.r#async.commit_group();
         }
         add.u32(s, s, 4);
         bra(top);
