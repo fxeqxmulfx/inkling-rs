@@ -885,7 +885,9 @@ impl Engine {
         if !cycle {
             self.since += tokens.len();
         }
-        if self.since >= SWAP_EVERY {
+        // The last step of a long prompt leaves its swaps to after the rebatch that ends the prompt's steps: their
+        // copies held up its frees of the steps' memory, which wait for the GPU, 20 ms of a prompt of 8192 tokens.
+        if self.since >= SWAP_EVERY && !(want == Want::Logits && self.memory.batch() > self.batch) {
             self.swap(SWAPS)?;
         }
         Ok(())
@@ -1113,9 +1115,9 @@ impl Decoder for Engine {
         }
         let back = if batch == now { Ok(()) } else { self.rebatch(self.batch) };
         stepped.and(back)?;
-        // The cache takes as many experts as it would have after the steps of a batch's tokens.
+        // The cache takes as many experts as it would have after the steps of a batch's tokens, the last's too.
         if batch > self.batch {
-            self.swap(SWAPS * fed.div_ceil(self.batch).saturating_sub(fed.div_ceil(batch)))?;
+            self.swap(SWAPS * (fed.div_ceil(self.batch) + 1).saturating_sub(fed.div_ceil(batch)))?;
         }
         if fed < tokens.len() {
             return Err(Cancelled.into());
