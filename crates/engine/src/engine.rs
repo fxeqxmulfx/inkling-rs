@@ -107,6 +107,8 @@ pub struct Engine {
     memory: Memory,
     /// The most tokens of a step but those of a long prompt.
     batch: usize,
+    /// Whether the GPU has a sketch of the vocabulary head, but while a long prompt's steps take its memory.
+    sketches: bool,
     gpu: QueuePlace<Gpu>,
     cpus: Vec<(CpuPlace, usize)>,
     /// The tokens of the batch whose step the graph's page of batches has, and whether it is a drafter's cycle.
@@ -521,6 +523,7 @@ impl Engine {
         }
         let cached = cached.into_iter().map(RefCell::new).collect();
         let stage = experts::Stage::new(&cuda, &hp)?;
+        let sketches = weights.sketch.is_some();
         let given = Given {
             hp: hp.clone(),
             cuda,
@@ -554,6 +557,7 @@ impl Engine {
             graph,
             memory,
             batch,
+            sketches,
             gpu,
             cpus,
             batched,
@@ -766,18 +770,40 @@ impl Engine {
         self.land(true)?;
         self.graph.clear_pages();
         self.batched = None;
-        let (cuda, w, keep) = (self.graph.env().cuda.clone(), self.graph.env().weights.clone(), self.keep(b));
-        let (hp, w) = (&self.hp, &*w);
+        // A long prompt's steps want no token alone, which the sketch of the vocabulary head is for: they take its
+        // memory before the cache's, and the GPU makes it again from the head as they end. Of a prompt of 8192 tokens
+        // in steps of 2048, the cache then held 94.9% of the experts used where it held 94.1%.
+        if b > self.batch {
+            self.sketch(false)?;
+        }
+        let (cuda, weights, keep) = (self.graph.env().cuda.clone(), self.graph.env().weights.clone(), self.keep(b));
         if b > old {
             let granule = cuda.granule()?;
+            let (hp, w) = (&self.hp, &*weights);
             let more = self.memory.bytes(hp, w, b, granule)?.saturating_sub(self.memory.bytes(hp, w, old, granule)?);
             let (mut cached, uses, _) = caches(&mut self.graph);
             give(&cuda, hp, &mut cached, uses, more + keep)?;
         }
-        self.memory.rebatch(&mut self.graph, &cuda, hp, w, b, self.tokens.len())?;
+        self.memory.rebatch(&mut self.graph, &cuda, &self.hp, &weights, b, self.tokens.len())?;
+        drop(weights);
         if b < old {
+            self.sketch(b <= self.batch)?;
             let (mut cached, uses, stream) = caches(&mut self.graph);
-            take(&cuda, (hp, &self.ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
+            let (hp, ck) = (&self.hp, &self.ck);
+            take(&cuda, (hp, ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
+        }
+        Ok(())
+    }
+
+    /// Has the GPU keep the sketch of the vocabulary head, or make it again from the head, where it has one, but with
+    /// steps of more tokens than a batch's, which drop it: none wants a token alone. The graph has no calls.
+    fn sketch(&mut self, keep: bool) -> Result<()> {
+        let (cuda, kernels) = (self.graph.env().cuda.clone(), self.graph.env().kernels.clone());
+        let w = Rc::get_mut(&mut self.graph.env_mut().weights).ok_or("the graph has calls that hold the weights")?;
+        match (self.sketches && keep, w.sketch.is_some()) {
+            (true, false) => w.sketch = Some(Sketch::of(&cuda, &kernels.dense, &w.unembed)?),
+            (false, true) => w.sketch = None,
+            _ => {}
         }
         Ok(())
     }
