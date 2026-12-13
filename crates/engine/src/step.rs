@@ -1364,31 +1364,16 @@ fn picked(ids: &[u32]) -> [u32; EXPERTS] {
 /// sections before, its slots in order, and each slot's pairs in the order of `ids`. Of a section of `count` items
 /// from item `first` on, pair `i` of item `first + y` is row `32 first + 8 (y + (i / 8) count) + i % 8`: its token at
 /// that row of `toks`, `u32::MAX` where the item has fewer pairs, and the row at the pair's place of `rows`, which the
-/// others keep. `counts[s]` takes the count of section `s`, and of none after the last; `pairs` is room, which takes
-/// the pairs in their items' order. Experts of one section have slots of their own.
+/// others keep. `counts[s]` takes the count of section `s`, and of none after the last. Experts of one section have
+/// slots of their own.
 fn group(
     ids: &[u32],
     (places, picked): (&[(u32, u32); EXPERTS], &[u32; EXPERTS]),
     (items, toks, rows): (&mut [u32], &mut [u32], &mut [u32]),
-    pairs: &mut Vec<u32>,
     counts: &mut [u32],
 ) -> std::result::Result<(), String> {
-    // The experts in slots by section and slot, and where each one's pairs start, those of the others after: the
-    // pairs sorted by counting, in one pass.
-    let (mut order, mut at, mut next) = (vec![], [0u32; EXPERTS], 0);
-    order.extend((0..EXPERTS).filter(|&e| places[e].0 != NONE && picked[e] > 0));
+    let mut order: Vec<usize> = (0..EXPERTS).filter(|&e| places[e].0 != NONE && picked[e] > 0).collect();
     order.sort_unstable_by_key(|&e| places[e]);
-    for e in order.iter().copied().chain((0..EXPERTS).filter(|&e| places[e].0 == NONE)) {
-        (at[e], next) = (next, next + picked[e]);
-    }
-    pairs.clear();
-    pairs.resize(next as usize, 0);
-    for (p, &id) in ids.iter().enumerate() {
-        if let Some(at) = at.get_mut(id as usize) {
-            *pairs.get_mut(*at as usize).ok_or("a batch of more pairs than were picked")? = p as u32;
-            *at += 1;
-        }
-    }
     counts.fill(0);
     for &e in &order {
         let section = counts.get_mut(places[e].0 as usize).ok_or("a section past the counts' room")?;
@@ -1398,23 +1383,35 @@ fn group(
     if 2 * end > items.len() || 32 * end > toks.len() || rows.len() < ids.len() {
         return Err(format!("{end} items of experts in slots, for room of {}", items.len() / 2));
     }
-    toks[..32 * end].fill(u32::MAX);
+    // Of each expert in a slot, the row of its first pair and the rows that a pair 8 on in its item is past it, 8 of
+    // its section's count, and how many of its pairs have rows: pair `r` of an expert is pair `r % 32` of its item
+    // `r / 32`. Of each, its items, and the rows past its last pair, none. The pairs then take their rows in one pass:
+    // of a batch of 2048 tokens, the host's call took 93 us, where with the pairs sorted first it took 150.
+    let mut at = [(NONE, 0u32, 0u32); EXPERTS];
     let (mut first, mut y, mut section) = (0, 0, 0);
     for &e in &order {
         let (s, slot) = places[e];
         if s != section {
             (first, y, section) = (first + counts[section as usize] as usize, 0, s);
         }
-        let count = counts[s as usize] as usize;
-        let mine = &pairs[(at[e] - picked[e]) as usize..at[e] as usize];
-        for chunk in mine.chunks(32) {
-            (items[2 * (first + y)], items[2 * (first + y) + 1]) = (slot, e as u32);
-            for (i, &p) in chunk.iter().enumerate() {
-                let row = 32 * first + 8 * (y + i / 8 * count) + i % 8;
-                (toks[row], rows[p as usize]) = (p / USED as u32, row as u32);
-            }
-            y += 1;
+        let (count, mine) = (counts[s as usize], picked[e].div_ceil(32) as usize);
+        at[e] = ((32 * first + 8 * y) as u32, 8 * count, 0);
+        for item in items[2 * (first + y)..2 * (first + y + mine)].as_chunks_mut::<2>().0 {
+            *item = [slot, e as u32];
         }
+        for r in picked[e]..32 * mine as u32 {
+            toks[(at[e].0 + 8 * (r >> 5) + (r >> 3 & 3) * at[e].1 + (r & 7)) as usize] = u32::MAX;
+        }
+        y += mine;
+    }
+    for (p, &id) in ids.iter().enumerate() {
+        let Some((first, apart, done)) = at.get_mut(id as usize).filter(|a| a.0 != NONE) else { continue };
+        let r = *done;
+        if r >= picked[id as usize] {
+            return Err("a batch of more pairs than were picked".into());
+        }
+        let row = *first + 8 * (r >> 5) + (r >> 3 & 3) * *apart + (r & 7);
+        (*done, toks[row as usize], rows[p]) = (r + 1, p as u32 / USED as u32, row);
     }
     Ok(())
 }
@@ -2356,7 +2353,7 @@ impl Memory {
         let format = given.cached[ip].borrow().format;
         let cost = given.stream.as_ref().map(|s| (s.borrow().cost.clone(), s.borrow().round));
         let (cpu0, uses) = (cpus[0].0, &given.uses);
-        let (mut pairs, mut order) = (vec![], vec![]);
+        let mut order = vec![];
         let access = (&mut m.items_host, &mut m.toks_host, m.rows_host.part_mut(..t * USED));
         let mut first = vec![];
         cpu0.call(
@@ -2385,7 +2382,7 @@ impl Memory {
                     }
                 }
                 rows.fill(NONE);
-                Ok(group(ids, (&places, &picked), (items, toks, rows), &mut pairs, count)?)
+                Ok(group(ids, (&places, &picked), (items, toks, rows), count)?)
             },
         );
         // The host's have room for the items of any batch, and the GPU's for those of this one: the batch's, which
@@ -2908,15 +2905,13 @@ mod tests {
             }
             let room = 2 * tokens * USED + 64;
             let (mut items, mut toks, mut rows) = (vec![7; 2 * room], vec![7; 32 * room], vec![NONE; ids.len()]);
-            let (mut pairs, mut counts) = (vec![], vec![9; 1 + EXPERTS]);
-            group(&ids, (&places, &picked(&ids)), (&mut items, &mut toks, &mut rows), &mut pairs, &mut counts).unwrap();
+            let mut counts = vec![9; 1 + EXPERTS];
+            group(&ids, (&places, &picked(&ids)), (&mut items, &mut toks, &mut rows), &mut counts).unwrap();
             let mut sorted: Vec<((u32, u32), u32)> = (0..ids.len())
                 .map(|p| (places[ids[p] as usize], p as u32))
                 .filter(|(place, _)| place.0 != NONE)
                 .collect();
             sorted.sort_unstable();
-            let ps: Vec<u32> = sorted.iter().map(|&(_, p)| p).collect();
-            assert_eq!(pairs[..ps.len()], ps, "{tokens} tokens, {slots} slots");
             let (mut first, sections) = (0, 1 + streamed.div_ceil(4));
             for (section, count) in counts.iter().enumerate() {
                 let of: Vec<_> = sorted.iter().filter(|(place, _)| place.0 == section as u32).collect();
@@ -3180,7 +3175,7 @@ mod tests {
         });
         let (picked, mut counts) = (picked(&ids), [0; 3]);
         let outs = (&mut items[..], &mut toks[..], &mut rows[..]);
-        group(&ids, (&places, &picked), outs, &mut vec![], &mut counts).unwrap();
+        group(&ids, (&places, &picked), outs, &mut counts).unwrap();
         // 20 pairs of slot 0 and 10 of slot 1: an item each; and of the stream's, 10 of slot 0 and 20 of slot 1.
         let [count, more, none] = counts.map(|c| c as usize);
         assert_eq!((count, more, none), (2, 2, 0));
@@ -3210,7 +3205,7 @@ mod tests {
         }
         // No room for the items: an error.
         let outs = (&mut items[..2], &mut toks[..], &mut rows[..]);
-        assert!(group(&ids, (&places, &picked), outs, &mut vec![], &mut counts).is_err());
+        assert!(group(&ids, (&places, &picked), outs, &mut counts).is_err());
     }
 
     /// A sliding window's ring made again of another size has the window's positions before the sequence's end at the
