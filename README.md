@@ -30,7 +30,7 @@ and two Xeon E5-2680 v4 (two NUMA nodes of 14 cores), it reads a prompt of 8K to
   and where the GPU's memory does not hold the caches of K and V of `--ctx`, 32 KiB of each position: 4 GiB of
   131072.
 - Rust through rustup: `rust-toolchain.toml` pins 1.100.0, which kernite needs.
-- kernite 0.10.0, from crates.io, which cargo fetches with the other dependencies.
+- kernite 0.10.1, from crates.io, which cargo fetches with the other dependencies.
 - The checkpoint [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): the
   safetensors weights (BF16 and F32 dense tensors, ModelOpt NVFP4 experts in layers 0-19, MXFP8 experts in 20-23),
   `config.json`, `tokenizer.json` and `chat_template.jinja`. The engine reads the tensors as the files store them;

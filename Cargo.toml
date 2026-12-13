@@ -22,9 +22,9 @@ opt-level = 1
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-kernite-macros = "0.10.0"
-kernite-cuda = "0.10.0"
-kernite-cpu = "0.10.0"
-kernite-graph = "0.10.0"
-kernite-graph-engine = "0.10.0"
-kernite-dense = "0.10.0"
+kernite-macros = "0.10.1"
+kernite-cuda = "0.10.1"
+kernite-cpu = "0.10.1"
+kernite-graph = "0.10.1"
+kernite-graph-engine = "0.10.1"
+kernite-dense = "0.10.1"
