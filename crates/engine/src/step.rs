@@ -2852,23 +2852,21 @@ impl Memory {
             });
         }
         if !alone {
-            // A batch's sums of forget's and gain's rows times each token's gates, on the tensor cores, into `both`,
-            // whose gates are made; then the controller, of them.
-            let access = (m.gates.part(..t * GATES), m.both.part_mut(..2 * tn));
-            gpu.call(g, access, move |(gates, mut sums)| {
-                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-                let fg = c.fg.part(first * fgs..(first + 1) * fgs)?;
-                gemm(k, &fg, &gates, &mut sums, (2 * n, GATES), t)
-            });
+            // A batch's controller, of its sums of forget's and gain's rows times each token's gates, on the tensor
+            // cores, of each 8 channels whole.
             let access = (
                 (cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins), m.msgs.part(first * tn..(first + 1) * tn)),
-                m.both.part(..2 * tn),
+                m.gates.part(..t * GATES),
                 m.ctl.part_mut(first * tn..(first + 1) * tn),
             );
-            gpu.call(g, access, move |((cur, msg), sums, mut out)| -> Done {
-                let quads = n / 4;
-                let g = Grid::of([quads.div_ceil(256), t, 1], [256, 1, 1]);
-                Ok(k.vector.control_batch(g, &cur, &msg, &sums, &mut out, quads, t)?)
+            gpu.call(g, access, move |((cur, msg), gates, mut out)| -> Done {
+                if !n.is_multiple_of(8) {
+                    return Err(format!("a controller of {n} channels, not of 8 each").into());
+                }
+                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
+                let fg = c.fg.part(first * fgs..(first + 1) * fgs)?;
+                let g = Grid::of([n.div_ceil(64), t.div_ceil(16), 1], [4, 8, 1]);
+                Ok(k.vector.control_batch(g, &cur, &msg, &gates, &fg, &mut out, n / 4, t)?)
             });
             return;
         }
