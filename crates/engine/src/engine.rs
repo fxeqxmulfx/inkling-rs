@@ -187,8 +187,6 @@ fn checked(sure: &[f32]) -> usize {
         .max(1)
 }
 
-/// Gives back slots of the caches of `cached`, of `hp`, of the layers whose experts are the least used by `uses`
-/// first, as [`experts::fewer`] chooses them, until the GPU of `cuda` has `need` bytes free.
 /// The caches of experts of the graph's given, each to change, the uses of the experts and the stream that swaps them:
 /// once the graph has dropped the calls of each page, which borrow them.
 fn caches(graph: &mut G) -> (Vec<&mut Cached>, &Uses, Option<&RefCell<Stream>>) {
@@ -196,15 +194,19 @@ fn caches(graph: &mut G) -> (Vec<&mut Cached>, &Uses, Option<&RefCell<Stream>>) 
     (cached.iter_mut().map(RefCell::get_mut).collect(), uses, stream.as_deref())
 }
 
-fn give(cuda: &Cuda, hp: &Hp, cached: &mut [&mut Cached], uses: &Uses, need: usize) -> Result<()> {
+/// Gives back slots of the caches of `cached`, of `hp`, of the layers whose experts are the least used by `uses`
+/// first, as [`experts::fewer`] chooses them, until the GPU of `cuda` has `need` bytes free; for a long prompt's
+/// steps, `long`, by their uses of each visit, as [`experts::of_each_visit`] counts them.
+fn give(cuda: &Cuda, hp: &Hp, cached: &mut [&mut Cached], uses: &Uses, (need, long): (usize, bool)) -> Result<()> {
     let granule = cuda.granule()?;
+    let uses = if long { experts::of_each_visit(hp, uses.all()) } else { uses.all() };
     loop {
         let free = cuda.memory()?.0;
         if free >= need || cached.iter().all(|c| c.slots == 0) {
             return Ok(());
         }
         let shared: Vec<&Cached> = cached.iter().map(|c| &**c).collect();
-        let slots = experts::fewer(&shared, hp, &uses.all(), need - free, granule);
+        let slots = experts::fewer(&shared, hp, &uses, need - free, granule);
         for (c, slots) in cached.iter_mut().zip(slots) {
             c.shrink(hp, slots)?;
         }
@@ -701,7 +703,8 @@ impl Engine {
         let keep = self.keep(self.memory.batch());
         let (hp, (mut cached, uses, stream)) = (&self.hp, caches(&mut self.graph));
         if rows > old {
-            give(&cuda, hp, &mut cached, uses, self.memory.growth(rows) + keep)?;
+            let long = self.memory.batch() > self.batch;
+            give(&cuda, hp, &mut cached, uses, (self.memory.growth(rows) + keep, long))?;
         }
         self.memory.resize(&cuda, rows, self.tokens.len())?;
         if rows < old {
@@ -793,7 +796,7 @@ impl Engine {
             let (hp, w) = (&self.hp, &*weights);
             let more = self.memory.bytes(hp, w, b, granule)?.saturating_sub(self.memory.bytes(hp, w, old, granule)?);
             let (mut cached, uses, _) = caches(&mut self.graph);
-            give(&cuda, hp, &mut cached, uses, more + keep)?;
+            give(&cuda, hp, &mut cached, uses, (more + keep, b > self.batch))?;
         }
         self.memory.rebatch(&mut self.graph, &cuda, &self.hp, &weights, b, self.tokens.len())?;
         drop(weights);
@@ -1199,7 +1202,7 @@ impl Decoder for Engine {
             self.graph.clear_pages();
             self.batched = None;
             let (mut cached, uses, _) = caches(&mut self.graph);
-            give(&cuda, &self.hp, &mut cached, uses, need)?;
+            give(&cuda, &self.hp, &mut cached, uses, (need, false))?;
         }
         let tower = self.tower.as_ref().ok_or("no tower")?;
         let rows = tower.encode(&cuda, &self.graph.env().kernels, cells, &patches);
