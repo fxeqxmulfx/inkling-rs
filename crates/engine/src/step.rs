@@ -2397,14 +2397,20 @@ impl Memory {
                 Ok(group(ids, (&places, &picked), (items, toks, rows), &mut pairs, count)?)
             },
         );
-        // The host's have room for the items of any batch, and the GPU's for those of this one.
+        // The host's have room for the items of any batch, and the GPU's for those of this one: the batch's, which
+        // the SMs copy, as a copy over the bus waits for those of the experts that the GPU streams.
         let (ni, nt) = (m.items.len(), m.toks.len());
-        let from = (m.items_host.part(..ni), m.toks_host.part(..nt), m.rows_host.part(..t * USED));
+        let from = (&m.count, m.items_host.part(..ni), m.toks_host.part(..nt), m.rows_host.part(..t * USED));
         let to = (&mut m.items, &mut m.toks, m.rows.part_mut(..t * USED));
-        gpu.call(g, (from, to), move |((items, toks, rows), (mut i, mut tk, mut r))| -> Done {
-            c.copy(&mut i, &items)?;
-            c.copy(&mut tk, &toks)?;
-            Ok(c.copy(&mut r, &rows)?)
+        gpu.call(g, (from, to), move |((count, items, toks, rows), (mut i, mut tk, mut r))| -> Done {
+            let end = count.iter().sum::<u32>() as usize;
+            let copy = |n: usize| (Grid::of([n.div_ceil(256), 1, 1], [256, 1, 1]), n as u32);
+            let ((gi, ni), (gt, nt), (gr, nr)) = (copy(2 * end), copy(32 * end), copy(t * USED));
+            if end > 0 {
+                k.vector.copy_words(gi, &items, &mut i, ni)?;
+                k.vector.copy_words(gt, &toks, &mut tk, nt)?;
+            }
+            Ok(k.vector.copy_words(gr, &rows, &mut r, nr)?)
         });
         // The copies of the experts that the GPU streams, beside the work of the cache's.
         if let Some(st) = &given.stream {

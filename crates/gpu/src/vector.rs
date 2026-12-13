@@ -210,6 +210,27 @@ pub mod kernels {
         label(done);
     }
 
+    /// The `n` words of `x` into `y`, a thread a word, `ctaid.x ntid.x + tid.x`: a copy that the SMs make, of memory
+    /// that the host wrote, say, which waits behind no copy over the bus that runs beside the kernels. Of a prompt's
+    /// MXFP8 layers, a copy of a batch's items waited for the copies of the experts begun before the routing, 1.5 ms.
+    pub extern "ptx-kernel" fn copy_words(x: *const u32, y: *mut u32, n: u32) {
+        let (b, size, t, i, v): (u32, u32, u32, u32, u32);
+        let past: pred;
+        let (at, to): (u64, u64);
+        mov.u32(b, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, b, size, t);
+        setp.ge.u32(past, i, n);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, i, 4, x);
+        mad.wide.u32(to, i, 4, y);
+        ld.global.u32(v, [at]);
+        st.global.u32([to], v);
+    }
+
     /// The words `at_j` of `x` `[n]` that are below `n` set to `to_j`, of the 8 pairs, the last where two name one word,
     /// in the order of the queue's work: so the host writes a few words with no copy, which waits behind the copies
     /// over the bus that run beside the kernels. A thread a word, `ctaid.x ntid.x + tid.x`, which it writes where a
@@ -1360,6 +1381,23 @@ mod tests {
     use kernite_cuda::{Cuda, Grid};
 
     use super::kernels::Kernels;
+
+    /// `copy_words` of 1000 words of page-locked memory, by blocks of 128 threads: the buffer's first 1000 are those
+    /// words, and the rest as they were. It runs where a GPU is.
+    #[test]
+    fn copy_words_copies_the_words() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernels are not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let mut from = cuda.pinned::<u32>(1000).unwrap();
+        from.host_mut().unwrap().iter_mut().enumerate().for_each(|(i, w)| *w = 7 * i as u32 + 1);
+        let mut y = cuda.upload(&vec![5u32; 1100]).unwrap();
+        k.copy_words(Grid::of([8, 1, 1], [128, 1, 1]), &from, &mut y, 1000).unwrap();
+        let want: Vec<u32> = (0..1100).map(|i| if i < 1000 { 7 * i as u32 + 1 } else { 5 }).collect();
+        assert_eq!(y.read().unwrap(), want);
+    }
 
     /// `set_words` of 8 words, two of them past the memory, by blocks of 32 threads: the 6 inside are what it was
     /// given, and the others are as they were. It runs where a GPU is.
