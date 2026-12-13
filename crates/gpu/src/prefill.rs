@@ -37,7 +37,7 @@ pub mod kernels {
                 setp.lt.u32(inside, u, cv16);
                 mad.wide.u32(at, u, 16, v);
                 if inside {
-                    cp.r#async.cg.shared.global([vput + (512 * h + 1024 * q) as u32], [at], 16);
+                    cp.r#async.ca.shared.global([vput + (512 * h + 1024 * q) as u32], [at], 16);
                 }
             }
         }
@@ -53,7 +53,7 @@ pub mod kernels {
                 setp.lt.u32(inside, u, cv16);
                 mad.wide.u32(at, u, 16, k);
                 if inside {
-                    cp.r#async.cg.shared.global([kput + (2048 * h + 512 * q) as u32], [at], 16);
+                    cp.r#async.ca.shared.global([kput + (2048 * h + 512 * q) as u32], [at], 16);
                 }
             }
         }
