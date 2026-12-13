@@ -892,6 +892,56 @@ mod tests {
         assert_eq!(greedy(&Options { draft: 3, ..options }), greedy(&options));
     }
 
+    /// A sequence goes back to the end of its last prompt past steps that wrote over the rows of the sliding windows of
+    /// it, which the engine copies to the host before: past a batch's step that wrote over the first of them, and past
+    /// a rebatch that kept the window of the sequence's end alone. The logits of the tokens after are those after the
+    /// prompt fed again, of the same steps: 1e-4 apart at most of the largest, where the rows lost moved them 2e-3
+    /// at least. It runs where a GPU is.
+    #[test]
+    fn a_sequence_goes_back_to_its_prompt_past_steps_that_wrote_over_the_windows_rows() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(11);
+        let dir = Scratch::new("windows");
+        s.write(&dir.0).unwrap();
+        let tokens = |n: usize, k: usize| -> Vec<u32> { (0..n).map(|i| (i * k % 50) as u32).collect() };
+        let (first, more, decoded) = (tokens(1024, 7), tokens(1024, 13), tokens(SETTLE + 8, 11));
+        let second = [&first[..], &[33]].concat();
+        let after = [5, 21, 8];
+        let options = Options { ctx: 4096, nodes: Some(1), batch: Some(512), ..Options::default() };
+        // Of steps of 512 tokens, a window's cache has 1024 + 512 rows: the steps of `more`, to position 2050, write
+        // over the first 514 rows of the first prompt's window. Past `SETTLE`, at position 1281, the rebatch to `REST`
+        // keeps the window of the sequence's end in rows of 1024 + 256, past the second prompt's first 256.
+        let mut d = Engine::load(&dir.0, &options).unwrap();
+        d.feed(&first, &mut |_, _| {}).unwrap();
+        for t in [9, 49] {
+            d.decode(t).unwrap();
+        }
+        d.extend(&more, &mut |_| {}).unwrap();
+        assert_eq!(d.rollback(0).unwrap(), first.len());
+        let mut got = after.map(|t| d.decode(t).unwrap()).to_vec();
+        assert_eq!(d.feed(&second, &mut |_, _| {}).unwrap().1, first.len());
+        for &t in &decoded {
+            d.decode(t).unwrap();
+        }
+        assert_eq!(d.rollback(0).unwrap(), second.len());
+        got.extend(after.map(|t| d.decode(t).unwrap()));
+        drop(d);
+        let mut d = Engine::load(&dir.0, &options).unwrap();
+        let mut want = vec![];
+        for prompt in [&first, &second] {
+            d.reset().unwrap();
+            d.feed(prompt, &mut |_, _| {}).unwrap();
+            want.extend(after.map(|t| d.decode(t).unwrap()));
+        }
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            let (worst, most) = apart(got, want);
+            assert!(worst <= 1e-4 * most.max(1.0), "logits {k}: {worst} apart");
+        }
+    }
+
     /// The caches of full attention grow as a sequence does, past their first granule, with its rows where they were,
     /// and give the memory back to the cache of experts as a shorter one starts, which reads the experts it takes again
     /// from the checkpoint: the logits are the reference's all the while, as close as [`PROMPT`] says. The cache of

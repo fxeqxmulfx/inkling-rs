@@ -479,7 +479,7 @@ fn most_items(batch: usize) -> usize {
 }
 
 /// What the engine saves of a sequence, to come back to: at the end of a prompt the rings of the convolutions and the
-/// sliding windows' rows, at a checkpoint the rings alone.
+/// sliding windows' rows, which [`Memory::windows`] copies, at a checkpoint the rings alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Saved {
     Prompt,
@@ -1010,6 +1010,12 @@ impl Memory {
     /// Where the nodes hold the positions, the most rows of a ring of full attention.
     pub fn ring(&self) -> Option<usize> {
         self.far.as_ref().map(|far| far.layout.rows)
+    }
+
+    /// The rows of each sliding window's cache, where the model has them.
+    pub fn window_rows(&self) -> Option<usize> {
+        let kv = &self.kv;
+        (0..kv.at.len()).find(|&il| matches!(kv.at[il], At::Window(_))).map(|il| kv.rows[il])
     }
 
     /// The most tokens of a step.
@@ -2698,7 +2704,7 @@ impl Memory {
 
     /// Writes to `g` the copies that save what `saved` is of the sequence at `pos`, or with `back` that bring it back
     /// to it from `len` tokens: and the positions of the window of `pos` that the rings of full attention have moved
-    /// past, from the nodes.
+    /// past, from the nodes. The sliding windows' rows are [`windows`](Memory::windows)'.
     #[allow(clippy::too_many_arguments)]
     pub fn save<'e>(
         &mut self,
@@ -2711,7 +2717,7 @@ impl Memory {
         len: usize,
     ) {
         let m = self;
-        let (cuda, which, window) = (&given.cuda, saved as usize, given.hp.n_swa);
+        let (cuda, which) = (&given.cuda, saved as usize);
         // The rings of K, then those of V.
         let half = m.rings_k.len();
         match back {
@@ -2731,10 +2737,16 @@ impl Memory {
                 far.back(g, gpu, &given.kernels, &m.kv, il, j, pos, len);
             }
         }
-        if saved == Saved::Checkpoint || pos == 0 {
+    }
+
+    /// Writes to `g` the copies that save to the host the rows of each sliding window that the token at `pos` reads,
+    /// but its own, those of the keys of the token before, or with `back` that bring them back.
+    pub fn windows<'e>(&mut self, g: &mut W<'e>, given: &'e Given, gpu: QueuePlace<Gpu>, pos: usize, back: bool) {
+        let m = self;
+        let (cuda, window) = (&given.cuda, given.hp.n_swa);
+        if pos == 0 {
             return;
         }
-        // The rows of each window that the token at `pos` reads, but its own: those of the keys of the token before.
         for (k, &il) in m.swa.iter().enumerate() {
             let cap = m.kv.rows[il];
             let mut done = 0;

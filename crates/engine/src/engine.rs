@@ -118,6 +118,11 @@ pub struct Engine {
     ctx: usize,
     /// Where what is saved was saved, as [`Saved`] numbers them: the end of the last prompt, and the checkpoint.
     saved: [Option<usize>; 2],
+    /// The end of the last prompt, where the caches of the sliding windows alone hold their rows of it: the copy to
+    /// the host waits for a step or a rebatch that would write over them, which a decoding of [`SETTLE`] tokens at
+    /// most does not come to, and going back to it takes them where they are. Of a prompt of 8192 tokens, the copies
+    /// of 160 MB at its end took 16 ms.
+    unsaved: Option<usize>,
     /// Set while a client's job runs: a feed stops after the step in which it turns true, as
     /// [`Decoder::cancel_on`] says.
     cancel: Option<Arc<AtomicBool>>,
@@ -564,6 +569,7 @@ impl Engine {
             tokens,
             ctx,
             saved,
+            unsaved: None,
             cancel: None,
             since,
             rounds,
@@ -770,6 +776,11 @@ impl Engine {
         self.land(true)?;
         self.graph.clear_pages();
         self.batched = None;
+        // A rebatch keeps the windows' rows of the sequence's last positions alone: of the last prompt's end, where the
+        // sequence went past it, the host has them first.
+        if self.unsaved.is_some_and(|end| end != self.tokens.len()) {
+            self.save_windows()?;
+        }
         // A long prompt's steps want no token alone, which the sketch of the vocabulary head is for: they take its
         // memory before the cache's, and the GPU makes it again from the head as they end. Of a prompt of 8192 tokens
         // in steps of 2048, the cache then held 94.9% of the experts used where it held 94.1%.
@@ -838,6 +849,12 @@ impl Engine {
         if self.decoded > SETTLE && self.memory.batch() > REST && self.memory.ring().is_none() {
             self.rebatch(REST)?;
         }
+        // A position writes the row of a window's cache of the position `rows` before it.
+        if let (Some(end), Some(rows)) = (self.unsaved, self.memory.window_rows())
+            && pos + t > end.saturating_sub(self.hp.n_swa) + rows
+        {
+            self.save_windows()?;
+        }
         let batch = (!alone).then_some((t, cycle));
         // A batch's step may stream experts, in the stages that swaps take: those it waits for, and the swaps
         // after take the spare alone, which the step puts in their slots as their copies end.
@@ -874,14 +891,36 @@ impl Engine {
         Ok(())
     }
 
-    /// Saves what `saved` is of the sequence, or with `back` brings it back, at `pos`, in a run of its own.
+    /// Saves what `saved` is of the sequence, or with `back` brings it back, at `pos`, in a run of its own: of the end
+    /// of a prompt, the windows' rows too, from the host, where the caches no longer hold them.
     fn save(&mut self, saved: Saved, pos: usize, back: bool) -> Result<()> {
+        let windows = saved == Saved::Prompt && back && self.unsaved != Some(pos);
         self.graph.turn(ONCE);
         self.graph.clear();
         let (memory, gpu, len) = (&mut self.memory, self.gpu, self.tokens.len());
-        self.graph.write(|given, g| memory.save(g, given, gpu, saved, pos, back, len));
+        self.graph.write(|given, g| {
+            memory.save(g, given, gpu, saved, pos, back, len);
+            if windows {
+                memory.windows(g, given, gpu, pos, true);
+            }
+        });
         self.graph.run()?;
         self.graph.clear();
+        Ok(())
+    }
+
+    /// Saves the windows' rows of the end of the last prompt that the caches alone hold, in a run of its own.
+    fn save_windows(&mut self) -> Result<()> {
+        let Some(end) = self.unsaved else {
+            return Ok(());
+        };
+        self.graph.turn(ONCE);
+        self.graph.clear();
+        let (memory, gpu) = (&mut self.memory, self.gpu);
+        self.graph.write(|given, g| memory.windows(g, given, gpu, end, false));
+        self.graph.run()?;
+        self.graph.clear();
+        self.unsaved = None;
         Ok(())
     }
 
@@ -962,6 +1001,7 @@ impl Engine {
         for s in &mut self.saved {
             *s = s.filter(|&s| s <= pos);
         }
+        self.unsaved = self.unsaved.filter(|&s| s <= pos);
         Ok(())
     }
 }
@@ -1043,7 +1083,7 @@ impl Decoder for Engine {
         let logits = self.extend(&prompt[reused..], &mut |fed| progress(fed, reused))?;
         let end = self.tokens.len();
         self.save(Saved::Prompt, end, false)?;
-        self.saved[0] = Some(end);
+        (self.saved[0], self.unsaved) = (Some(end), Some(end));
         Ok((logits, reused))
     }
 
@@ -1125,7 +1165,7 @@ impl Decoder for Engine {
     /// before they are read.
     fn reset(&mut self) -> Result<()> {
         self.tokens.clear();
-        self.saved = [None, None];
+        (self.saved, self.unsaved) = ([None, None], None);
         (self.unfed, self.picks) = (0, None);
         self.ahead.clear();
         Ok(())
