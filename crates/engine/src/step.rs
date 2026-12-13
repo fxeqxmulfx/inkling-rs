@@ -1288,10 +1288,12 @@ fn rows_product(
     gemm(k, &w, x, y, (at.len(), d.k), tokens)
 }
 
-/// `y`, the products of the `tokens` rows of `x` and `rows` of `w`, of `values` each, by `gemm`: a block for each 64
-/// rows and 32 tokens, of 4 warps that split each row's values where the blocks are fewer than 16 an SM, as of the k
-/// and v of a batch of 2048, which took 253 us of a warp and 197 of 4, and a controller's `down`, 135 and 52; else of
-/// one, as the blocks of an SM then keep more of the tokens' tile in L1: the q took 960 us of one, and 1200 of 4.
+/// `y`, the products of the `tokens` rows of `x` and `rows` of `w`, of `values` each. By `gemm_shared`, a block for
+/// each 128 rows and 128 tokens that stages both in shared memory, where the blocks are 5 for each 4 SMs at least: the
+/// q of a batch of 2048 took 789 us, the o 437 and the k and v 140, where `gemm` took 955, 520 and 196; of 512 tokens,
+/// 72 blocks of an o, 182 us, where `gemm` took 147. Else by `gemm`: a block for each 64 rows and 32 tokens, of 4
+/// warps that split each row's values where the blocks are fewer than 16 an SM, as of a controller's `down`, which
+/// took 135 us of a warp and 52 of 4; else of one, as the blocks of an SM then keep more of the tokens' tile in L1.
 pub(crate) fn gemm(
     k: &Kernels,
     w: &impl Reads<u32>,
@@ -1301,6 +1303,11 @@ pub(crate) fn gemm(
     tokens: usize,
 ) -> Done {
     let (quads, runs) = (rows / 4, values / 8);
+    let staged = [rows.div_ceil(128), tokens.div_ceil(128), 1];
+    if 4 * staged[0] * staged[1] >= 5 * k.sms {
+        let grid = Grid::of(staged, [4, 8, 8]).with_shared(49728);
+        return Ok(k.dense.gemm_shared(grid, w, x, y, quads, runs, tokens)?);
+    }
     let blocks = [rows.div_ceil(64), tokens.div_ceil(32), 1];
     Ok(match blocks[0] * blocks[1] < 16 * k.sms {
         true => k.dense.gemm::<4>(Grid::of(blocks, [4, 8, 4]), w, x, y, quads, runs, tokens),
