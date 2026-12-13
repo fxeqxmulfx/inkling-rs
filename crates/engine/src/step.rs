@@ -1529,21 +1529,28 @@ impl Memory {
         let (t32, tn) = (t as u32, t * n);
         let (visits, _, last) = visits(hp)?;
         let count = visits.len();
-        // The embeddings of the tokens, at node 0, and of a picture's ids its rows.
-        let (embed, cpu0) = (&given.embed, cpus.first().ok_or("an engine of no node")?.0);
+        // The embeddings of the tokens, by node 0's threads, one of each 64 tokens, and of a picture's ids its rows. Of
+        // steps of 2048 tokens, one thread took 4.8 ms, which the GPU waited for, and the threads 1.1.
+        let (embed, &(cpu0, threads)) = (&given.embed, cpus.first().ok_or("an engine of no node")?);
+        let threads = threads.min(t.div_ceil(64));
         let pictures = &given.pictures;
-        cpu0.call(g, (m.token.part(..t), m.embedded.part_mut(..tn)), move |(tokens, x)| -> Done {
-            for (&token, x) in tokens.iter().zip(x.chunks_exact_mut(n)) {
-                if token >= PICTURES {
-                    let held = pictures.read().map_err(|_| "a thread that held the pictures failed")?;
-                    let row = held.row(token).ok_or_else(|| format!("id {token} is of no picture held"))?;
-                    x.copy_from_slice(row);
-                    continue;
+        cpu0.call(g, (m.token.part(..t), m.embedded.part_mut(..tn)), move |(tokens, mut x)| -> Done {
+            let words = |token: u32| (token < PICTURES).then(|| token as usize * n..(token as usize + 1) * n);
+            if let Some(&token) = tokens.iter().find(|&&token| words(token).is_some_and(|row| row.end > embed.len())) {
+                return Err(format!("token {token} is past the embedding").into());
+            }
+            let rows = kernite_cpu::Rows::new(&mut x, n).by_rows(1);
+            kernite_cpu::launch_parts(cpu0.grid(1, threads), rows, |_, mut x| {
+                for r in x.rows() {
+                    let row = tokens.get(r).and_then(|&token| embed.get(words(token)?));
+                    if let (Some(x), Some(row)) = (x.row_mut(r), row) {
+                        x.iter_mut().zip(row).for_each(|(x, &b)| *x = f32::from_bits(u32::from(b) << 16));
+                    }
                 }
-                let row = token as usize;
-                let row =
-                    embed.get(row * n..(row + 1) * n).ok_or_else(|| format!("token {row} is past the embedding"))?;
-                x.iter_mut().zip(row).for_each(|(x, &b)| *x = f32::from_bits(u32::from(b) << 16));
+            })?;
+            for (&token, x) in tokens.iter().zip(x.chunks_exact_mut(n)).filter(|&(&token, _)| token >= PICTURES) {
+                let held = pictures.read().map_err(|_| "a thread that held the pictures failed")?;
+                x.copy_from_slice(held.row(token).ok_or_else(|| format!("id {token} is of no picture held"))?);
             }
             Ok(())
         });
