@@ -564,6 +564,9 @@ pub struct Memory {
     /// Of each expert, its place among those that the GPU streams for a batch, or [`NONE`]; and the counts of items
     /// of each round of them, after the cache's in `count`.
     stream_of: Mem<[u32]>,
+    /// The experts whose copies [`Stream::prefetch`](stream::Stream::prefetch) began for a visit's batch, in order,
+    /// [`NONE`] past them.
+    guess: Mem<[u32]>,
     /// The output's mixes, and the logits.
     out: Mem<Buffer<f32>>,
     logits: Mem<Buffer<f32>>,
@@ -853,6 +856,7 @@ impl Memory {
             rows_host: common(g, cuda, b * USED)?,
             count: g.memory(vec![0u32; 1 + crate::shape::EXPERTS])?,
             stream_of: g.memory(vec![NONE; crate::shape::EXPERTS])?,
+            guess: g.memory(vec![NONE; (stream::STAGES - 1) * stream::ROUND])?,
             out: gf(g)?,
             taps: gf(g)?,
             tapped: vec![],
@@ -1587,6 +1591,19 @@ impl Memory {
             let swa = l.swa;
             let lp = l.controllers.as_ref().filter(|_| v.looped).is_some();
             let cuda = &given.cuda;
+            // Of a batch, the copies of the experts that the visit's are likely to stream, while the GPU works out
+            // the attention and the bus is idle. Of 8192 tokens of a prompt, the bus was busy 109 ms of the 781 that
+            // the attention and the rest took, and the GPU waited for it 330 ms of the experts' 1026.
+            if let (false, Some(st)) = (alone, &given.stream) {
+                let (ip, mut guessed) = (v.ip, vec![]);
+                gpu.call(g, &mut m.guess, move |guess| -> Done {
+                    let held = given.cached[ip].borrow().held.all();
+                    st.borrow_mut().prefetch(cuda, ip, &held, &mut guessed)?;
+                    guess.fill(NONE);
+                    guess.iter_mut().zip(&guessed).for_each(|(at, &e)| *at = e as u32);
+                    Ok(())
+                });
+            }
             if v.keep {
                 gpu.call(
                     g,
@@ -2345,21 +2362,29 @@ impl Memory {
         let (cpu0, uses) = (cpus[0].0, &given.uses);
         let (mut pairs, mut order) = (vec![], vec![]);
         let access = (&mut m.items_host, &mut m.toks_host, m.rows_host.part_mut(..t * USED));
+        let mut first = vec![];
         cpu0.call(
             g,
-            (m.ids_host.part(..t * USED), access, (&mut m.count, &mut m.stream_of)),
-            move |(ids, (items, toks, rows), (count, stream_of))| -> Done {
-                // The cache's experts, in section 0, and those of each round that the GPU streams in one after.
+            ((m.ids_host.part(..t * USED), &m.guess), access, (&mut m.count, &mut m.stream_of)),
+            move |((ids, guess), (items, toks, rows), (count, stream_of))| -> Done {
+                // The cache's experts, in section 0, and those of each round that the GPU streams in one after: first
+                // those whose copies began before the routing, of which the cache's and those not picked have no
+                // pairs.
                 let (held, picked) = (held.all(), picked(ids));
                 uses.add(ip, &picked, &held);
                 let mut places: [(u32, u32); EXPERTS] =
                     std::array::from_fn(|e| (if held[e] == NONE { NONE } else { 0 }, held[e]));
                 stream_of.fill(NONE);
                 if let Some((cost, each)) = &cost {
-                    stream::choose(&picked, &held, cost.of(format), &mut order);
+                    first.clear();
+                    first.extend(guess.iter().filter(|_| !alone).take_while(|&&e| e != NONE).map(|&e| e as usize));
+                    stream::choose(&picked, &held, cost.of(format), &first, &mut order);
                     for (r, round) in order.chunks(*each).enumerate() {
                         for (z, &e) in round.iter().enumerate() {
-                            (places[e], stream_of[e]) = ((1 + r as u32, z as u32), (r * each + z) as u32);
+                            stream_of[e] = (r * each + z) as u32;
+                            if held[e] == NONE {
+                                places[e] = (1 + r as u32, z as u32);
+                            }
                         }
                     }
                 }

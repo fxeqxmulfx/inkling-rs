@@ -4,8 +4,9 @@
 //! the bus's speed while the node's threads read them. The GPU copies a round of experts at a time, of each node its
 //! pairs' gate and up rows and its columns of down, in ik-cpu's layout; puts them back in the checkpoint's, in slots of
 //! its own; and works out their pairs there, as it does those of its cache. The copies run beside the kernels, into
-//! two stages in turn: the first two rounds' while the cache's experts are worked out, and each round's after while
-//! the GPU puts back and works out the round's before.
+//! [`STAGES`] stages in turn: of a batch, those of the first rounds that it guesses while the GPU works out the
+//! attention before; the others' while the cache's experts are worked out, and each round's after while the GPU puts
+//! back and works out the rounds before.
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -28,8 +29,13 @@ use crate::experts::{self, Bank, Cached, NONE};
 use crate::shape::EXPERTS;
 
 /// The most experts that the GPU copies at once, and so the slots it has for them: a round, of a GPU of 3 GiB free
-/// at least; of one of less, half as many, so that its two stages take the memory of one of these.
+/// at least; of one of less, half as many, so that its stages take the memory of half as many of these.
 pub const ROUND: usize = 4;
+
+/// The stages that the GPU copies rounds into. Of 8192 tokens of a prompt, where the GPU guessed two rounds while it
+/// worked out the attention before, with two the third round's copies began once the GPU had put back the first's,
+/// after the cache's experts: and it waited for them 83 ms of 73 batches.
+pub const STAGES: usize = 3;
 
 /// What the nodes' and the GPU's parts of a batch's experts cost, in microseconds, as the engine measures them: a group
 /// of up to 4 of an expert's tokens at the nodes, and an expert that the GPU streams, each of NVFP4 and of MXFP8.
@@ -65,11 +71,19 @@ impl Cost {
     }
 }
 
-/// Of a batch's picks of experts, `picked` of each, the experts that the GPU streams, into `order`: of those that
-/// `held` gives no slot, the most picked first, as many as make the longer of the two parts the shortest, the GPU's at
-/// `expert` each and the nodes' at `group` each of their groups of 4 of an expert's tokens.
-pub fn choose(picked: &[u32; EXPERTS], held: &[u32; EXPERTS], (expert, group): (f32, f32), order: &mut Vec<usize>) {
-    let picks: [u32; EXPERTS] = std::array::from_fn(|e| if held[e] == NONE { picked[e] } else { 0 });
+/// Of a batch's picks of experts, `picked` of each, the experts that the GPU streams, into `order`: `first`, those
+/// whose copies [`prefetch`](Stream::prefetch) began, then of the others that `held` gives no slot, the most picked
+/// first, as many as make the longer of the two parts the shortest, the GPU's at `expert` each and the nodes' at
+/// `group` each of their groups of 4 of an expert's tokens.
+pub fn choose(
+    picked: &[u32; EXPERTS],
+    held: &[u32; EXPERTS],
+    (expert, group): (f32, f32),
+    first: &[usize],
+    order: &mut Vec<usize>,
+) {
+    let picks: [u32; EXPERTS] =
+        std::array::from_fn(|e| if held[e] == NONE && !first.contains(&e) { picked[e] } else { 0 });
     order.clear();
     order.extend((0..EXPERTS).filter(|&e| picks[e] > 0));
     order.sort_by_key(|&e| Reverse(picks[e]));
@@ -84,6 +98,7 @@ pub fn choose(picked: &[u32; EXPERTS], held: &[u32; EXPERTS], (expert, group): (
         }
     }
     order.truncate(best);
+    order.splice(0..0, first.iter().copied());
 }
 
 /// A matrix of each node's part of the experts, frozen, which the copies beside that read it hold as well.
@@ -108,7 +123,7 @@ pub struct Stream {
     /// Each layer's experts at each node, of gate and up and of down, frozen once the nodes have them.
     frozen: Vec<Vec<[Frozen8; 2]>>,
     /// The stages that no copy holds: each the layout's bytes of a round's experts, of each matrix of each node,
-    /// `[m * nodes + p]`, of `room` bytes, room for a round's experts of either format. There are two.
+    /// `[m * nodes + p]`, of `room` bytes, room for a round's experts of either format. There are [`STAGES`].
     stages: Vec<Vec<Buffer<u8>>>,
     room: Vec<usize>,
     /// How many experts a round has.
@@ -117,6 +132,8 @@ pub struct Stream {
     /// whose rounds they are, and how many rounds of them are queued.
     copying: VecDeque<Copies>,
     queued: (usize, Vec<usize>, usize),
+    /// The experts in order that each layer's last batch streamed.
+    last: Vec<Vec<usize>>,
     /// The swaps of the caches whose experts no copy holds yet, of a layer and a round's at most each, in order; and
     /// those whose experts are copied to a stage, which [`land`](Stream::land) puts in their slots.
     waiting: VecDeque<(usize, Vec<Swap>)>,
@@ -162,11 +179,12 @@ impl Stream {
         let stage = || room.iter().map(|&bytes| alloc(cuda, bytes)).collect::<Result<Vec<_>>>();
         Ok(Stream {
             frozen: vec![],
-            stages: vec![stage()?, stage()?],
+            stages: (0..STAGES).map(|_| stage()).collect::<Result<_>>()?,
             room,
             round,
             copying: VecDeque::new(),
             queued: (0, vec![], 0),
+            last: vec![],
             waiting: VecDeque::new(),
             swapping: VecDeque::new(),
             streamed: 0,
@@ -321,9 +339,45 @@ impl Stream {
     }
 
     /// Starts the copies of the experts of `order` of layer `ip`, whose rounds [`run`](Stream::run) works out: those of
-    /// the first two rounds, beside the work that the GPU is given after. Copies of rounds that no run joined are
-    /// waited for, and their stages kept.
+    /// the first rounds, a stage's each, beside the work that the GPU is given after. The copies of the rounds that
+    /// `order` starts with, which [`prefetch`](Stream::prefetch) began, are kept; those of other rounds that no run
+    /// joined are waited for, and their stages kept.
     pub fn begin(&mut self, cuda: &Cuda, ip: usize, order: &[usize]) -> Done {
+        let (layer, ref queued, rounds) = self.queued;
+        let kept = self.copying.len();
+        let rounds_of = |o: &[usize]| o.chunks(self.round).take(kept).map(<[usize]>::to_vec).collect::<Vec<_>>();
+        let begun = layer == ip && rounds == kept && rounds_of(order) == rounds_of(queued);
+        if self.last.len() <= ip {
+            self.last.resize(ip + 1, vec![]);
+        }
+        self.last[ip] = order.to_vec();
+        if begun {
+            self.queued = (ip, order.to_vec(), kept);
+            return self.queue(cuda);
+        }
+        self.start(cuda, ip, order)
+    }
+
+    /// Guesses the experts of layer `ip` that a batch streams, before its routing has chosen any, into `guess`, and
+    /// starts their copies, while the GPU works out the attention before them and the bus is idle: those that the
+    /// layer's last batch streamed that `held` gives no slot, in whole rounds, of a stage but one's at most. Of 8192
+    /// tokens of a prompt, 91% of the guesses of a layer's experts from those of the batch before were streamed, and
+    /// 83% from a visit before of the same batch; the prompt took 1.88 s, and 1.90 with no guesses. Guesses made
+    /// whole of the most used experts left gained nothing, and a fourth stage lost 2%.
+    pub fn prefetch(&mut self, cuda: &Cuda, ip: usize, held: &[u32; EXPERTS], guess: &mut Vec<usize>) -> Done {
+        guess.clear();
+        let last = self.last.get(ip).map_or(&[][..], Vec::as_slice);
+        guess.extend(last.iter().copied().filter(|&e| held[e] == NONE).take((STAGES - 1) * self.round));
+        guess.truncate(guess.len() / self.round * self.round);
+        if guess.is_empty() {
+            return Ok(());
+        }
+        self.start(cuda, ip, guess)
+    }
+
+    /// Starts the copies of the first rounds of `order` of layer `ip`, as [`begin`](Stream::begin) does, once those
+    /// of the rounds that no run joined have ended.
+    fn start(&mut self, cuda: &Cuda, ip: usize, order: &[usize]) -> Done {
         while let Some(copies) = self.copying.pop_front() {
             let mut stage = vec![];
             for copy in copies {
@@ -343,7 +397,7 @@ impl Stream {
         let frozen = self.frozen.get(ip).ok_or("a layer past the frozen experts")?;
         let nodes = frozen.len();
         while let Some(round) = order.chunks(self.round).nth(*rounds) {
-            if self.stages.len() + self.copying.len() < 2 {
+            if self.stages.len() + self.copying.len() < STAGES {
                 let stage = self.room.iter().map(|&bytes| Ok(cuda.alloc(bytes.max(1))?));
                 self.stages.push(stage.collect::<Result<Vec<_>>>()?);
             }
@@ -366,7 +420,8 @@ impl Stream {
     /// pairs: those of round `r`'s experts are its `counts[r]` items, after those of the rounds before, from item
     /// `first` on of `items` and `toks`, as `group` gives them, of the tokens of `x` `[tokens][n]`, into their rows of
     /// `act` and `y`. The copies of the experts are those that [`begin`](Stream::begin) started, begun now where it was
-    /// not called for them: each round's work waits for its copies, and the copies of the round two after start then.
+    /// not called for them: each round's work waits for its copies, and the copies of the round a stage's after start
+    /// then.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
@@ -409,7 +464,7 @@ impl Stream {
                 let into = (&mut self.codes[m], &mut self.halves[m], &mut self.bytes[m]);
                 unlay(k, c.format, m, g, &laid, into, p)?;
             }
-            // The round two after is copied to this stage once the GPU has put this round's experts back.
+            // The round [`STAGES`] after is copied to this stage once the GPU has put this round's experts back.
             self.stages.push(stage);
             self.queue(cuda)?;
             let count = count as usize;
@@ -505,4 +560,28 @@ fn put(
         _ => return Err("a bank of another format".into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EXPERTS, NONE, choose};
+
+    /// The experts whose copies began come first, as they are, and the others after them as the costs choose them:
+    /// of four picked, one held, and a guess of one of them and one not picked, with an expert that costs the GPU
+    /// nothing all the others; with one that costs the GPU as much as the nodes' groups of the first, that one alone.
+    #[test]
+    fn the_guessed_experts_come_first_and_the_costs_choose_the_others() {
+        let (mut picked, mut held) = ([0u32; EXPERTS], [NONE; EXPERTS]);
+        for (e, picks) in [(1, 40), (2, 30), (3, 20), (4, 10)] {
+            picked[e] = picks;
+        }
+        held[2] = 0;
+        let mut order = vec![];
+        choose(&picked, &held, (0.0, 100.0), &[3, 9], &mut order);
+        assert_eq!(order, [3, 9, 1, 4]);
+        choose(&picked, &held, (1000.0, 100.0), &[3, 9], &mut order);
+        assert_eq!(order, [3, 9, 1]);
+        choose(&picked, &held, (0.0, 100.0), &[], &mut order);
+        assert_eq!(order, [1, 3, 4]);
+    }
 }
