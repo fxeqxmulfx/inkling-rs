@@ -2316,9 +2316,10 @@ pub mod kernels {
     /// the matrix's from the lanes of even `tid.x` for row `g` of a tile and of odd for row `g + 8`, and the x's from
     /// each lane for its pair `g`; each product is of both terms, on the matrix's codes. The sums are times the
     /// expert's factor of `factors` `[128]` and that of the pair's row of `xg` after, then traded and written as
-    /// `group_nvfp4`'s. The block copies each step's codes, scales and x to shared memory, `cp.async`, three steps
-    /// before it multiplies them: as the bank lays out a step of 8 rows, [`super::nvfp4_run`], a warp's copy of a
-    /// step's codes or scales is whole lines of memory.
+    /// `group_nvfp4`'s. The block copies each step's codes, scales and x to shared memory, `cp.async`, a step before
+    /// it multiplies them: as the bank lays out a step of 8 rows, [`super::nvfp4_run`], a warp's copy of a step's
+    /// codes or scales is whole lines of memory. Two stages, 24 KB, leave room for three blocks an SM, as its 168
+    /// registers do: with four, 47 KB, two blocks of a full visit's 4446 took 1037 us, three 948.
     #[cfg(feature = "blackwell")]
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn group_fp4<const UP: usize>(
@@ -2462,28 +2463,20 @@ pub mod kernels {
         mad.lo.u32(tile, nby, w, tile);
         mad.lo.u32(pr, tile, 8, g);
         shl.b32(tx2, txs, 1);
-        // Four stages of a step's operands in shared memory: the warps' codes, `[4][4][32]` runs of 16 bytes, of tile
+        // Two stages of a step's operands in shared memory: the warps' codes, `[4][4][32]` runs of 16 bytes, of tile
         // m and warp w at `2048 m + 512 w`, lane L's at 16 L, as `ldmatrix` takes them; their scales, `[2][4][32]`
         // words, words `32 j + L` of warp w at `512 j + 128 w + 4 L`, rows `g` and `g + 8` of a tile together; of `x`,
         // `[4][8][4]` runs of 16 bytes, of tile n, pair g, lane c, and its scales, `[4][8][2]` words 16 bytes a pair
         // apart, as a block of `[4][8]` keeps its threads apart. Each tile's place is past the others', for kernite to
-        // keep the threads apart. A step is copied three steps ahead, `cp.async`, as the step before is multiplied.
+        // keep the threads apart. A step is copied a step ahead, `cp.async`, as the step before is multiplied.
         let wc0: shared<[u32; 2048], 16>;
         let wc1: shared<[u32; 2048], 16>;
-        let wc2: shared<[u32; 2048], 16>;
-        let wc3: shared<[u32; 2048], 16>;
         let ws0: shared<[u32; 256], 16>;
         let ws1: shared<[u32; 256], 16>;
-        let ws2: shared<[u32; 256], 16>;
-        let ws3: shared<[u32; 256], 16>;
         let xc0: shared<[u32; 512], 16>;
         let xc1: shared<[u32; 512], 16>;
-        let xc2: shared<[u32; 512], 16>;
-        let xc3: shared<[u32; 512], 16>;
         let xs0: shared<[u32; 128], 16>;
         let xs1: shared<[u32; 128], 16>;
-        let xs2: shared<[u32; 128], 16>;
-        let xs3: shared<[u32; 128], 16>;
         let (woff, wcopy, soff, sread, xoff, xread, xsoff, xsread): (u32, u32, u32, u32, u32, u32, u32, u32);
         mul.lo.u32(woff, lane, 16);
         mad.lo.u32(woff, w, 512, woff);
@@ -2515,18 +2508,12 @@ pub mod kernels {
         if past {
             bra(zeroed);
         }
-        for j4 in 0..4 {
+        for j4 in 0..2 {
             if j4 == 0 {
                 mov.u32(base, wc0);
             }
             if j4 == 1 {
                 mov.u32(base, wc1);
-            }
-            if j4 == 2 {
-                mov.u32(base, wc2);
-            }
-            if j4 == 3 {
-                mov.u32(base, wc3);
             }
             add.u32(base, base, wcopy);
             for m in 0..4 {
@@ -2538,12 +2525,6 @@ pub mod kernels {
             if j4 == 1 {
                 mov.u32(base, ws1);
             }
-            if j4 == 2 {
-                mov.u32(base, ws2);
-            }
-            if j4 == 3 {
-                mov.u32(base, ws3);
-            }
             add.u32(base, base, soff);
             for j in 0..2 {
                 st.shared.b32([base + (512 * j) as u32], zr);
@@ -2554,12 +2535,6 @@ pub mod kernels {
             if j4 == 1 {
                 mov.u32(base, xc1);
             }
-            if j4 == 2 {
-                mov.u32(base, xc2);
-            }
-            if j4 == 3 {
-                mov.u32(base, xc3);
-            }
             add.u32(base, base, xoff);
             st.shared.v4.b32([base], (zr, zr, zr, zr));
         }
@@ -2567,18 +2542,12 @@ pub mod kernels {
         if past {
             bra(zeroed);
         }
-        for j4 in 0..4 {
+        for j4 in 0..2 {
             if j4 == 0 {
                 mov.u32(base, xs0);
             }
             if j4 == 1 {
                 mov.u32(base, xs1);
-            }
-            if j4 == 2 {
-                mov.u32(base, xs2);
-            }
-            if j4 == 3 {
-                mov.u32(base, xs3);
             }
             add.u32(base, base, xsoff);
             st.shared.b32([base], zr);
@@ -2617,33 +2586,33 @@ pub mod kernels {
         for i in 0..4 {
             mov.u32(sa[i], 0);
         }
-        // Round `s` of 4 steps: in its step k, each thread waits for its copies of step `s + k - 3` and the block
-        // for all of them, at the barrier, past which each is done with stage k, of step `s + k - 4`, which it copies
-        // step `s + k` into, as it multiplies step `s + k - 3`, of stage `(k + 1) % 4`, where it is one. Round 0
-        // copies steps 0 to 3 alone. The rounds end at the top alone, where the copies in flight are those of the
-        // stages the round after reads last.
-        let steps3: u32;
-        add.u32(steps3, steps, 3);
+        // Round `s` of 2 steps: in its step k, each thread waits for its copies of step `s + k - 1` and the block
+        // for all of them, at the barrier, past which each is done with stage k, of step `s + k - 2`, which it copies
+        // step `s + k` into, as it multiplies step `s + k - 1`, of stage `(k + 1) % 2`, where it is one. Round 0
+        // copies step 0 alone. The rounds end at the top alone, where the copies in flight are those of the stage
+        // the round after reads first.
+        let steps1: u32;
+        add.u32(steps1, steps, 1);
         mov.u32(s, 0);
         label(top);
-        setp.ge.u32(past, s, steps3);
+        setp.ge.u32(past, s, steps1);
         if past {
             bra(done);
         }
-        for k in 0..4 {
-            let kk = (k + 1) % 4;
-            cp.r#async.wait_group(2);
+        for k in 0..2 {
+            let kk = (k + 1) % 2;
+            cp.r#async.wait_group(0);
             bar.sync(0);
             add.u32(sc, s, k as u32);
-            // In halves h, of tiles 2 h and 2 h + 1: the fragments of step `s + k - 3`, where it is one; the copies of
+            // In halves h, of tiles 2 h and 2 h + 1: the fragments of step `s + k - 1`, where it is one; the copies of
             // step `s + k` of the two tiles' codes, and with h = 0 the scales and with h = 1 x's; then the products,
             // so that the tensor cores work while the warp copies.
             for h in 0..2 {
-                setp.ge.u32(past, sc, steps3);
+                setp.ge.u32(past, sc, steps1);
                 if past {
                     bra(fragments);
                 }
-                setp.lt.u32(past, sc, 3);
+                setp.lt.u32(past, sc, 1);
                 if past {
                     bra(fragments);
                 }
@@ -2653,12 +2622,6 @@ pub mod kernels {
                     }
                     if kk == 1 {
                         mov.u32(base, xc1);
-                    }
-                    if kk == 2 {
-                        mov.u32(base, xc2);
-                    }
-                    if kk == 3 {
-                        mov.u32(base, xc3);
                     }
                     add.u32(base, base, xread);
                     for n in 0..4 {
@@ -2672,12 +2635,6 @@ pub mod kernels {
                     if kk == 1 {
                         mov.u32(base, xs1);
                     }
-                    if kk == 2 {
-                        mov.u32(base, xs2);
-                    }
-                    if kk == 3 {
-                        mov.u32(base, xs3);
-                    }
                     add.u32(base, base, xsread);
                     for n in 0..4 {
                         ld.shared.v2.u32((sb[2 * n], sb[2 * n + 1]), [base + (128 * n) as u32]);
@@ -2689,12 +2646,6 @@ pub mod kernels {
                     }
                     if kk == 1 {
                         mov.u32(base, wc1);
-                    }
-                    if kk == 2 {
-                        mov.u32(base, wc2);
-                    }
-                    if kk == 3 {
-                        mov.u32(base, wc3);
                     }
                     add.u32(base, base, woff);
                     ldmatrix
@@ -2709,12 +2660,6 @@ pub mod kernels {
                     }
                     if kk == 1 {
                         mov.u32(base, ws1);
-                    }
-                    if kk == 2 {
-                        mov.u32(base, ws2);
-                    }
-                    if kk == 3 {
-                        mov.u32(base, ws3);
                     }
                     add.u32(base, base, sread);
                     ld.shared.v2.u32((s0, s1), [base + (512 * (m / 2) + 64 * (m % 2)) as u32]);
@@ -2772,12 +2717,6 @@ pub mod kernels {
                 if k == 1 {
                     mov.u32(base, wc1);
                 }
-                if k == 2 {
-                    mov.u32(base, wc2);
-                }
-                if k == 3 {
-                    mov.u32(base, wc3);
-                }
                 add.u32(base, base, wcopy);
                 for m in 2 * h..2 * h + 2 {
                     add.u32(e, dc, rm[m]);
@@ -2797,12 +2736,6 @@ pub mod kernels {
                     }
                     if k == 1 {
                         mov.u32(base, ws1);
-                    }
-                    if k == 2 {
-                        mov.u32(base, ws2);
-                    }
-                    if k == 3 {
-                        mov.u32(base, ws3);
                     }
                     add.u32(base, base, soff);
                     for j in 0..2 {
@@ -2831,12 +2764,6 @@ pub mod kernels {
                     if k == 1 {
                         mov.u32(base, xc1);
                     }
-                    if k == 2 {
-                        mov.u32(base, xc2);
-                    }
-                    if k == 3 {
-                        mov.u32(base, xc3);
-                    }
                     add.u32(base, base, xoff);
                     mad.lo.u32(e, xq, steps, sc);
                     mad.lo.u32(e, e, 4, c);
@@ -2855,12 +2782,6 @@ pub mod kernels {
                     if k == 1 {
                         mov.u32(base, xs1);
                     }
-                    if k == 2 {
-                        mov.u32(base, xs2);
-                    }
-                    if k == 3 {
-                        mov.u32(base, xs3);
-                    }
                     add.u32(base, base, xsoff);
                     mad.lo.u32(e, xq, steps, sc);
                     mad.lo.u32(e, e, 2, c);
@@ -2871,11 +2792,11 @@ pub mod kernels {
                     }
                 }
                 label(copied);
-                setp.ge.u32(past, sc, steps3);
+                setp.ge.u32(past, sc, steps1);
                 if past {
                     bra(computed);
                 }
-                setp.lt.u32(past, sc, 3);
+                setp.lt.u32(past, sc, 1);
                 if past {
                     bra(computed);
                 }
@@ -2912,7 +2833,7 @@ pub mod kernels {
             }
             cp.r#async.commit_group();
         }
-        add.u32(s, s, 4);
+        add.u32(s, s, 2);
         bra(top);
         label(done);
         cp.r#async.wait_all();
