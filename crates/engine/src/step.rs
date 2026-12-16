@@ -506,16 +506,17 @@ pub struct Memory {
     prelude: Mem<Buffer<f32>>,
     bank: Mem<Buffer<f32>>,
     /// The mixes of the attention's inputs, `[3][t][n]`, where the experts after have their outputs, `y`; the inputs
-    /// after their controllers, `[4][t][n]`, the experts' last; a controller's normed pairs, `[t][2n]`, and their
-    /// gates, `[t][64]`, or the 3 controllers' of tokens each alone, `[t][3][64]`; the messages of the pass before,
-    /// `[4][t][n]`.
+    /// after their controllers, `[4][t][n]`, the experts' last; the inverses of the rms of the rows that [`mix`]
+    /// writes, of the messages, the attention's inputs, the experts' input and the output, `[9][t]`, as [`Inv`] lays
+    /// them, which a batch's controllers take; the controllers' gates, `[t][64]`, or the 3 controllers' of tokens each
+    /// alone, `[t][3][64]`; the messages of the pass before, `[4][t][n]`.
     ///
     /// The attention's memory and the experts' that a visit's calls reach in turn are one, in five buffers each of a
     /// part of each: no call reaches both, and neither's is read once the other's calls start. Of a step of 2048
     /// tokens, they gave the cache of experts 157 MB, of the 1014 MB that the step's buffers took apart.
     ins_y: Mem<Buffer<f32>>,
     ctl: Mem<Buffer<f32>>,
-    both: Mem<Buffer<f32>>,
+    inv: Mem<Buffer<f32>>,
     gates: Mem<Buffer<f32>>,
     msgs: Mem<Buffer<f32>>,
     /// The q, k and v inputs normed, `[3][t][n]`, and their projections, `[t][rows]`: of a batch, those of k and v
@@ -825,7 +826,7 @@ impl Memory {
             bank: gf(g)?,
             ins_y: gf(g)?,
             ctl: gf(g)?,
-            both: gf(g)?,
+            inv: gf(g)?,
             gates: gf(g)?,
             msgs: gf(g)?,
             normed: gf(g)?,
@@ -929,7 +930,7 @@ impl Memory {
             (&mut self.bank, rows * b * n),
             (&mut self.ins_y, (3 * b * n).max(pairs.max(USED) * n / 2)),
             (&mut self.ctl, 4 * b * n),
-            (&mut self.both, b * 2 * n),
+            (&mut self.inv, Inv::ROWS * b),
             (&mut self.gates, b.max(3 * b.min(ALONE)) * GATES),
             (&mut self.msgs, 4 * b * n),
             (&mut self.normed, 3 * b * n),
@@ -1247,27 +1248,46 @@ pub(crate) fn set_words(k: &Kernels, x: &mut impl Writes<u32>, n: usize, words: 
     Ok(())
 }
 
-/// `mix::<s>`, of `s` states, 1 to 6, of each of `tokens`.
+/// The rows of the inverses of the rms of a batch's rows that [`mix`] writes, `[ROWS][t]`, in `inv`.
+struct Inv;
+
+impl Inv {
+    /// Of the messages, 4, those of the attention's inputs, 3 at most, the experts' input's and the output's.
+    const MSGS: usize = 0;
+    const INS: usize = 4;
+    const FFN: usize = 7;
+    const OUT: usize = 8;
+    const ROWS: usize = 9;
+}
+
+/// `mix::<s>`, of `s` states, 1 to 6, of each of `tokens`; and with `inverses`, the inverse of the rms of each row it
+/// writes into `inv`, as a batch's controllers take them.
 #[allow(clippy::too_many_arguments)]
 fn mix(
     k: &Kernels,
     s: usize,
     stack: &impl Reads<f32>,
     q: &impl Reads<f32>,
-    out: &mut impl Writes<f32>,
-    n: usize,
+    (out, inv): (&mut impl Writes<f32>, &mut impl Writes<f32>),
+    (n, eps): (usize, f32),
     queries: usize,
-    tokens: usize,
+    (tokens, inverses): (usize, bool),
 ) -> Done {
     let (g, n) = (Grid::of([1, queries, tokens], [512, 1, 1]), n / 4);
     let v = &k.vector;
-    match s {
-        1 => v.mix::<1>(g, stack, q, out, n, tokens, queries)?,
-        2 => v.mix::<2>(g, stack, q, out, n, tokens, queries)?,
-        3 => v.mix::<3>(g, stack, q, out, n, tokens, queries)?,
-        4 => v.mix::<4>(g, stack, q, out, n, tokens, queries)?,
-        5 => v.mix::<5>(g, stack, q, out, n, tokens, queries)?,
-        6 => v.mix::<6>(g, stack, q, out, n, tokens, queries)?,
+    match (s, inverses) {
+        (1, false) => v.mix::<1, 0>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (2, false) => v.mix::<2, 0>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (3, false) => v.mix::<3, 0>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (4, false) => v.mix::<4, 0>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (5, false) => v.mix::<5, 0>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (6, false) => v.mix::<6, 0>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (1, true) => v.mix::<1, 1>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (2, true) => v.mix::<2, 1>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (3, true) => v.mix::<3, 1>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (4, true) => v.mix::<4, 1>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (5, true) => v.mix::<5, 1>(g, stack, q, out, inv, n, tokens, queries, eps)?,
+        (6, true) => v.mix::<6, 1>(g, stack, q, out, inv, n, tokens, queries, eps)?,
         _ => return Err(format!("a mix of {s} states").into()),
     }
     Ok(())
@@ -1681,19 +1701,23 @@ impl Memory {
             // The messages of the pass before.
             if lp {
                 let s = v.bank;
-                gpu.call(g, (m.bank.part(..s * tn), m.msgs.part_mut(..4 * tn)), move |(bank, mut msgs)| {
+                let access = (
+                    m.bank.part(..s * tn),
+                    (m.msgs.part_mut(..4 * tn), m.inv.part_mut(Inv::MSGS * t..(Inv::MSGS + 4) * t)),
+                );
+                gpu.call(g, access, move |(bank, (mut msgs, mut inv))| {
                     let msg_q = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.msg_q;
-                    mix(k, s, &bank, msg_q, &mut msgs, n, 4, t)
+                    mix(k, s, &bank, msg_q, (&mut msgs, &mut inv), (n, eps), 4, (t, !alone))
                 });
             }
             // The attention's inputs.
             let mut inputs = [Input::Stack(v.x); 3];
             if let Some((_, queries)) = &l.attn_q {
                 let (s, queries) = (v.x + 1, *queries);
-                let access = (m.stack.part(..s * tn), m.ins_y.part_mut(..queries * tn));
-                gpu.call(g, access, move |(stack, mut ins)| {
+                let outs = (m.ins_y.part_mut(..queries * tn), m.inv.part_mut(Inv::INS * t..(Inv::INS + queries) * t));
+                gpu.call(g, (m.stack.part(..s * tn), outs), move |(stack, (mut ins, mut inv))| {
                     let aq = &w.layers[ip].attn_q.as_ref().ok_or("no queries")?.0;
-                    mix(k, s, &stack, aq, &mut ins, n, queries, t)
+                    mix(k, s, &stack, aq, (&mut ins, &mut inv), (n, eps), queries, (t, !alone))
                 });
                 inputs = [0, 1, 2].map(|j| Input::Ins(j.min(queries - 1)));
             }
@@ -1764,8 +1788,9 @@ impl Memory {
         // The output: the mix of the streams by its query; of the last token's, the unembedding, which norms it, and
         // the soft cap.
         let s = last + 1;
-        gpu.call(g, (m.stack.part(..s * tn), m.out.part_mut(..tn)), move |(stack, mut out)| {
-            mix(k, s, &stack, &w.out_q, &mut out, n, 1, t)
+        let outs = (m.out.part_mut(..tn), m.inv.part_mut(Inv::OUT * t..(Inv::OUT + 1) * t));
+        gpu.call(g, (m.stack.part(..s * tn), outs), move |(stack, (mut out, mut inv))| {
+            mix(k, s, &stack, &w.out_q, (&mut out, &mut inv), (n, eps), 1, (t, false))
         });
         for (at, _) in m.tapped.iter().enumerate().filter(|&(_, &target)| target == count) {
             gpu.call(g, (m.out.part(..tn), m.taps.part_mut(at * tn..(at + 1) * tn)), move |(x, mut y)| {
@@ -2355,8 +2380,9 @@ impl Memory {
         let lp = l.controllers.as_ref().filter(|_| v.looped).is_some();
         let x = if v.starts { v.x + 1 } else { v.x };
         let s = x + 1;
-        gpu.call(g, (m.stack.part(..s * tn), m.q_ffn.part_mut(..tn)), move |(stack, mut out)| {
-            mix(k, s, &stack, &w.layers[ip].ffn_q, &mut out, n, 1, t)
+        let outs = (m.q_ffn.part_mut(..tn), m.inv.part_mut(Inv::FFN * t..(Inv::FFN + 1) * t));
+        gpu.call(g, (m.stack.part(..s * tn), outs), move |(stack, (mut out, mut inv))| {
+            mix(k, s, &stack, &w.layers[ip].ffn_q, (&mut out, &mut inv), (n, eps), 1, (t, !alone))
         });
         let src = if lp {
             m.control(g, given, gpu, ip, 3..4, Cur::Ffn, 0, (t, alone));
@@ -2857,8 +2883,8 @@ impl Memory {
         // A controller's words of its down product, and of its forget and gain rows.
         let (downs, fgs) = (GATES * n, n * GATES);
         let ins = if step == 0 { 1 } else { count };
-        // The gates of each token's input and message, each normed: of a token in one product, and of a batch, side by
-        // side in `both`, then their product.
+        // The gates of each token's input and message, each normed: of a token in one product, which norms them; of a
+        // batch, by the inverses of their rms, which `mix` wrote, or `rms` of a row of the stack.
         let src = cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins);
         if alone {
             let access = (src, m.msgs.part(first * tn..(first + count) * tn), m.gates.part_mut(..t * count * GATES));
@@ -2894,16 +2920,30 @@ impl Memory {
                 )?)
             });
         } else {
-            gpu.call(g, (src, m.both.part_mut(..2 * tn)), move |(x, mut y)| {
-                k.dense.rms_norm(norms(t), &x, &w.ones, &mut y, n, t, 2 * n, eps)
-            });
-            let access = (m.msgs.part(first * tn..(first + 1) * tn), m.both.part_mut(n..2 * tn));
-            gpu.call(g, access, move |(x, mut y)| k.dense.rms_norm(norms(t), &x, &w.ones, &mut y, n, t, 2 * n, eps));
-            gpu.call(g, (m.both.part(..2 * tn), m.gates.part_mut(..t * GATES)), move |(x, mut y)| {
-                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-                let down = c.down.w.part(first * downs..(first + 1) * downs)?;
-                gemm(k, &down, &x, &mut y, (GATES, 2 * n), t)
-            });
+            let row = match at {
+                Cur::Ins(row) => Inv::INS + row,
+                Cur::Ffn => Inv::FFN,
+                Cur::Stack(_) => Inv::INS,
+            };
+            if let Cur::Stack(_) = at {
+                gpu.call(g, (src, m.inv.part_mut(row * t..(row + 1) * t)), move |(x, mut inv)| -> Done {
+                    Ok(k.vector.rms(Grid::of([1, 1, t], [256, 1, 1]), &x, &mut inv, n / 4, t, eps)?)
+                });
+            }
+            let (src, msg) =
+                (cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins), m.msgs.part(first * tn..(first + 1) * tn));
+            let invs =
+                (m.inv.part(row * t..(row + 1) * t), m.inv.part((Inv::MSGS + first) * t..(Inv::MSGS + first + 1) * t));
+            gpu.call(
+                g,
+                ((src, msg), invs, m.gates.part_mut(..t * GATES)),
+                move |((x, msg), (ix, im), mut y)| -> Done {
+                    let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
+                    let down = c.down.w.part(first * downs..(first + 1) * downs)?;
+                    let grid = Grid::of([1, t.div_ceil(32), 1], [4, 8, 8]);
+                    Ok(k.vector.gates::<8>(grid, &down, &x, &msg, &ix, &im, &mut y, GATES / 4, n / 8, t)?)
+                },
+            );
         }
         if !alone {
             // A batch's controller, of its sums of forget's and gain's rows times each token's gates, on the tensor
