@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use ik_cpu::Format::{Mxfp8, Nvfp4};
-use ik_cpu::{Experts, Format};
+use ik_cpu::{Experts, Format, Matrix};
 use ik_model::config::Hp;
 use kernite_cuda::{Beside, Buffer, Cuda, Frozen, Grid, Part, Plain};
 use kernite_graph_engine::Near;
@@ -107,6 +107,40 @@ type Frozen8 = Rc<Frozen<Arc<Experts<Near<u8>>>, u8>>;
 /// The copies of a round's experts, of each matrix of each node, `[m * nodes + p]`, to a stage that they hold.
 type Copies = Vec<Beside<Buffer<u8>, Frozen8>>;
 
+/// A node's part of the vocabulary head, frozen, which the GPU copies its own back from as a long prompt's steps end.
+pub type HeadPart = Rc<Frozen<Arc<Matrix<Near<u32>>>, u32>>;
+
+/// The words of the vocabulary head that the GPU copies back at a visit's start, beside the step: of 883 MB, 37
+/// pieces, fewer than a step's 48 visits.
+const PIECE: usize = 6 << 20;
+
+/// The vocabulary head that the GPU copies back from the nodes' `parts`, in order, a piece at a time: the words it
+/// copied or copies, and the copy, or the memory it copies to where none runs.
+struct Returning {
+    parts: Vec<HeadPart>,
+    at: usize,
+    copy: Option<Beside<Buffer<u32>, HeadPart>>,
+    to: Option<Buffer<u32>>,
+}
+
+impl Returning {
+    /// Starts the copy of the next `most` words at most, of a part, where there are more.
+    fn next(&mut self, cuda: &Cuda, most: usize) -> Done {
+        let mut first = 0;
+        for part in &self.parts {
+            if self.at < first + part.len() {
+                let (start, to) = (self.at - first, self.to.take().ok_or("no head to copy to")?);
+                let end = part.len().min(start.saturating_add(most));
+                self.copy = Some(cuda.copy_beside(to, Rc::clone(part), &[(self.at, start..end)])?);
+                self.at += end - start;
+                return Ok(());
+            }
+            first += part.len();
+        }
+        Ok(())
+    }
+}
+
 /// A swap of a layer's cache, `(out, e)`: expert `e` takes the slot of `out`, or with no `out` its slot of the cache's
 /// that it does not fill.
 type Swap = (Option<usize>, usize);
@@ -153,6 +187,8 @@ pub struct Stream {
     halves: [Buffer<u16>; 2],
     bytes: [Buffer<u8>; 2],
     pub cost: Arc<Cost>,
+    /// The vocabulary head that it copies back beside a long prompt's last step.
+    head: Option<Returning>,
 }
 
 /// Of a matrix of an expert of each format, `m` 0 for gate and up and 1 for down: the rows of the checkpoint's and
@@ -204,6 +240,7 @@ impl Stream {
                 group: [AtomicU32::new(100f32.to_bits()), AtomicU32::new(100f32.to_bits())],
                 expert: [AtomicU32::new(0), AtomicU32::new(0)],
             }),
+            head: None,
         })
     }
 
@@ -266,6 +303,43 @@ impl Stream {
             }
         }
         self.copy_swaps(cuda)
+    }
+
+    /// Starts to copy the vocabulary head back into `to` from the nodes' `parts`, in order, beside the steps: a piece
+    /// at each visit's start, as [`head_piece`](Stream::head_piece) starts them, while the attention leaves the bus
+    /// idle.
+    pub fn return_head(&mut self, to: Buffer<u32>, parts: Vec<HeadPart>) {
+        self.head = Some(Returning { parts, at: 0, copy: None, to: Some(to) });
+    }
+
+    /// Starts the copy of the next piece of the head that it copies back, where the one before has ended.
+    pub fn head_piece(&mut self, cuda: &Cuda) -> Done {
+        let Some(head) = &mut self.head else { return Ok(()) };
+        if let Some(copy) = &head.copy
+            && !copy.done()?
+        {
+            return Ok(());
+        }
+        if let Some(copy) = head.copy.take() {
+            head.to = Some(copy.wait()?.0.into_inner());
+        }
+        head.next(cuda, PIECE)
+    }
+
+    /// The vocabulary head that it copied back, where it did, for the work that the GPU is given after the call, which
+    /// waits for the copies: of the pieces left, those start now. The host waits for none.
+    pub fn head(&mut self, cuda: &Cuda) -> Result<Option<Buffer<u32>>> {
+        let Some(mut head) = self.head.take() else { return Ok(None) };
+        let words: usize = head.parts.iter().map(|p| p.len()).sum();
+        loop {
+            if let Some(copy) = head.copy.take() {
+                head.to = Some(copy.join()?.0);
+            }
+            if head.at >= words {
+                return Ok(head.to);
+            }
+            head.next(cuda, usize::MAX)?;
+        }
     }
 
     /// The experts of `layer` that a stage holds: a round's of the larger format, and more of the smaller.

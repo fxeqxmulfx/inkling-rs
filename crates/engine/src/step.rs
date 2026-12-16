@@ -89,12 +89,13 @@ pub struct Given {
     pub cached: Vec<RefCell<experts::Cached>>,
     /// Each layer's experts at each node.
     pub at_nodes: Vec<Vec<Arc<Experts<Near<u8>>>>>,
-    /// The rows of the vocabulary head past the GPU's, a part at each node, none where the GPU has them all.
-    pub head: Vec<Arc<Matrix<Near<u16>>>>,
+    /// The rows of the vocabulary head that the nodes hold, a part at each: those past the GPU's, or all of them, where
+    /// the GPU lends its own to a long prompt's steps; none else. A step's nodes multiply the rows past the GPU's.
+    pub head: Vec<Arc<Matrix<Near<u32>>>>,
     /// Of each layer, the attention's q, k and v projections at each node, as its `qkv` has their rows, and its output
     /// projection: none where the GPU has them.
-    pub qkv: Vec<Vec<Arc<Matrix<Near<u16>>>>>,
-    pub wo: Vec<Vec<Arc<Matrix<Near<u16>>>>>,
+    pub qkv: Vec<Vec<Arc<Matrix<Near<u32>>>>>,
+    pub wo: Vec<Vec<Arc<Matrix<Near<u32>>>>>,
     /// The embedding, BF16 `[vocab][n]`, which the host has.
     pub embed: Arc<Vec<u16>>,
     /// The rows of the pictures that the sequence may read, which stand in for the embedding's of their ids.
@@ -1518,7 +1519,8 @@ impl Memory {
         }
         let alone = alone || tokens == 1;
         // Tokens each alone have the GPU's projections and vocabulary head, and the caches of K and V.
-        let of_nodes = given.qkv.iter().chain(&given.wo).any(|p| !p.is_empty()) || !given.head.is_empty();
+        let of_nodes =
+            given.qkv.iter().chain(&given.wo).any(|p| !p.is_empty()) || w.unembed.rows < given.hp.n_vocab_padded;
         if alone && tokens > 1 && (tokens > ALONE || of_nodes || m.far.is_some()) {
             return Err(
                 format!("{tokens} tokens each alone; the engine takes {ALONE} at most, of the GPU's weights").into()
@@ -1611,6 +1613,7 @@ impl Memory {
                     st.land((cuda, &given.kernels, &given.hp), &given.cached, false)?;
                     let held = given.cached[ip].borrow().held.all();
                     st.prefetch(cuda, ip, &held, &mut guessed)?;
+                    st.head_piece(cuda)?;
                     guess.fill(NONE);
                     guess.iter_mut().zip(&guessed).for_each(|(at, &e)| *at = e as u32);
                     Ok(())

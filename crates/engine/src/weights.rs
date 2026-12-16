@@ -268,9 +268,8 @@ impl Loader<'_> {
         self.words_of(&self.qkv_parts(i), self.hp.n_embd)
     }
 
-    /// The first rows of the vocabulary head, of `values`, `[rows][n]`: a [`Dense`] of no rows where it has none.
-    pub fn head(&self, values: &[u16]) -> Result<Dense> {
-        let words = values.as_chunks::<2>().0.iter().map(|&[a, b]| u32::from(a) | u32::from(b) << 16).collect();
+    /// The first rows of the vocabulary head, of `words`, `[rows][n / 2]`: a [`Dense`] of no rows where it has none.
+    pub fn head(&self, words: Vec<u32>) -> Result<Dense> {
         self.matrix(words, self.hp.n_embd)
     }
 
@@ -288,7 +287,7 @@ impl Loader<'_> {
     }
 
     /// The words of BF16 tensor `name` of `shape`, two values each.
-    fn words(&self, name: &str, shape: &[usize]) -> Result<Vec<u32>> {
+    pub fn words(&self, name: &str, shape: &[usize]) -> Result<Vec<u32>> {
         let bytes = self.ck.bytes(name, Dtype::BF16, shape)?;
         Ok(bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect())
     }
@@ -399,7 +398,7 @@ impl Loader<'_> {
             tok_norm: self.vector("model.llm.embed_norm.weight", &[n])?,
             out_q: self.vector("model.llm.attn_res.output_query", &[n])?,
             out_norm: self.vector("model.llm.norm.weight", &[n])?,
-            unembed: self.head(&[])?,
+            unembed: self.head(vec![])?,
             sketch: None,
             guessed: None,
             ones: self.upload(&vec![1.0; n])?,

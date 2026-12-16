@@ -1,5 +1,6 @@
 //! BF16 matrices that a node holds where the GPU's memory has no room for them: rows of the vocabulary head, and the
-//! attention's output projections. A row is `k` values, a multiple of 32: a BF16 is the high half of its float.
+//! attention's output projections. A row is `k` values, a multiple of 32, two a word, the first in the low half, as the
+//! GPU's matrices have them: a BF16 is the high half of its float.
 
 use std::ops::{Deref, Range};
 
@@ -10,22 +11,27 @@ use kernite_cpu::{Error, Grid, Items, Rows, launch};
 const TILE: usize = 64;
 const SMALL_TILE: usize = 16;
 
-/// Rows of a BF16 matrix, `[rows][k]`, in memory `M`.
+/// Rows of a BF16 matrix, `[rows][k]`, two values a word, in memory `M`.
 pub struct Matrix<M> {
     w: M,
     k: usize,
 }
 
-impl<M: Deref<Target = [u16]> + Sync> Matrix<M> {
-    /// The rows that `w` holds, each of `k` values, a multiple of 32.
+impl<M: Deref<Target = [u32]> + Sync> Matrix<M> {
+    /// The rows that the words of `w` hold, each of `k` values, a multiple of 32.
     pub fn new(w: M, k: usize) -> Matrix<M> {
-        assert!(k > 0 && k.is_multiple_of(32) && w.len().is_multiple_of(k), "rows of {k} values in {}", w.len());
+        assert!(k > 0 && k.is_multiple_of(32) && w.len().is_multiple_of(k / 2), "rows of {k} values in {}", w.len());
         Matrix { w, k }
     }
 
     /// How many rows it has.
     pub fn rows(&self) -> usize {
-        self.w.len() / self.k
+        self.w.len() / (self.k / 2)
+    }
+
+    /// Its words, row after row.
+    pub fn words(&self) -> &[u32] {
+        &self.w
     }
 
     /// `y[j][r]`, row `rows.start + r` times input `j` of `x`, `[t][k]`, of each of its rows `rows`, `y` being
@@ -58,7 +64,7 @@ impl<M: Deref<Target = [u16]> + Sync> Matrix<M> {
             for (first, x, items) in &jobs {
                 for (_, mut tile) in items {
                     let at = tile.columns();
-                    let w = self.w.get((first + at.start) * k..(first + at.end) * k).unwrap_or_default();
+                    let w = self.w.get((first + at.start) * k / 2..(first + at.end) * k / 2).unwrap_or_default();
                     for (j, x) in x.chunks_exact(k).enumerate() {
                         kernels::rows(w, x, tile.row_mut(j).unwrap_or_default());
                     }
@@ -80,11 +86,11 @@ mod kernels {
         vaddss(sum.xmm, sum.xmm, high.xmm);
     }
 
-    /// `y[r]`, row `r` of `w` times `x`, of rows of BF16 values as many as `x` has floats, a multiple of 32: as many
-    /// rows as `y` has room for, while `w` has them.
+    /// `y[r]`, row `r` of `w` times `x`, of rows of BF16 values two a word, as many as `x` has floats, a multiple of
+    /// 32: as many rows as `y` has room for, while `w` has them.
     ///
     /// Each 8 values widen to words and shift up to floats, which 4 chains of FMAs take, 32 values a round.
-    pub extern "sysv64" fn rows(w: &[u16], x: &[f32], y: &mut [f32]) {
+    pub extern "sysv64" fn rows(w: &[u32], x: &[f32], y: &mut [f32]) {
         let (i, k, r, end): (gpr, gpr, gpr, gpr);
         let t: ymm;
         let a: [ymm; 4];
@@ -102,15 +108,15 @@ mod kernels {
         lea(end, [k + 32]);
         cmp(end, x.len);
         ja(stored);
-        lea(end, [i + 32]);
+        lea(end, [i + 16]);
         cmp(end, w.len);
         ja(done);
         for c in 0..4 {
-            vpmovzxwd(t, [w + i * 2 + 16 * c]);
+            vpmovzxwd(t, [w + i * 4 + 16 * c]);
             vpslld(t, t, 16);
             vfmadd231ps(a[c], t, [x + k * 4 + 32 * c]);
         }
-        add(i, 32);
+        add(i, 16);
         add(k, 32);
         jmp(round);
         label(stored);
@@ -148,7 +154,8 @@ mod tests {
         let w: Vec<u16> =
             (0..rows * k).map(|_| (((next() % 512) as f32 / 128.0 - 2.0).to_bits() >> 16) as u16).collect();
         let x: Vec<f32> = (0..k).map(|_| (next() % 1000) as f32 / 500.0 - 1.0).collect();
-        let m = Matrix::new(w.clone(), k);
+        let words: Vec<u32> = w.as_chunks::<2>().0.iter().map(|&[a, b]| u32::from(a) | u32::from(b) << 16).collect();
+        let m = Matrix::new(words, k);
         let grid = Grid::new(1, 3).spin(Duration::from_millis(1));
         // A single input of all the rows, and three of some, and both in one launch.
         let (x1, mut y1) = (x.clone(), vec![0.0; rows]);

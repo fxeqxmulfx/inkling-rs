@@ -23,7 +23,7 @@ use crate::draft::{self, Drafter};
 use crate::experts::{self, Cached, Uses};
 use crate::pace::Pace;
 use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
-use crate::step::stream::{ROUND, Stream};
+use crate::step::stream::{HeadPart, ROUND, Stream};
 use crate::step::{G, Given, Kernels, MMA_ROWS, Memory, Saved, Want, full_rows, node_rows};
 use crate::vision::Tower;
 use crate::weights::{Loader, SKETCH_COLS, SKETCH_STEP, Sketch};
@@ -107,8 +107,10 @@ pub struct Engine {
     memory: Memory,
     /// The most tokens of a step but those of a long prompt.
     batch: usize,
-    /// Whether the GPU has a sketch of the vocabulary head, but while a long prompt's steps take its memory.
+    /// Whether the GPU has a sketch of the vocabulary head, but while a long prompt's steps take its memory; and the
+    /// nodes' parts of the head, which the GPU copies its own from as the steps end, where they take that too.
     sketches: bool,
+    lent: Vec<HeadPart>,
     gpu: QueuePlace<Gpu>,
     cpus: Vec<(CpuPlace, usize)>,
     /// The tokens of the batch whose step the graph's page of batches has, and whether it is a drafter's cycle.
@@ -214,15 +216,15 @@ fn give(cuda: &Cuda, hp: &Hp, cached: &mut [&mut Cached], uses: &Uses, (need, lo
 }
 
 /// Has the caches of `cached` take as many slots as the memory of the GPU of `cuda` past `reserve` holds, `most` a
-/// layer at most, the slots of the experts the most used by `uses` first, as [`experts::more`] chooses them, each
-/// layer's of the experts of the most uses that it does not hold: read from the checkpoint `ck` through `stage`, or
-/// copied by the `stream` from the nodes.
+/// layer at most, the slots of the experts the most used by `uses` first, as [`experts::more`] chooses them, of a long
+/// prompt's steps, `long`, by their uses of each visit, each layer's of the experts of the most uses that it does not
+/// hold: read from the checkpoint `ck` through `stage`, or copied by the `stream` from the nodes, beside the runs.
 fn take(
     cuda: &Cuda,
     (hp, ck): (&Hp, &Checkpoint),
     cached: &mut [&mut Cached],
     (uses, stage, stream): (&Uses, &mut experts::Stage, Option<&RefCell<Stream>>),
-    (reserve, most): (usize, usize),
+    (reserve, most, long): (usize, usize, bool),
 ) -> Result<()> {
     let granule = cuda.granule()?;
     for (i, c) in cached.iter_mut().enumerate() {
@@ -230,7 +232,8 @@ fn take(
     }
     let free = cuda.memory()?.0.saturating_sub(reserve);
     let shared: Vec<&Cached> = cached.iter().map(|c| &**c).collect();
-    let slots = experts::more(&shared, hp, &uses.all(), free, granule, most);
+    let uses = if long { experts::of_each_visit(hp, uses.all()) } else { uses.all() };
+    let slots = experts::more(&shared, hp, &uses, free, granule, most);
     let coming = experts::grow(hp, cached, &slots)?;
     match stream {
         Some(stream) => stream.borrow_mut().fill(cuda, &coming),
@@ -256,6 +259,13 @@ pub(crate) const REST: usize = 16;
 /// most, and the cache of experts the rest: the steps make none of theirs. Of a prompt of 8192 tokens in steps of
 /// 2048, the cache then held 93.8% of the experts used, where it held 92.5% with the reserve's 484 MB free.
 const LONG_KEEP: usize = 64 << 20;
+
+/// A prompt of more steps than these, of more tokens than a batch's, lends them the GPU's vocabulary head as well as
+/// its sketch, where the nodes hold the head and the GPU streams experts: the cache takes its memory, and the GPU
+/// copies it back beside the last step. Of a prompt of 32768 tokens in 16 steps, the cache held 96.4% of the experts
+/// used where it held 94.8%, and the prompt took 6.03 s where it took 6.40; of 16384 in 8, 2.83 s where 2.95; of 8192
+/// in 4, as long, where the first 32 tokens decoded after took 11 ms more, as the cache took its experts back.
+const LEND: usize = 4;
 
 /// The experts of a layer that the cache takes then at most: a round's reads and copies, of each layer at once, take
 /// some milliseconds, and a cache that starts cold holds most of what is used within some hundreds of tokens.
@@ -307,12 +317,11 @@ fn places<const N: usize>() -> Result<Places> {
 }
 
 /// A copy of the BF16 matrix of `words`, rows of `k` values, in the memory of each of `nodes`.
-fn copies(nodes: &[Node], words: &[u32], k: usize) -> Result<Vec<Arc<Matrix<Near<u16>>>>> {
-    let values: Vec<u16> = words.iter().flat_map(|&w| [w as u16, (w >> 16) as u16]).collect();
+fn copies(nodes: &[Node], words: &[u32], k: usize) -> Result<Vec<Arc<Matrix<Near<u32>>>>> {
     let mut copies = vec![];
     for node in nodes {
-        let mut near = node.zeros::<u16>(values.len())?;
-        near.copy_from_slice(&values);
+        let mut near = node.zeros::<u32>(words.len())?;
+        near.copy_from_slice(words);
         copies.push(Arc::new(Matrix::new(near, k)));
     }
     Ok(copies)
@@ -454,9 +463,8 @@ impl Engine {
         let least = if options.head.is_some() { 16 } else { 128 } * nodes.len();
         let rows =
             if fits >= vocab { vocab } else { fits.min(vocab.saturating_sub(least.next_multiple_of(WARP_ROWS))) };
-        let all = ck.bf16("model.llm.unembed.weight", &[vocab, n])?;
-        let (on_gpu, past) = all.split_at(rows * n);
-        weights.unembed = loader.head(on_gpu)?;
+        let words = loader.words("model.llm.unembed.weight", &[vocab, n])?;
+        weights.unembed = loader.head(words.get(..rows * n / 2).ok_or("rows past the head's")?.to_vec())?;
         // Where the GPU has all of the head and room for its sketch beside, of 6 bits a value and 8 bytes a row, a
         // step that wants the most likely tokens alone reads only the head's rows that the sketch's bounds leave.
         let sketched = vocab.next_multiple_of(16) * n * 3 / 4 + vocab * 8;
@@ -471,22 +479,12 @@ impl Engine {
             let guessed = count.next_multiple_of(16) * n * 3 / 4 + count * 8 + 2 * count * n;
             let all_below = tokens.iter().all(|&t| (t as usize) < below);
             if draft.is_some() && all_below && room >= head + sketched + guessed {
-                let words: Vec<u16> =
-                    tokens.iter().flat_map(|&t| &all[t as usize * n..(t as usize + 1) * n]).copied().collect();
-                weights.guessed = Some(Sketch::of(&cuda, &kernels.dense, &loader.head(&words)?)?);
+                let row = |t: u32| &words[t as usize * n / 2..(t as usize + 1) * n / 2];
+                let picked: Vec<u32> = tokens.iter().flat_map(|&t| row(t)).copied().collect();
+                weights.guessed = Some(Sketch::of(&cuda, &kernels.dense, &loader.head(picked)?)?);
             }
         }
-        let mut head = vec![];
-        if rows < vocab {
-            for (p, node) in nodes.iter().enumerate() {
-                let at = node_rows(vocab - rows, p, nodes.len());
-                let part = past.get(at.start * n..at.end * n).ok_or("a node past the head's rows")?;
-                let mut near = node.zeros::<u16>(part.len())?;
-                near.copy_from_slice(part);
-                head.push(Arc::new(Matrix::new(near, n)));
-            }
-        }
-        drop(all);
+        let long = most > batch;
         let (most, mut at_nodes) = (options.slots.unwrap_or(EXPERTS).min(EXPERTS), vec![]);
         // Where the cache cannot hold all of each layer's experts, the GPU streams those of a batch that pay from the
         // nodes: room for its rounds first, before the longest sequence is worked out, and the cache has the rest.
@@ -494,6 +492,24 @@ impl Engine {
         let free = cuda.memory()?.0.saturating_sub(reserve);
         let mut stream =
             (most < EXPERTS || all > free).then(|| Stream::new(&cuda, &hp, nodes.len(), round)).transpose()?;
+        // The nodes hold the head's rows past the GPU's; and where the GPU has them all and streams experts, all of
+        // them, from which it copies its own again as a long prompt's steps end, which take their memory for the cache
+        // of experts, as [`LEND`] says.
+        let lends = rows == vocab && long && stream.is_some();
+        let first = if lends { 0 } else { rows };
+        let mut head = vec![];
+        for (p, node) in nodes.iter().enumerate().filter(|_| first < vocab) {
+            let at = node_rows(vocab - first, p, nodes.len());
+            let part = words.get((first + at.start) * n / 2..(first + at.end) * n / 2).ok_or("a node past the head")?;
+            let mut near = node.zeros::<u32>(part.len())?;
+            near.copy_from_slice(part);
+            head.push(Arc::new(Matrix::new(near, n)));
+        }
+        drop(words);
+        let lent = match lends {
+            true => head.iter().map(|m| Ok(Rc::new(cuda.freeze(m.clone(), |m| m.words())?))).collect::<Result<_>>()?,
+            false => vec![],
+        };
         // A sequence longer than the GPU's memory holds the caches of full attention of: each is a ring of the window
         // of a token's last positions, with room for a batch's after them, as a sliding window's is, and the nodes
         // hold all the positions.
@@ -547,8 +563,8 @@ impl Engine {
             stream: stream.map(|stream| Rc::new(RefCell::new(stream))),
             draft,
         };
-        if given.draft.is_some() && (given.qkv.iter().chain(&given.wo).any(|p| !p.is_empty()) || !given.head.is_empty())
-        {
+        let of_nodes = given.qkv.iter().chain(&given.wo).any(|p| !p.is_empty()) || rows < vocab;
+        if given.draft.is_some() && of_nodes {
             return Err("a drafter of an engine whose GPU does not hold the projections and the head".into());
         }
         let mut graph = graph.with(given);
@@ -565,6 +581,7 @@ impl Engine {
             memory,
             batch,
             sketches,
+            lent,
             gpu,
             cpus,
             batched,
@@ -681,6 +698,12 @@ impl Engine {
         Some(stream)
     }
 
+    /// Whether a long prompt's steps may take the memory of the GPU's vocabulary head, which the nodes hold too.
+    #[cfg(test)]
+    pub(crate) fn lends(&self) -> bool {
+        !self.lent.is_empty()
+    }
+
     /// Whether the GPU's cache holds each expert of each layer.
     #[cfg(test)]
     pub(crate) fn held(&self) -> Vec<Vec<bool>> {
@@ -708,7 +731,13 @@ impl Engine {
         }
         self.memory.resize(&cuda, rows, self.tokens.len())?;
         if rows < old {
-            take(&cuda, (hp, &self.ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
+            take(
+                &cuda,
+                (hp, &self.ck),
+                &mut cached,
+                (uses, &mut self.stage, stream),
+                (self.reserve, self.most, false),
+            )?;
         }
         Ok(())
     }
@@ -770,8 +799,9 @@ impl Engine {
     }
 
     /// Makes the steps `b` tokens at most: more than now with memory that the cache of experts gives back, of the
-    /// least used experts of each layer, and fewer giving it back to the cache, which reads them again.
-    fn rebatch(&mut self, b: usize) -> Result<()> {
+    /// least used experts of each layer, and fewer giving it back to the cache, which reads them again. Steps of more
+    /// tokens than a batch's take the memory of the vocabulary head's sketch first, and of the head too where `head`.
+    fn rebatch(&mut self, b: usize, head: bool) -> Result<()> {
         let old = self.memory.batch();
         if b == old {
             return Ok(());
@@ -784,40 +814,104 @@ impl Engine {
         if self.unsaved.is_some_and(|end| end != self.tokens.len()) {
             self.save_windows()?;
         }
-        // A long prompt's steps want no token alone, which the sketch of the vocabulary head is for: they take its
-        // memory before the cache's, and the GPU makes it again from the head as they end. Of a prompt of 8192 tokens
-        // in steps of 2048, the cache then held 94.9% of the experts used where it held 94.1%.
-        if b > self.batch {
-            self.sketch(false)?;
+        // A long prompt's steps want no token alone, which the sketch of the vocabulary head is for, and the last of
+        // them the last token's logits alone, which the nodes work out where they hold the head: they take the memory
+        // of the sketch, and of the head where they lend it, before the cache's, and the GPU has them again as they
+        // end. Of a prompt of 8192 tokens in steps of 2048, the cache then held 94.9% of the experts used where it held
+        // 94.1% with the sketch.
+        let long = b > self.batch;
+        if long {
+            self.lend(true, head)?;
         }
         let (cuda, weights, keep) = (self.graph.env().cuda.clone(), self.graph.env().weights.clone(), self.keep(b));
+        let granule = cuda.granule()?;
         if b > old {
-            let granule = cuda.granule()?;
             let (hp, w) = (&self.hp, &*weights);
             let more = self.memory.bytes(hp, w, b, granule)?.saturating_sub(self.memory.bytes(hp, w, old, granule)?);
             let (mut cached, uses, _) = caches(&mut self.graph);
-            give(&cuda, hp, &mut cached, uses, (more + keep, b > self.batch))?;
+            give(&cuda, hp, &mut cached, uses, (more + keep, long))?;
         }
         self.memory.rebatch(&mut self.graph, &cuda, &self.hp, &weights, b, self.tokens.len())?;
         drop(weights);
         if b < old {
-            self.sketch(b <= self.batch)?;
+            // The head that the GPU copied back beside the last step, where it did; and room for the head and its
+            // sketch, where they are lent still.
+            let vocab = self.hp.n_vocab_padded;
+            let returned = self.graph.env().stream.as_ref().map(|s| s.borrow_mut().head(&cuda)).transpose()?.flatten();
+            if let Some(words) = returned {
+                let w = Rc::get_mut(&mut self.graph.env_mut().weights)
+                    .ok_or("the graph has calls that hold the weights")?;
+                (w.unembed.w, w.unembed.rows) = (words, vocab);
+            }
+            let (hp, n, w) = (&self.hp, self.hp.n_embd, &self.graph.env().weights);
+            let lent = !long && !self.lent.is_empty() && w.unembed.rows < vocab;
+            let sketch = !long && self.sketches && w.sketch.is_none();
+            let need = usize::from(lent) * (2 * vocab * n).next_multiple_of(granule)
+                + usize::from(sketch) * (vocab.next_multiple_of(16) * n * 3 / 4 + vocab * 8).next_multiple_of(granule);
+            if need > 0 {
+                let (mut cached, uses, _) = caches(&mut self.graph);
+                give(&cuda, hp, &mut cached, uses, (need + self.reserve, false))?;
+            }
+            if !long {
+                self.lend(false, false)?;
+            }
             let (mut cached, uses, stream) = caches(&mut self.graph);
             let (hp, ck) = (&self.hp, &self.ck);
-            take(&cuda, (hp, ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
+            take(&cuda, (hp, ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most, false))?;
         }
         Ok(())
     }
 
-    /// Has the GPU keep the sketch of the vocabulary head, or make it again from the head, where it has one, but with
-    /// steps of more tokens than a batch's, which drop it: none wants a token alone. The graph has no calls.
-    fn sketch(&mut self, keep: bool) -> Result<()> {
+    /// Before the last of a long prompt's steps, where the GPU lent them its vocabulary head, has it copy the head back
+    /// from the nodes beside the step, into memory that the cache gives back, as [`Stream::return_head`] does: the
+    /// step's logits are the nodes' still. Of a prompt of 8192 tokens, the copy of its 883 MB after the steps took 74
+    /// ms, and the last step 26 ms more with it beside, its bus busy: of 32768, the prompt took 6.03 s where 6.06.
+    fn return_head(&mut self) -> Result<()> {
+        let (vocab, n) = (self.hp.n_vocab_padded, self.hp.n_embd);
+        if self.lent.is_empty() || self.graph.env().weights.unembed.rows == vocab {
+            return Ok(());
+        }
+        self.land(true)?;
+        self.graph.clear_pages();
+        self.batched = None;
+        let (cuda, keep) = (self.graph.env().cuda.clone(), self.keep(self.memory.batch()));
+        let need = (2 * vocab * n).next_multiple_of(cuda.granule()?) + keep;
+        let (mut cached, uses, stream) = caches(&mut self.graph);
+        give(&cuda, &self.hp, &mut cached, uses, (need, true))?;
+        if let Some(stream) = stream {
+            stream.borrow_mut().return_head(cuda.alloc(vocab * n / 2)?, self.lent.clone());
+        }
+        Ok(())
+    }
+
+    /// Has the GPU give the memory of the sketch of the vocabulary head to the steps of more tokens than a batch's,
+    /// `long`, and that of the head too, `head`, where the nodes hold it all; or has them again: the head copied from
+    /// the nodes, where it is not back, and the sketch made of it, where it had one. The graph has no calls.
+    fn lend(&mut self, long: bool, head: bool) -> Result<()> {
         let (cuda, kernels) = (self.graph.env().cuda.clone(), self.graph.env().kernels.clone());
         let w = Rc::get_mut(&mut self.graph.env_mut().weights).ok_or("the graph has calls that hold the weights")?;
-        match (self.sketches && keep, w.sketch.is_some()) {
-            (true, false) => w.sketch = Some(Sketch::of(&cuda, &kernels.dense, &w.unembed)?),
-            (false, true) => w.sketch = None,
-            _ => {}
+        let vocab = self.hp.n_vocab_padded;
+        match long {
+            true => {
+                w.sketch = None;
+                if head && !self.lent.is_empty() {
+                    (w.unembed.w, w.unembed.rows) = (cuda.alloc(1)?, 0);
+                }
+            }
+            false => {
+                if w.unembed.rows < vocab && !self.lent.is_empty() {
+                    let mut words = cuda.alloc::<u32>(vocab * self.hp.n_embd / 2)?;
+                    let mut at = 0;
+                    for part in &self.lent {
+                        cuda.copy(&mut words.part_mut(at..at + part.len())?, part)?;
+                        at += part.len();
+                    }
+                    (w.unembed.w, w.unembed.rows) = (words, vocab);
+                }
+                if self.sketches && w.sketch.is_none() {
+                    w.sketch = Some(Sketch::of(&cuda, &kernels.dense, &w.unembed)?);
+                }
+            }
         }
         Ok(())
     }
@@ -850,7 +944,7 @@ impl Engine {
         let (t, alone) = (tokens.len(), alone || tokens.len() == 1);
         self.decoded = if alone { self.decoded + t } else { 0 };
         if self.decoded > SETTLE && self.memory.batch() > REST && self.memory.ring().is_none() {
-            self.rebatch(REST)?;
+            self.rebatch(REST, false)?;
         }
         // A position writes the row of a window's cache of the position `rows` before it.
         if let (Some(end), Some(rows)) = (self.unsaved, self.memory.window_rows())
@@ -1099,12 +1193,27 @@ impl Decoder for Engine {
         self.settle()?;
         let now = self.memory.batch();
         let batch = if tokens.len() <= now { now } else { self.long(tokens.len())? };
-        self.rebatch(batch)?;
+        let head = batch > self.batch && tokens.len() > LEND * batch && !self.lent.is_empty();
+        self.rebatch(batch, head)?;
         // The caches take the tokens' positions at once: of 8192 tokens in 4 steps, 1% faster than as the steps came.
         self.grow((self.tokens.len() + tokens.len()).min(self.ctx))?;
+        // The memory of the head lent to the steps the cache takes after the caches of K and V took theirs, its experts
+        // copied beside the steps, into the spare stage, as their visits begin: of a prompt of 8192 tokens, read at
+        // once as the caches grew, its 107 experts kept the steps waiting 88 ms.
+        if head {
+            let (cuda, keep) = (self.graph.env().cuda.clone(), self.keep(batch));
+            let (mut cached, uses, stream) = caches(&mut self.graph);
+            if let Some(stream) = stream {
+                stream.borrow_mut().batching = true;
+            }
+            take(&cuda, (&self.hp, &self.ck), &mut cached, (uses, &mut self.stage, stream), (keep, self.most, true))?;
+        }
         let (mut stepped, mut fed) = (Ok(()), 0);
         for (k, step) in tokens.chunks(batch).enumerate() {
             let last = (k + 1) * batch >= tokens.len();
+            if last && batch > self.batch {
+                self.return_head()?;
+            }
             stepped = self.step(step, if last { Want::Logits } else { Want::Nothing }, false, false);
             if stepped.is_err() {
                 break;
@@ -1116,7 +1225,7 @@ impl Decoder for Engine {
                 break;
             }
         }
-        let back = if batch == now { Ok(()) } else { self.rebatch(self.batch) };
+        let back = if batch == now { Ok(()) } else { self.rebatch(self.batch, false) };
         stepped.and(back)?;
         // The cache takes as many experts as it would have after the steps of a batch's tokens, the last's too.
         if batch > self.batch {
@@ -1208,7 +1317,8 @@ impl Decoder for Engine {
         let rows = tower.encode(&cuda, &self.graph.env().kernels, cells, &patches);
         if lent {
             let (mut cached, uses, stream) = caches(&mut self.graph);
-            take(&cuda, (&self.hp, &self.ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
+            let (hp, ck, stage) = (&self.hp, &self.ck, &mut self.stage);
+            take(&cuda, (hp, ck), &mut cached, (uses, stage, stream), (self.reserve, self.most, false))?;
         }
         Ok(pictures.write().map_err(failed)?.put(key, rows?)?)
     }

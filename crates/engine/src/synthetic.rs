@@ -1109,6 +1109,41 @@ mod tests {
         }
     }
 
+    /// A prompt of more than 4 steps of more tokens than a batch's, of an engine that streams experts, lends its steps
+    /// the GPU's vocabulary head, which the nodes hold all of: the logits of its last step, which the nodes work out,
+    /// are the reference's, as close as [`PROMPT`] says, and so are those of the tokens decoded after it, of the head
+    /// that the GPU copied back beside that step, and those of a second prompt that lends it. It runs where a GPU is.
+    #[test]
+    fn a_prompt_that_lends_its_steps_the_vocabulary_head_gives_the_references_logits() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::pinned(5);
+        let dir = Scratch::new("lend");
+        s.write(&dir.0).unwrap();
+        let tokens: Vec<u32> = (0..700).map(|i| (i * 7 % 50) as u32).collect();
+        let fed = |d: &mut dyn Decoder, n: usize| d.feed(&tokens[..n], &mut |_, _| {}).unwrap().0;
+        let script = |d: &mut dyn Decoder| [fed(d, 400), d.decode(7).unwrap(), fed(d, 700), d.decode(3).unwrap()];
+        let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 1024));
+        let options = Options {
+            ctx: 1024,
+            nodes: Some(2),
+            slots: Some(USED),
+            batch: Some(32),
+            long: Some(64),
+            ..Options::default()
+        };
+        let mut engine = Engine::load(&dir.0, &options).unwrap();
+        assert!(engine.lends(), "the nodes hold all of the head");
+        assert_eq!([400, 300].map(|len| engine.long(len).unwrap()), [64, 64], "the most tokens of a step");
+        let got = script(&mut engine);
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            let (worst, most) = apart(got, want);
+            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
+        }
+    }
+
     /// A feed whose flag is set stops at the end of the step it is in, with [`Cancelled`], and the sequence keeps the
     /// tokens of its steps: of a long prompt, a step of more tokens than a batch, whose memory goes back to the cache
     /// of experts. The prompt fed again goes on from them, and its logits are the reference's, as close as [`PROMPT`]

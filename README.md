@@ -256,11 +256,13 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - Long prompts: a prompt of more than 4 batches takes steps of more tokens, by `--long`, with memory that the cache of
   experts gives back, each layer's least used experts, and the sliding windows' rings made again for them, each window's
   positions copied to the rows they go to; as the prompt ends, the cache takes back as many, the most used first, read
-  from the checkpoint as swaps are, and swaps as many more as the steps of a batch would have. A larger step gives each
-  expert more tokens, and does the work that does not grow with them fewer times. On this PC's RTX 5070 Ti, a 4K prompt
-  reads at 5298 t/s (3001 in steps of 512), an 8K one at 5621 (3143), a 16K one at 5617 (3049) and a 32K one at 5167
-  (2868), and the tokens after decode about as fast; held to 7000 MiB free, an 8K one at 2470 (902), and to 3500 MiB,
-  at 575 (575).
+  from the checkpoint as swaps are, and swaps as many more as the steps of a batch would have. A prompt of more than 4
+  such steps, where the GPU holds all of the vocabulary head and streams experts, lends the cache the head's memory too:
+  the nodes hold the head as well, work out the last step's logits, and the GPU copies its head back from them beside
+  that step (16K prompts 4.0% faster, 32K 6.0%). A larger step gives each expert more tokens, and does the work that
+  does not grow with them fewer times. On this PC's RTX 5070 Ti, a 4K prompt reads at 5298 t/s (3001 in steps of 512),
+  an 8K one at 5621 (3143), a 16K one at 5617 (3049) and a 32K one at 5167 (2868), and the tokens after decode about as
+  fast; held to 7000 MiB free, an 8K one at 2470 (902), and to 3500 MiB, at 575 (575).
 - Long decodings: past 256 tokens decoded after a prompt, the steps take 16 tokens at most, and the cache takes the
   memory of the batch's, read as the long prompt's end reads them, or where the GPU streams experts copied from the
   nodes beside the steps as swaps are, until a prompt of more tokens takes it back. On this PC, the cache holds some 90
