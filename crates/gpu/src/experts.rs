@@ -48,7 +48,7 @@ pub mod kernels {
 
     /// Of round `q`, runs `8 q` to `8 q + 7` of `quads`, a multiple of 8, of token `token`'s input `x` and its weights
     /// `g`, into `xn` and `gn`; and of each, the 4 that go at it of `x_w`, the `k`-th of run `q % runs` of 32, into
-    /// `xw` and `gw`, with `into` 1 where there are such; of a round past the runs, none.
+    /// `xw` and `gw`, with `into` 1 where there are such; of a round past the runs, or where `none`, none.
     #[allow(clippy::too_many_arguments)]
     fn fetch(
         x: u64,
@@ -57,6 +57,7 @@ pub mod kernels {
         quads: u32,
         runs: u32,
         q: u32,
+        none: pred,
         xn: [f32; 32],
         gn: [f32; 32],
         xw: [f32; 32],
@@ -74,6 +75,9 @@ pub mod kernels {
                 mov.f32(xw[4 * r + u], 0.0);
                 mov.f32(gw[4 * r + u], 1.0);
             }
+        }
+        if none {
+            bra(fetched);
         }
         setp.ge.u32(past, q, quads);
         if past {
@@ -121,12 +125,13 @@ pub mod kernels {
     /// The 8 experts of token `ctaid.y` of `tokens`, by a block of 128, a thread an expert: those of the largest
     /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
     /// their sigmoids over the 8's sum, times `scale`, into `wts`; and their slots of `held` `[128]`, `u32::MAX` of one
-    /// that has none, into `places`. The first two into `ids_h` and `wts_h` too, and the token's input to the experts,
-    /// `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, a multiple of 8, or `x` itself where
-    /// `normed` is not 0, into `x_n`; into `x_h` too, memory that the host reads, where one of the 8 has no slot, for
-    /// the experts that the CPUs have, if `host` is not 0: a batch's go to the host as BF16, by [`to_host`]. And into
-    /// `x_w` again, its runs of 4 in the order that [`nvfp4`]'s gate and up read: the first 4 of each run of 32 in
-    /// turn, then the second 4 of each, and on to the eighth.
+    /// that has none, into `places`. The first two into `ids_h` and `wts_h` too; and where `lays` is not 0, the
+    /// token's input to the experts, `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, a multiple
+    /// of 8, into `x_n`; into `x_h` too, memory that the host reads, where one of the 8 has no slot, for the experts
+    /// that the CPUs have; and into `x_w` again, its runs of 4 in the order that [`nvfp4`]'s gate and up read: the
+    /// first 4 of each run of 32 in turn, then the second 4 of each, and on to the eighth. Of a batch, whose input the
+    /// caller norms and [`to_host`] sends to the host as BF16, it reads none of `x` and writes none of those: of 2048
+    /// tokens, it took 88 us where it copied the input normed already into `x_n` and `x_w`.
     ///
     /// A thread loads its expert's logit, bias and slot and its first round of runs before anything else, so that it
     /// waits for them all at once. It counts the keys before its own, and then finds the expert of its rank, 4 words of
@@ -150,8 +155,7 @@ pub mod kernels {
         quads: u32,
         scale: f32,
         eps: f32,
-        normed: u32,
-        host: u32,
+        lays: u32,
     ) {
         // Keys at 0, sigmoids at 512, ranks at 1024, slots at 1536; and each thread's sum of squares.
         let words: shared<[u32; 512], 16>;
@@ -188,9 +192,12 @@ pub mod kernels {
         }
         let (xn, gn, xw, gw): ([f32; 32], [f32; 32], [f32; 32], [f32; 32]);
         let (into, runs, q): ([u32; 8], u32, u32);
+        // Of a batch, none of the input: not its first round, its squares or its copies.
+        let none: pred;
+        setp.eq.u32(none, lays, 0);
         shr.b32(runs, quads, 3);
         mov.u32(q, t);
-        fetch(x, g, token, quads, runs, q, xn, gn, xw, gw, into);
+        fetch(x, g, token, quads, runs, q, none, xn, gn, xw, gw, into);
         // The token's input normed, its squares summed 4 values at a time, `ntid.x` apart, as kernite-dense's
         // `rms_norm` sums them, 16 a round, whose loads the thread makes before it takes any; then runs of 4 floats, 8
         // a round, `8 q` to `8 q + 7` of each thread's `q`, `tid.x` and every `ntid.x` after, of `quads` a multiple of
@@ -202,6 +209,9 @@ pub mod kernels {
         shl.b32(n, quads, 2);
         mov.f32(ss, 0.0);
         mov.u32(i, t);
+        if none {
+            bra(squared);
+        }
         label(squaring);
         setp.ge.u32(past, i, n);
         if past {
@@ -244,11 +254,6 @@ pub mod kernels {
         add.rn.f32(ss, ss, eps);
         sqrt.rn.f32(ss, ss);
         rcp.rn.f32(f, ss);
-        let raw: pred;
-        setp.eq.u32(raw, normed, 0);
-        if !raw {
-            mov.f32(f, 1.0);
-        }
         sigmoid(sig, l);
         add.rn.f32(key, sig, b);
         mov.u32(base, words);
@@ -351,10 +356,10 @@ pub mod kernels {
                 or.b32(mask, mask, fl[u]);
             }
         }
-        let sends: pred;
-        setp.ne.u32(sends, host, 0);
-        selp.u32(mask, mask, 0, sends);
         setp.ne.u32(away, mask, 0);
+        if none {
+            bra(copied);
+        }
         // Each round's runs as the thread fetched them: normed, into `x_n`, `x_h` and `x_w`; and the next round's.
         label(copying);
         let first: u32;
@@ -370,10 +375,7 @@ pub mod kernels {
         for r in 0..8 {
             let (at_n, at_h, at_w): (u64, u64, u64);
             let (run, placed): (u32, pred);
-            // The weights where the input is not normed already, 1 where it is.
             for u in 0..4 {
-                selp.f32(gn[4 * r + u], gn[4 * r + u], 1.0, raw);
-                selp.f32(gw[4 * r + u], gw[4 * r + u], 1.0, raw);
                 mul.rn.f32(xn[4 * r + u], xn[4 * r + u], f);
                 mul.rn.f32(xn[4 * r + u], xn[4 * r + u], gn[4 * r + u]);
                 mul.rn.f32(xw[4 * r + u], xw[4 * r + u], f);
@@ -394,7 +396,7 @@ pub mod kernels {
             }
         }
         add.u32(q, q, size);
-        fetch(x, g, token, quads, runs, q, xn, gn, xw, gw, into);
+        fetch(x, g, token, quads, runs, q, none, xn, gn, xw, gw, into);
         bra(copying);
         label(copied);
     }
@@ -3646,10 +3648,11 @@ mod tests {
     }
 
     /// `route` of 3 tokens, each with 2 of its 8 experts in no slot but the second's, of inputs of 256, 2304 and 4608
-    /// values, the last of two rounds of a block's runs, raw and normed: the 8 of the greatest keys in order, their
-    /// weights and slots, and the input normed to within 2e-6 of an f64's; `x_w` its runs of 4 in their order, and
-    /// `x_h` it, where one of the 8 has no slot, bit for bit; or where it writes none to the host, `to_host` after it
-    /// the BF16 nearest each value of those into `x_b`; and the host's copies the same. It runs where a GPU is.
+    /// values, the last of two rounds of a block's runs: the 8 of the greatest keys in order, their weights and slots,
+    /// and the host's copies the same; where it lays the input out, the input normed to within 2e-6 of an f64's,
+    /// `x_w` its runs of 4 in their order, and `x_h` it, where one of the 8 has no slot, bit for bit, and `to_host`
+    /// after it the BF16 nearest each value of those into `x_b`; where it does not, none of them. It runs where a GPU
+    /// is.
     #[test]
     fn route_picks_the_8_and_lays_the_input_out_for_the_experts() {
         let Ok(cuda) = Cuda::new() else {
@@ -3666,7 +3669,7 @@ mod tests {
         };
         let (tokens, scale, eps) = (3usize, 2.5f32, 1e-6f32);
         for n in [256usize, 2304, 4608] {
-            for (normed, host) in [(0u32, 1u32), (1, 1), (1, 0), (0, 0)] {
+            for lays in [1u32, 0] {
                 let (quads, runs) = (n / 4, n / 32);
                 let logits: Vec<f32> = (0..tokens * 128).map(|_| 4.0 * unit()).collect();
                 let bias: Vec<f32> = (0..128).map(|_| 0.1 * unit()).collect();
@@ -3723,22 +3726,21 @@ mod tests {
                     q32,
                     scale,
                     eps,
-                    normed,
-                    host,
+                    lays,
                 )
                 .unwrap();
                 let mut x_b = cuda.upload(&vec![u32::MAX; tokens * n / 2]).unwrap();
-                if host == 0 {
+                if lays == 1 {
                     let grid = Grid::of([tokens, 1, 1], [128, 1, 1]);
                     k.to_host(grid, &places, &x_n, &mut x_b, t32, q32 / 2).unwrap();
                 }
                 let (ids, wts) = (ids.read().unwrap(), wts.read().unwrap());
                 let slots: Vec<u32> = ids.iter().map(|&e| held[e as usize]).collect();
-                assert_eq!(places.read().unwrap(), slots, "{n} values, normed {normed}");
+                assert_eq!(places.read().unwrap(), slots, "{n} values, lays {lays}");
                 let (x_n, x_h, x_w) = (x_n.read().unwrap(), x_h.read().unwrap(), x_w.read().unwrap());
                 let x_b = x_b.read().unwrap();
-                assert_eq!(ids_h.read().unwrap(), ids, "{n} values, normed {normed}");
-                assert_eq!(wts_h.read().unwrap(), wts, "{n} values, normed {normed}");
+                assert_eq!(ids_h.read().unwrap(), ids, "{n} values, lays {lays}");
+                assert_eq!(wts_h.read().unwrap(), wts, "{n} values, lays {lays}");
                 for t in 0..tokens {
                     let of = &ids[t * 8..t * 8 + 8];
                     assert_eq!(of.iter().map(|&e| e as usize).collect::<Vec<_>>(), chosen[t], "token {t} of {n}");
@@ -3747,16 +3749,19 @@ mod tests {
                         let want = sigmoid(logits[t * 128 + e]) / total * f64::from(scale);
                         assert!((f64::from(wts[t * 8 + j]) - want).abs() < 1e-5 * want, "token {t}, expert {j}");
                     }
+                    if lays == 0 {
+                        let written = [&x_n, &x_h, &x_w].map(|v| v.iter().any(|v| !v.is_nan()));
+                        assert_eq!(written, [false; 3], "token {t} of {n}: x_n, x_h, x_w");
+                        assert!(x_b.iter().all(|&b| b == u32::MAX), "token {t} of {n}: x_b");
+                        continue;
+                    }
                     let row = &x[t * n..(t + 1) * n];
                     let rms = (row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / n as f64
                         + f64::from(eps))
                     .sqrt();
                     let most = row.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs())) * 1.5 / rms;
                     for i in 0..n {
-                        let want = match normed {
-                            0 => f64::from(row[i]) / rms * f64::from(g[i]),
-                            _ => f64::from(row[i]),
-                        };
+                        let want = f64::from(row[i]) / rms * f64::from(g[i]);
                         let got = f64::from(x_n[t * n + i]);
                         assert!((got - want).abs() <= 2e-6 * most.max(1.0), "token {t}, value {i}: {got} {want}");
                     }
@@ -3772,13 +3777,13 @@ mod tests {
                     let away = t != 1;
                     for i in 0..n {
                         let (h, v) = (x_h[t * n + i], x_n[t * n + i]);
-                        match away && host == 1 {
+                        match away {
                             true => assert_eq!(h.to_bits(), v.to_bits(), "token {t}, value {i}"),
                             false => assert!(h.is_nan(), "token {t}, value {i}: {h}"),
                         }
                         // The BF16 nearest the value, a tie to the even, of a token away; none of the others.
                         let (b, bits) = (x_b[(t * n + i) / 2] >> (16 * (i % 2)) & 0xffff, v.to_bits());
-                        let want = match away && host == 0 {
+                        let want = match away {
                             true => (bits + 0x7fff + (bits >> 16 & 1)) >> 16,
                             false => 0xffff,
                         };

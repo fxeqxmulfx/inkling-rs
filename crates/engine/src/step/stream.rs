@@ -23,7 +23,7 @@ use ik_model::config::Hp;
 use kernite_cuda::{Beside, Buffer, Cuda, Frozen, Grid, Part, Plain};
 use kernite_graph_engine::Near;
 
-use super::{Done, Kernels, Scales, Terms, products, set_words};
+use super::{Done, Kernels, ReadTerms, Scales, Terms, products, quantize, set_words};
 use crate::Result;
 use crate::experts::{self, Bank, Cached, NONE};
 use crate::shape::EXPERTS;
@@ -530,7 +530,7 @@ impl Stream {
         ip: usize,
         (order, counts, first): (&[usize], &[u32], usize),
         (items, toks): (&Part<&Buffer<u32>>, &Part<&Buffer<u32>>),
-        x: &Part<&Buffer<f32>>,
+        (x, x_terms): (&Part<&Buffer<f32>>, ReadTerms<'_, '_>),
         (act, y, terms): (&mut Part<&mut Buffer<f32>>, &mut Part<&mut Buffer<f32>>, Terms<'_, '_>),
         tokens: usize,
     ) -> Done {
@@ -577,10 +577,10 @@ impl Stream {
             // Of halves two a word, 32 pairs an item.
             let mut a = act.part_mut(16 * to * nff..16 * end * nff)?;
             let (gu, down) = ((&self.codes[0], scales(0)), (&self.codes[1], scales(1)));
-            let q = (&mut *qc, &mut *qs, &mut *qg);
-            products::<1>(k, hp, gu, &c.factors[0], self.round, mine, x, &mut a, count, tokens, q)?;
+            products::<1>(k, hp, gu, &c.factors[0], self.round, mine, x, &mut a, count, tokens, x_terms)?;
             let mut out = y.part_mut(16 * to * n..16 * end * n)?;
-            let q = (&mut *qc, &mut *qs, &mut *qg);
+            quantize::<0>(k, hp, c.format, &a, 32 * count, (&mut *qc, &mut *qs, &mut *qg))?;
+            let q = (&*qc, &*qs, &*qg);
             products::<0>(k, hp, down, &c.factors[1], self.round, mine, &a, &mut out, count, tokens, q)?;
             (first, self.streamed) = (end, self.streamed + round.len());
         }
