@@ -163,6 +163,7 @@ dependencies = [
 name = "ik-engine"
 version = "0.1.0"
 dependencies = [
+ "half",
  "ik-cpu",
  "ik-gpu",
  "ik-model",

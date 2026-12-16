@@ -78,17 +78,18 @@ pub mod kernels {
     /// token's window or to position 0, `cap` at most, from P's row to the cache's end and then from its start: the
     /// cache holds them, `window + 15` or `P + 1`. `window` is a sliding window's, or `cap` for one of all positions. A
     /// key at distance `d` from a query, 0 to `window - 1`, scores `scale q . k - sink`, plus `r . proj[pad + d]`,
-    /// `proj` the BF16 profiles `[pad + extent][16]` as words, those of dimensions `2i` and `2i + 1` at `2 (i % 4) + i
+    /// `proj` the f16 profiles `[pad + extent][16]` as words, those of dimensions `2i` and `2i + 1` at `2 (i % 4) + i
     /// / 4`, the first `pad` rows 0, `16 nctaid.y` at least, and 0 past them; the others none, as the keys of the
-    /// positions after the batch's that a block reads. The products of `r` and the profiles are `mma`s of the BF16
-    /// pairs nearest each state's and what is left of it, of the 32 distances of a tile's 16 keys and 16 queries. A
+    /// positions after the batch's that a block reads. The products of `r` and the profiles are `mma`s of the f16s
+    /// nearest each state's, of the 32 distances of a tile's 16 keys and 16 queries, as near as the queries' and the
+    /// keys' f16s leave the scores. A
     /// term of score 0 joins each softmax, and where `merged` is 1, the softmax of the keys before each query's window
     /// that `far` keeps in `held` and `stats`, which a launch of 0 does not read. The output, times the sigmoid of its
     /// gate, goes to `out` `[tokens][3072]`, dimension `16 m + i` of head `3 ctaid.x + j` at `1024 j + 128 m + 16
     /// ctaid.x + i`, as `reduce` writes it. Rows past the keys written may be read, so the caches are zeros before.
-    /// Of 168 registers at most, 4 blocks an SM, as many as its shared memory holds: though 8 bytes spill, a prefill of
-    /// 8192 tokens took 133 ms of flash; of 200 registers, before the stages' addresses were constants, 160, and of
-    /// 224, 3 blocks an SM, 162.
+    /// Of 168 registers at most, 4 blocks an SM, as many as its shared memory holds: a prefill of 8192 tokens takes 125
+    /// ms of flash, where of the BF16 pairs nearest the states and what was left of them it took 134; of 200 registers,
+    /// before the stages' addresses were constants, 160, and of 224, 3 blocks an SM, 162.
     #[maxnreg(168)]
     pub extern "ptx-kernel" fn flash(
         q: *const f32,
@@ -249,14 +250,12 @@ pub mod kernels {
             }
         }
         // The relative states of the two queries, as the first operands of the biases' products: of rows g and g + 8,
-        // dimensions 2c and 2c + 1, and 8 after, each pair as the nearest BF16 pair, `ra[..4]`, and the nearest of what
-        // is left, `ra[4..]`, whose products together are as near as of the floats.
-        let ra: [bf16x2; 8];
+        // dimensions 2c and 2c + 1, and 8 after, each pair as the nearest f16 pair.
+        let ra: [f16x2; 4];
         mul.lo.u32(total, tokens, 192);
         for w in 0..2 {
             for half in 0..2 {
-                let (lo, hi, f0, f1): (f32, f32, f32, f32);
-                let (u, b): (u32, u32);
+                let (lo, hi): (f32, f32);
                 mov.f32(lo, 0.0);
                 mov.f32(hi, 0.0);
                 mad.lo.u32(e, qt[w], 24, h);
@@ -267,16 +266,7 @@ pub mod kernels {
                 if inside {
                     ld.global.nc.v2.f32((lo, hi), [at]);
                 }
-                let i = 2 * half + w;
-                cvt.rn.bf16x2.f32(ra[i], hi, lo);
-                mov.b32(u, ra[i]);
-                shl.b32(b, u, 16);
-                mov.b32(f0, b);
-                and.b32(b, u, 0xffff0000);
-                mov.b32(f1, b);
-                sub.rn.f32(lo, lo, f0);
-                sub.rn.f32(hi, hi, f1);
-                cvt.rn.bf16x2.f32(ra[4 + i], hi, lo);
+                cvt.rn.f16x2.f32(ra[2 * half + w], hi, lo);
             }
         }
         // Their products with the profiles of a tile's distances leave the bias of row g + 8w and distance `8 nt + 2c
@@ -543,18 +533,15 @@ pub mod kernels {
                     mov.f32(cb[i], 0.0);
                 }
                 for nt in 0..4 {
-                    let pf: [bf16x2; 2];
+                    let pf: [f16x2; 2];
                     mov.b32(pf[0], pw[2 * nt]);
                     mov.b32(pf[1], pw[2 * nt + 1]);
-                    for part in 0..2 {
-                        let o = 4 * part;
-                        mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
-                            (cb[4 * nt], cb[4 * nt + 1], cb[4 * nt + 2], cb[4 * nt + 3]),
-                            (ra[o], ra[o + 1], ra[o + 2], ra[o + 3]),
-                            (pf[0], pf[1]),
-                            (cb[4 * nt], cb[4 * nt + 1], cb[4 * nt + 2], cb[4 * nt + 3]),
-                        );
-                    }
+                    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
+                        (cb[4 * nt], cb[4 * nt + 1], cb[4 * nt + 2], cb[4 * nt + 3]),
+                        (ra[0], ra[1], ra[2], ra[3]),
+                        (pf[0], pf[1]),
+                        (cb[4 * nt], cb[4 * nt + 1], cb[4 * nt + 2], cb[4 * nt + 3]),
+                    );
                 }
                 // Each bias from the lane that has it: of each n-tile, the half of its pair that the lane's `odd`
                 // says, then the n-tile that its `carry` says.

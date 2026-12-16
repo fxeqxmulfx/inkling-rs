@@ -14,6 +14,7 @@ blackwell = ["ik-gpu/blackwell"]
 [dependencies]
 ik-cpu = { path = "../cpu" }
 ik-gpu = { path = "../gpu", default-features = false }
+half = "2"
 ik-model = { path = "../model" }
 kernite-cpu.workspace = true
 kernite-cuda.workspace = true

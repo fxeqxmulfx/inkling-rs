@@ -111,7 +111,7 @@ pub struct Layer {
     /// The clips' scales, `[heads][128]` and `[heads][16]`.
     pub q_clip: Buffer<f32>,
     pub rel_clip: Buffer<f32>,
-    /// The relative bias profiles, BF16 `[16][extent]`, and the extent; and the same as `flash` reads them, `[pad +
+    /// The relative bias profiles, BF16 `[16][extent]`, and the extent; and the same as `flash` reads them, f16 `[pad +
     /// extent][16]` as words, the first `pad` rows 0.
     pub rel_proj: Buffer<u16>,
     pub extent: usize,
@@ -137,15 +137,16 @@ fn att_order(wo: &[u16], n: usize) -> Vec<u32> {
     words
 }
 
-/// The relative profiles `rel`, BF16 `[16][extent]`, as `flash` reads them: `[pad + extent][16]` as words, two values
-/// each, the first in the low half, values `2i` and `2i + 1` at word `2 (i % 4) + i / 4`, so that a lane's operand of
-/// an `mma`, values 2c and 2c + 1 and 8 after, is 8 bytes; the first `pad` rows 0.
+/// The relative profiles `rel`, BF16 `[16][extent]`, as `flash` reads them: `[pad + extent][16]` as words of the f16s
+/// nearest them, two each, the first in the low half, values `2i` and `2i + 1` at word `2 (i % 4) + i / 4`, so that a
+/// lane's operand of an `mma`, values 2c and 2c + 1 and 8 after, is 8 bytes; the first `pad` rows 0. Of the
+/// checkpoint's, the f16s are the BF16s but of 95 of 393216, below 2^-14, each less than 2^-24 from its own.
 fn profiles(rel: &[u16], extent: usize, pad: usize) -> Vec<u32> {
+    let half = |b: u16| u32::from(half::f16::from_f32(f32::from_bits(u32::from(b) << 16)).to_bits());
     let mut words = vec![0u32; (pad + extent) * REL / 2];
     for (d, row) in words[pad * REL / 2..].as_chunks_mut::<{ REL / 2 }>().0.iter_mut().enumerate() {
         for i in 0..REL / 2 {
-            row[2 * (i % 4) + i / 4] =
-                u32::from(rel[2 * i * extent + d]) | u32::from(rel[(2 * i + 1) * extent + d]) << 16;
+            row[2 * (i % 4) + i / 4] = half(rel[2 * i * extent + d]) | half(rel[(2 * i + 1) * extent + d]) << 16;
         }
     }
     words
@@ -432,12 +433,13 @@ mod tests {
         assert_eq!(att_col(4, 37), 1024 + 128 * 2 + 16 + 5);
     }
 
-    /// Row `pad + d` of the profiles as `flash` reads them has value `i` of distance `d` at its word `2 (i / 2 % 4) +
-    /// i / 8`, and the rows before are 0.
+    /// Row `pad + d` of the profiles as `flash` reads them has the f16 of value `i` of distance `d` at its word `2 (i /
+    /// 2 % 4) + i / 8`, and the rows before are 0.
     #[test]
     fn the_profiles_are_by_distance_after_the_pad() {
         let (extent, pad) = (5, 3);
-        let rel: Vec<u16> = (0..REL * extent).map(|i| i as u16 + 1).collect();
+        let of = |i: usize| (i as f32 + 1.0) / 64.0 - 0.5;
+        let rel: Vec<u16> = (0..REL * extent).map(|i| (of(i).to_bits() >> 16) as u16).collect();
         let words = profiles(&rel, extent, pad);
         assert_eq!(words.len(), (pad + extent) * REL / 2);
         let value = |row: usize, i: usize| (words[row * REL / 2 + 2 * (i / 2 % 4) + i / 8] >> (16 * (i % 2))) as u16;
@@ -446,7 +448,7 @@ mod tests {
                 assert_eq!(value(row, i), 0);
             }
             for d in 0..extent {
-                assert_eq!(value(pad + d, i), rel[i * extent + d]);
+                assert_eq!(half::f16::from_bits(value(pad + d, i)).to_f32(), of(i * extent + d));
             }
         }
     }
