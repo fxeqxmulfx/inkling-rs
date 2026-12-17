@@ -629,10 +629,24 @@ pub mod kernels {
         st.global.f32([at], ss);
     }
 
-    /// The `n` words of `x` into `y`, a thread a word, `ctaid.x ntid.x + tid.x`: a copy that the SMs make, of memory
-    /// that the host wrote, say, which waits behind no copy over the bus that runs beside the kernels. Of a prompt's
-    /// MXFP8 layers, a copy of a batch's items waited for the copies of the experts begun before the routing, 1.5 ms.
-    pub extern "ptx-kernel" fn copy_words(x: *const u32, y: *mut u32, n: u32) {
+    /// The `n0`, `n1` and `n2` words of `x0`, `x1` and `x2` into `y0`, `y1` and `y2`, a thread a word, `ctaid.x ntid.x
+    /// + tid.x` of the three runs one after another: a copy that the SMs make, of memory that the host wrote, say,
+    /// which waits behind no copy over the bus that runs beside the kernels. Of a prompt's MXFP8 layers, a copy of a
+    /// batch's items waited for the copies of the experts begun before the routing, 1.5 ms. A read over the bus beside
+    /// those copies takes some 30 us, which the three runs wait for once: of steps of 2048 tokens of a prompt, a
+    /// batch's items, their tokens and the pairs' rows took 81 us in three launches, and 50 in one.
+    #[allow(clippy::too_many_arguments)]
+    pub extern "ptx-kernel" fn copy_words(
+        x0: *const u32,
+        y0: *mut u32,
+        n0: u32,
+        x1: *const u32,
+        y1: *mut u32,
+        n1: u32,
+        x2: *const u32,
+        y2: *mut u32,
+        n2: u32,
+    ) {
         let (b, size, t, i, v): (u32, u32, u32, u32, u32);
         let past: pred;
         let (at, to): (u64, u64);
@@ -640,12 +654,34 @@ pub mod kernels {
         mov.u32(size, ntid.x);
         mov.u32(t, tid.x);
         mad.lo.u32(i, b, size, t);
-        setp.ge.u32(past, i, n);
+        setp.ge.u32(past, i, n0);
+        if past {
+            bra(second);
+        }
+        mad.wide.u32(at, i, 4, x0);
+        mad.wide.u32(to, i, 4, y0);
+        ld.global.u32(v, [at]);
+        st.global.u32([to], v);
+        ret();
+        label(second);
+        sub.u32(i, i, n0);
+        setp.ge.u32(past, i, n1);
+        if past {
+            bra(third);
+        }
+        mad.wide.u32(at, i, 4, x1);
+        mad.wide.u32(to, i, 4, y1);
+        ld.global.u32(v, [at]);
+        st.global.u32([to], v);
+        ret();
+        label(third);
+        sub.u32(i, i, n1);
+        setp.ge.u32(past, i, n2);
         if past {
             ret();
         }
-        mad.wide.u32(at, i, 4, x);
-        mad.wide.u32(to, i, 4, y);
+        mad.wide.u32(at, i, 4, x2);
+        mad.wide.u32(to, i, 4, y2);
         ld.global.u32(v, [at]);
         st.global.u32([to], v);
     }
@@ -1946,8 +1982,8 @@ mod tests {
 
     use super::kernels::Kernels;
 
-    /// `copy_words` of 1000 words of page-locked memory, by blocks of 128 threads: the buffer's first 1000 are those
-    /// words, and the rest as they were. It runs where a GPU is.
+    /// `copy_words` of runs of 1000, 0 and 37 words of page-locked memory, by blocks of 128 threads: each buffer's
+    /// first words are its run's, and the rest as they were. It runs where a GPU is.
     #[test]
     fn copy_words_copies_the_words() {
         let Ok(cuda) = Cuda::new() else {
@@ -1955,12 +1991,20 @@ mod tests {
             return;
         };
         let k = Kernels::load(&cuda).unwrap();
-        let mut from = cuda.pinned::<u32>(1000).unwrap();
-        from.host_mut().unwrap().iter_mut().enumerate().for_each(|(i, w)| *w = 7 * i as u32 + 1);
-        let mut y = cuda.upload(&vec![5u32; 1100]).unwrap();
-        k.copy_words(Grid::of([8, 1, 1], [128, 1, 1]), &from, &mut y, 1000).unwrap();
-        let want: Vec<u32> = (0..1100).map(|i| if i < 1000 { 7 * i as u32 + 1 } else { 5 }).collect();
-        assert_eq!(y.read().unwrap(), want);
+        let runs = [1000usize, 0, 37];
+        let mut from = runs.map(|n| cuda.pinned::<u32>(n.max(1)).unwrap());
+        for (r, x) in from.iter_mut().enumerate() {
+            x.host_mut().unwrap().iter_mut().enumerate().for_each(|(i, w)| *w = 7 * i as u32 + 1 + 10000 * r as u32);
+        }
+        let [mut y0, mut y1, mut y2] = runs.map(|n| cuda.upload(&vec![5u32; n + 100]).unwrap());
+        let [n0, n1, n2] = runs.map(|n| n as u32);
+        let g = Grid::of([9, 1, 1], [128, 1, 1]);
+        k.copy_words(g, &from[0], &mut y0, n0, &from[1], &mut y1, n1, &from[2], &mut y2, n2).unwrap();
+        for (r, y) in [y0, y1, y2].iter().enumerate() {
+            let want: Vec<u32> =
+                (0..runs[r] + 100).map(|i| if i < runs[r] { 7 * i as u32 + 1 + 10000 * r as u32 } else { 5 }).collect();
+            assert_eq!(y.read().unwrap(), want, "run {r}");
+        }
     }
 
     /// `set_words` of 8 words, two of them past the memory, by blocks of 32 threads: the 6 inside are what it was

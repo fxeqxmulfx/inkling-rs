@@ -2438,6 +2438,16 @@ impl Memory {
         let (held, slots) = (given.cached[ip].borrow().held.clone(), given.cached[ip].borrow().slots);
         let format = given.cached[ip].borrow().format;
         let cost = given.stream.as_ref().map(|s| (s.borrow().cost.clone(), s.borrow().round));
+        // The tokens' inputs in two terms of NVFP4 where the GPU multiplies FP4, which each round's gate and up take:
+        // as the host groups the pairs, which they need not wait for. Of steps of 2048 tokens, the GPU's first group of
+        // a visit began a median 297 us after the routing where it came after the grouping, and 260 so.
+        if (slots > 0 || given.stream.is_some()) && fp4::<1>(&given.hp, format) {
+            let terms = (&mut m.x_terms.0, &mut m.x_terms.1, &mut m.x_terms.2);
+            let hp = &given.hp;
+            gpu.call(g, (m.att_xn.part(..tn), terms), move |(x, (mut qc, mut qs, mut qg))| {
+                quantize::<1>(k, hp, format, &x, t, (&mut qc, &mut qs, &mut qg))
+            });
+        }
         let (cpu0, uses) = (cpus[0].0, &given.uses);
         let mut order = vec![];
         let access = (&mut m.items_host, &mut m.toks_host, m.rows_host.part_mut(..t * USED));
@@ -2478,13 +2488,10 @@ impl Memory {
         let to = (&mut m.items, &mut m.toks, m.rows.part_mut(..t * USED));
         gpu.call(g, (from, to), move |((count, items, toks, rows), (mut i, mut tk, mut r))| -> Done {
             let end = count.iter().sum::<u32>() as usize;
-            let copy = |n: usize| (Grid::of([n.div_ceil(256), 1, 1], [256, 1, 1]), n as u32);
-            let ((gi, ni), (gt, nt), (gr, nr)) = (copy(2 * end), copy(32 * end), copy(t * USED));
-            if end > 0 {
-                k.vector.copy_words(gi, &items, &mut i, ni)?;
-                k.vector.copy_words(gt, &toks, &mut tk, nt)?;
-            }
-            Ok(k.vector.copy_words(gr, &rows, &mut r, nr)?)
+            let n = [2 * end, 32 * end, t * USED];
+            let g = Grid::of([n.iter().sum::<usize>().div_ceil(256), 1, 1], [256, 1, 1]);
+            let [ni, nt, nr] = n.map(|n| n as u32);
+            Ok(k.vector.copy_words(g, &items, &mut i, ni, &toks, &mut tk, nt, &rows, &mut r, nr)?)
         });
         // The input of the tokens that the nodes have experts of, whose pairs have no row of the GPU's, to the host in
         // BF16. Of a prompt of 8192 tokens, 28% of the tokens of a visit had an expert that the cache did not hold, and
@@ -2505,14 +2512,7 @@ impl Memory {
                 st.borrow_mut().begin(c, ip, &order)
             });
         }
-        // The tokens' inputs in two terms of NVFP4 where the GPU multiplies FP4, which each round's gate and up take.
         let hp = &given.hp;
-        if (slots > 0 || given.stream.is_some()) && fp4::<1>(hp, format) {
-            let terms = (&mut m.x_terms.0, &mut m.x_terms.1, &mut m.x_terms.2);
-            gpu.call(g, (m.att_xn.part(..tn), terms), move |(x, (mut qc, mut qs, mut qg))| {
-                quantize::<1>(k, hp, format, &x, t, (&mut qc, &mut qs, &mut qg))
-            });
-        }
         if slots > 0 {
             let terms = (&m.x_terms.0, &m.x_terms.1, &m.x_terms.2);
             let access = ((&m.count, &m.items, &m.toks), m.att_xn.part(..tn), &mut m.qproj_act);
