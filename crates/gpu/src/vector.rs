@@ -18,9 +18,11 @@ pub mod kernels {
     /// `j` of the token is row `j * tokens + ctaid.z` of `stack`, the query's output row `ctaid.y * tokens + ctaid.z`
     /// of `out`, of `quads` runs of 4 floats each; and with `INV`, the inverse of that row's rms, `1 / sqrt(mean(out²)
     /// + eps)`, at the same row of `inv`, for [`gates`], which a token's mixes, of no use to it, took 0.4% of its
-    /// decoding to write. A thread takes runs `tid.x` and every `ntid.x` after, of a block of
-    /// whole warps, 512 threads at most, so that a block of 512 reads a row of 2304 floats in two rounds. It keeps the
-    /// states' runs of its first two rounds in registers, from the sums to the mix, and reads those of others again.
+    /// decoding to write. A thread takes runs `tid.x` and every `ntid.x` after, of a block of whole warps, 576 threads
+    /// at most, so that a block of 576 reads a row of 2304 floats in one round. It keeps the states' runs of its first
+    /// round in registers, from the sums to the mix, and reads those of others again: of a prompt of 8192 tokens, where
+    /// blocks of 512 kept those of two rounds, the mixes took 62 ms, and take 54, as `mix::<4, 1>` keeps 56 registers,
+    /// not 72, and two blocks fit an SM.
     #[instances((1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1))]
     pub extern "ptx-kernel" fn mix<const S: usize, const INV: usize>(
         stack: *const f32,
@@ -32,7 +34,7 @@ pub mod kernels {
         queries: u32,
         eps: f32,
     ) {
-        let sums: shared<[f32; 6144]>;
+        let sums: shared<[f32; 6912]>;
         let (t, s, i, e, token, query, row, base, mine): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let v: f32;
         let (at, at_q): (u64, u64);
@@ -54,15 +56,13 @@ pub mod kernels {
             mov.f32(ss[j], 0.0);
             mov.f32(dq[j], 0.0);
         }
-        // The runs of the first two rounds, which the mix takes again: those of runs below `ntid.x`, and below twice it.
-        let (twice, cur, first, second): (u32, [f32; 4 * S], [f32; 4 * S], [f32; 4 * S]);
-        let (is_first, is_second, again): (pred, pred, pred);
+        // The runs of the first round, which the mix takes again: those of runs below `ntid.x`.
+        let (cur, first): ([f32; 4 * S], [f32; 4 * S]);
+        let (is_first, again): (pred, pred);
         for k in 0..4 * S {
             mov.f32(cur[k], 0.0);
             mov.f32(first[k], 0.0);
-            mov.f32(second[k], 0.0);
         }
-        add.u32(twice, s, s);
         mov.u32(i, t);
         label(sums_of);
         setp.ge.u32(past, i, quads);
@@ -84,32 +84,28 @@ pub mod kernels {
             }
         }
         setp.lt.u32(is_first, i, s);
-        setp.lt.u32(is_second, i, twice);
         for k in 0..4 * S {
             if is_first {
                 mov.f32(first[k], cur[k]);
-            }
-            if is_second {
-                mov.f32(second[k], cur[k]);
             }
         }
         add.u32(i, i, s);
         bra(sums_of);
         label(summed);
-        // Each thread's sums in words of its own, 512 a sum; then the first lane's of each warp, 16 at most.
+        // Each thread's sums in words of its own, 576 a sum; then the first lane's of each warp, 18 at most.
         mov.u32(base, sums);
         for j in 0..S {
             warp_sum(ss[j]);
             warp_sum(dq[j]);
         }
-        setp.ge.u32(past, t, 512);
+        setp.ge.u32(past, t, 576);
         if past {
             bra(stored);
         }
         mad.lo.u32(mine, t, 4, base);
         for j in 0..S {
-            st.shared.f32([mine + 4096 * j], ss[j]);
-            st.shared.f32([mine + 4096 * j + 2048], dq[j]);
+            st.shared.f32([mine + 4608 * j], ss[j]);
+            st.shared.f32([mine + 4608 * j + 2304], dq[j]);
         }
         label(stored);
         bar.sync(0);
@@ -127,8 +123,8 @@ pub mod kernels {
         if past {
             bra(added);
         }
-        mad.lo.u32(from, lane, 2048, base);
-        for k in 0..16 {
+        mad.lo.u32(from, lane, 2304, base);
+        for k in 0..18 {
             let has: pred;
             setp.lt.u32(has, 32 * k as u32, s);
             if has {
@@ -182,12 +178,8 @@ pub mod kernels {
             bra(done);
         }
         setp.lt.u32(is_first, i, s);
-        setp.lt.u32(is_second, i, twice);
-        setp.ge.u32(again, i, twice);
+        setp.ge.u32(again, i, s);
         for k in 0..4 * S {
-            if is_second {
-                mov.f32(cur[k], second[k]);
-            }
             if is_first {
                 mov.f32(cur[k], first[k]);
             }
@@ -220,10 +212,10 @@ pub mod kernels {
         bra(mixed);
         label(done);
         // The row's squares: each thread's warp's sum in a word of its own, once all have read the sums; the first
-        // warp's lanes add up those of the 16 warps, a lane each, and the first writes their inverse. What the loop
+        // warp's lanes add up those of the 18 warps, a lane each, and the first writes their inverse. What the loop
         // does not take is worked out again after it, so that only the squares live through it with what it takes:
-        // `mix::<3, 1>` kept 61 registers and `mix::<5, 1>` 90, where `mix::<3>` kept 56 and `mix::<5>` 80, as they
-        // do now. `mix::<2, 1>` keeps 48 where `mix::<2>` keeps 40, and of 4 queries takes 183 us where it takes 152.
+        // `mix::<S, 1>` keeps the registers of `mix::<S>`, or one more, where a form that kept them through it, of
+        // blocks of 512 that kept two rounds' runs, kept 61 for 56 of 3 states and 90 for 80 of 5.
         if INV == 0 {
             ret();
         }
@@ -231,7 +223,7 @@ pub mod kernels {
         mov.u32(t, tid.x);
         mov.u32(base, sums);
         bar.sync(0);
-        setp.ge.u32(past, t, 512);
+        setp.ge.u32(past, t, 576);
         if past {
             bra(squares_stored);
         }

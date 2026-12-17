@@ -1273,7 +1273,7 @@ fn mix(
     queries: usize,
     (tokens, inverses): (usize, bool),
 ) -> Done {
-    let (g, n) = (Grid::of([1, queries, tokens], [512, 1, 1]), n / 4);
+    let (g, n) = (Grid::of([1, queries, tokens], [576, 1, 1]), n / 4);
     let v = &k.vector;
     match (s, inverses) {
         (1, false) => v.mix::<1, 0>(g, stack, q, out, inv, n, tokens, queries, eps)?,
