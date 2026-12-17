@@ -549,8 +549,7 @@ pub struct Memory {
     qproj_act: Mem<Buffer<f32>>,
     kproj_xw: Mem<Buffer<f32>>,
     vproj: Mem<Buffer<f32>>,
-    /// What a full-attention layer's clips are times, of each token, which the host writes before a run, and a sliding
-    /// window's, 1s.
+    /// What a full-attention layer's clips are times, of each position of a sequence, and a sliding window's, 1s.
     taus: Mem<Buffer<f32>>,
     ones: Mem<Buffer<f32>>,
     /// The queries and relative states clipped; of each token alone, the relative biases `[extent][24]`, the partials
@@ -811,6 +810,7 @@ impl Memory {
         // of as many as the GPU's free memory holds the caches of, where fewer.
         let full_slots = (0..slots).filter(|&il| !swa_of(il)).count();
         let holds = cuda.memory()?.0 / (2 * full_slots.max(1) * KV * size_of::<u16>());
+        let taus = g.memory(cuda.upload(&(0..ctx).map(|p| hp.tau(p)).collect::<Vec<_>>())?)?;
         let ctx = ctx.min(holds);
         let (mut swa, mut fulls, mut rows_of, mut at, mut full) = (vec![], vec![], vec![], vec![], vec![]);
         // A window's ring has room for a batch's tokens after the window, and the partials of a token for those of the
@@ -857,7 +857,7 @@ impl Memory {
             qproj_act: gf(g)?,
             kproj_xw: gf(g)?,
             vproj: gf(g)?,
-            taus: gf(g)?,
+            taus,
             ones: gf(g)?,
             q_ffn: gf(g)?,
             r: gf(g)?,
@@ -962,7 +962,6 @@ impl Memory {
             (&mut self.qproj_act, (b * qrows).max(b.min(ALONE) * qkv).max(pairs.max(USED) * nff / 2)),
             (&mut self.kproj_xw, ((b + 4) * kvrows).max(b * n)),
             (&mut self.vproj, (b + 4) * kvrows),
-            (&mut self.taus, b),
             (&mut self.q_ffn, b * nh.max(n)),
             (&mut self.r, b * HEADS * REL),
             (&mut self.att_xn, b * nh.max(n)),
@@ -1662,13 +1661,6 @@ impl Memory {
             }
             Ok(())
         });
-        // The clips' factor of each token's position.
-        let (h, mut taus) = (hp.clone(), vec![0.0; t]);
-        gpu.call(g, (&m.pos, m.taus.part_mut(..t)), move |(pos, mut out)| -> Done {
-            let first = pos.first().map_or(0, |&p| p as usize);
-            taus.iter_mut().enumerate().for_each(|(i, tau)| *tau = h.tau(first + i));
-            Ok(out.write(&taus)?)
-        });
         // The embeddings over the bus once, into the GPU's memory, which the norm reads twice: of steps of 2048 tokens,
         // `rms_norm` took 3.0 to 3.6 ms where it read them over the bus, and the copy takes 1.7 to 2.3, beside the
         // copies of experts. The first visit writes `a` after.
@@ -2041,7 +2033,9 @@ impl Memory {
         let cscale = 1.0 / (((if swa { 1 } else { 2 }) * hp.n_conv + 1) as f32).sqrt();
         let (qp, gp, rp, sp) = (l.q.parts[0].clone(), l.q.parts[1].clone(), l.q.parts[2].clone(), l.q.parts[3].clone());
         let qrows = l.q.rows;
-        let post = |tokens: Range<usize>| if swa { m.ones.part(tokens) } else { m.taus.part(tokens) };
+        // The clips' factors of the tokens, `posts(pos)` of `post()`: a sliding window's 1s, else their positions'.
+        let post = || if swa { m.ones.part(..t) } else { m.taus.part(..) };
+        let posts = move |pos: &[u32]| if swa { 0 } else { pos.first().map_or(0, |&p| p as usize) }..;
         let extent = l.extent;
         let ring = il * KV * 4..(il + 1) * KV * 4;
         // Of a slot of full attention, its index among them, and where the nodes hold its positions, where they are.
@@ -2076,7 +2070,7 @@ impl Memory {
             };
             let hists = (m.hist_k.part_mut(hist.clone()), m.hist_v.part_mut(hist));
             let (q, bias) = (m.q_ffn.part_mut(..t * nh), m.bias.part_mut(..t * eh));
-            let queries = (post(0..t), m.qproj_act.part(tokens(&qp)), m.qproj_act.part(tokens(&rp)), q, bias);
+            let queries = (post(), m.qproj_act.part(tokens(&qp)), m.qproj_act.part(tokens(&rp)), q, bias);
             let access = ((heads, rings), hists, queries);
             let strides = [all, if has_kt { all } else { 0 }, if has_vt { all } else { 0 }, slots].map(|s| s as u32);
             gpu.call(
@@ -2093,7 +2087,7 @@ impl Memory {
                             format!("relative biases of {extent} distances; the engine takes 1024 at most").into()
                         );
                     }
-                    let (l, ([kc, vc], at)) = (&w.layers[ip], kv.caches(il)?);
+                    let (l, ([kc, vc], at), post) = (&w.layers[ip], kv.caches(il)?, post.part(posts(pos))?);
                     let (mut kc, mut vc) = (kc.borrow_mut(), vc.borrow_mut());
                     let (mut kc, mut vc) = (kc.part_mut(at.clone())?, vc.part_mut(at)?);
                     let none = || w.no_taps.part(..);
@@ -2166,15 +2160,15 @@ impl Memory {
             let q32 = qrows as u32;
             gpu.call(
                 g,
-                (post(0..t), m.qproj_act.part(of_tokens(&qp)), m.q_ffn.part_mut(..t * nh)),
-                move |(post, x, mut y)| -> Done {
-                    let g = Grid::of([HEADS, t, 1], [HEAD, 1, 1]);
+                ((&m.pos, post()), m.qproj_act.part(of_tokens(&qp)), m.q_ffn.part_mut(..t * nh)),
+                move |((pos, post), x, mut y)| -> Done {
+                    let (g, post) = (Grid::of([HEADS, t, 1], [HEAD, 1, 1]), post.part(posts(pos))?);
                     Ok(k.vector.clip_q(g, &x, &w.layers[ip].q_clip, &post, &mut y, HEADS, t, q32, qk_clip)?)
                 },
             );
-            let access = (post(0..t), m.qproj_act.part(of_tokens(&rp)), m.r.part_mut(..t * HEADS * REL));
-            gpu.call(g, access, move |(post, x, mut y)| -> Done {
-                let (rels, clip) = (HEADS * REL, &w.layers[ip].rel_clip);
+            let access = ((&m.pos, post()), m.qproj_act.part(of_tokens(&rp)), m.r.part_mut(..t * HEADS * REL));
+            gpu.call(g, access, move |((pos, post), x, mut y)| -> Done {
+                let (rels, clip, post) = (HEADS * REL, &w.layers[ip].rel_clip, post.part(posts(pos))?);
                 Ok(k.vector.clip_r(each(HEADS * REL, t), &x, clip, &post, &mut y, rels, t, q32, rel_clip)?)
             });
         }
