@@ -398,7 +398,7 @@ pub fn full_rows(len: usize, ctx: usize) -> usize {
 /// The rows of a sliding window's ring of `hp`, of steps of `batch` tokens at most: its window and the tokens of a
 /// batch's step, or of a branch, the more.
 fn ring(hp: &Hp, batch: usize) -> usize {
-    hp.n_swa + T_MAX.max(batch)
+    (hp.n_swa + T_MAX.max(batch)).next_multiple_of(CHUNK)
 }
 
 /// The caches of K and V of each slot, `[rows][1024]` each, f16: a sliding window's hold its window, and a branch's
@@ -1369,23 +1369,30 @@ pub(crate) fn gemm(
 }
 
 /// The keys of a token at position `pos` of a cache of `cap` rows and a window of `window`: the runs of their rows, to
-/// the ring's end and past it, each its first row, count, distance and first chunk; and the chunks of all, as
-/// `partials` takes them.
-fn keys(pos: usize, cap: usize, window: usize) -> ([(usize, usize, usize, usize); 2], usize) {
+/// the ring's end and past it, each its first row and count.
+fn keys(pos: usize, cap: usize, window: usize) -> [(usize, usize); 2] {
     let total = (pos + 1).min(window).min(cap);
     let row = cap - 1 - pos % cap;
     let first = total.min(cap - row);
-    let chunks = first.div_ceil(CHUNK);
-    let second = (0, total - first, first, chunks);
-    ([(row, first, 0, 0), second], chunks + second.1.div_ceil(CHUNK))
+    [(row, first), (0, total - first)]
 }
 
-/// The chunks of the keys of `t` tokens each alone at positions `pos` on, of a cache of `cap` rows and a window of
-/// `window`, as `partials` takes them: the most of a token's before the ring's end, and after it.
+/// The chunks of `partials` of the keys of `t` tokens each alone at positions `pos` on, of a cache of `cap` rows, a
+/// multiple of [`CHUNK`], and a window of `window`: the row the first starts at, and how many, one after another round
+/// the ring's end, hold the keys of any. The last token's row is the first of all, and a token's keys reach as many
+/// rows on as it is before the last, and its keys' count. Keys that the ring's end does not part end where the last
+/// chunk does, or the first starts at row 0; those that it parts are in the ring's own chunks, which none runs past.
 fn chunks(pos: usize, t: usize, cap: usize, window: usize) -> (usize, usize) {
-    (pos..pos + t)
-        .map(|p| keys(p, cap, window))
-        .fold((0, 0), |(before, after), ([_, wrapped], all)| (before.max(wrapped.3), after.max(all - wrapped.3)))
+    let last = pos + t.max(1) - 1;
+    let start = cap - 1 - last % cap;
+    let span = (pos..=last).map(|p| last - p + (p + 1).min(window).min(cap)).max().unwrap_or(0).min(cap);
+    let end = start + span;
+    if end <= cap {
+        let count = span.div_ceil(CHUNK);
+        return (end.saturating_sub(count * CHUNK), count);
+    }
+    let base = start / CHUNK * CHUNK;
+    (base, (end - base).div_ceil(CHUNK).min(cap / CHUNK))
 }
 
 /// The runs of a batch's `tokens`, at positions `pos` on, whose rows of a cache of `cap` rows, `tokens` at least, go
@@ -2192,12 +2199,14 @@ impl Memory {
                 let ([kc, vc], at) = kv.caches(il)?;
                 let (kc, vc) = (kc.borrow(), vc.borrow());
                 let (kc, vc) = (kc.part(at.clone())?, vc.part(at)?);
-                let ((split, wrapped), shift) = (chunks(first(pos), t, cap, window), shift(pos));
-                if shift + split + wrapped > rows {
-                    return Err(format!("{} chunks of partials, of room for {rows}", shift + split + wrapped).into());
+                let ((base, count), shift) = (chunks(first(pos), t, cap, window), shift(pos));
+                if shift + count > rows || !cap.is_multiple_of(CHUNK) {
+                    return Err(
+                        format!("{} chunks of partials, of room for {rows}, of {cap} rows", shift + count).into()
+                    );
                 }
-                let g = Grid::of([t, KV_HEADS, split + wrapped], [32, 8, 1]);
-                let at = [first(pos), cap, window, extent, shift, split, all, rows].map(|x| x as u32);
+                let g = Grid::of([t, KV_HEADS, count], [32, 8, 1]);
+                let at = [first(pos), cap, window, extent, shift, base, all, rows].map(|x| x as u32);
                 let quads = (KV / 8) as u32;
                 Ok(k.attention.partials(
                     g, &kc, &vc, &q, &bias, &sink, &mut a0, &mut a1, &mut a2, &mut ml, quads, at[0], at[1], at[2],
@@ -2214,8 +2223,7 @@ impl Memory {
                 (&m.ml, m.qproj_act.part(of_all(&gp)), m.att_xn.part_mut(..t * nh)),
             );
             gpu.call(g, access, move |((pos, a0, a1, a2), (ml, gate, mut att))| -> Done {
-                let (split, wrapped) = chunks(first(pos), t, cap, window);
-                let chunks = shift(pos) + split + wrapped;
+                let chunks = shift(pos) + chunks(first(pos), t, cap, window).1;
                 let g = Grid::of([4 * KV_HEADS, GROUP, t], [4, 16, 2]);
                 Ok(k.attention.reduce(g, &a0, &a1, &a2, &ml, &gate, &mut att, chunks, rows, all)?)
             });
@@ -2882,7 +2890,7 @@ impl Memory {
         for (k, &il) in m.swa.iter().enumerate() {
             let cap = m.kv.rows[il];
             let mut done = 0;
-            for (row, count, _, _) in keys(pos - 1, cap, window).0.into_iter().filter(|l| l.1 > 0) {
+            for (row, count) in keys(pos - 1, cap, window).into_iter().filter(|l| l.1 > 0) {
                 for values in 0..2 {
                     let (c, kv) = (cuda.clone(), m.kv.clone());
                     let (live, kept) = (row * KV, ((2 * k + values) * window + done) * KV);
@@ -3270,12 +3278,34 @@ mod tests {
     #[test]
     fn the_keys_of_a_ring_are_its_rows_from_the_token_on() {
         // A full cache: one run.
-        assert_eq!(keys(0, 1000, usize::MAX), ([(999, 1, 0, 0), (0, 0, 1, 1)], 1));
-        assert_eq!(keys(300, 1000, usize::MAX), ([(699, 301, 0, 0), (0, 0, 301, 3)], 3));
+        assert_eq!(keys(0, 1000, usize::MAX), [(999, 1), (0, 0)]);
+        assert_eq!(keys(300, 1000, usize::MAX), [(699, 301), (0, 0)]);
         // A window of 5 in a ring of 5: position 7 is row 2, then rows 3 and 4, then 0 and 1.
-        assert_eq!(keys(7, 5, 5), ([(2, 3, 0, 0), (0, 2, 3, 1)], 2));
-        assert_eq!(keys(4, 5, 5), ([(0, 5, 0, 0), (0, 0, 5, 1)], 1));
-        assert_eq!(keys(1, 5, 5), ([(3, 2, 0, 0), (0, 0, 2, 1)], 1));
+        assert_eq!(keys(7, 5, 5), [(2, 3), (0, 2)]);
+        assert_eq!(keys(4, 5, 5), [(0, 5), (0, 0)]);
+        assert_eq!(keys(1, 5, 5), [(3, 2), (0, 0)]);
+    }
+
+    /// The chunks of `partials` of keys that the ring's end does not part end where the keys do, or start at row 0;
+    /// of keys that it parts they are the ring's, from the one of the last token's row on, as many as hold any keys.
+    #[test]
+    fn the_chunks_of_the_partials_end_with_the_keys_or_are_the_ring_s() {
+        // Position 0 of 1024 rows: row 1023, of the last chunk.
+        assert_eq!(chunks(0, 1, 1024, usize::MAX), (896, 1));
+        // Positions 0 to 299: rows 1023 to 724, of the last 3 chunks.
+        assert_eq!(chunks(0, 300, 1024, usize::MAX), (640, 3));
+        // A window of 1024 in a ring of 1280 rows: position 5000 at row 1279 - 5000 % 1280 = 119, rows 119 to 1142,
+        // 8 chunks from row 119; position 4819 at row 300, rows 300 to 1279 and 0 to 43, the ring's chunks 2 to 9 and
+        // 0; position 5180 at row 1219, rows 1219 to 1279 and 0 to 962, chunks 9 and 0 to 7.
+        assert_eq!(chunks(5000, 1, 1280, 1024), (119, 8));
+        assert_eq!(chunks(4819, 1, 1280, 1024), (256, 9));
+        assert_eq!(chunks(5180, 1, 1280, 1024), (1152, 9));
+        // Tokens at 5179 and 5180: from the last's row on, to the first's last key's, a row further.
+        assert_eq!(chunks(5179, 2, 1280, 1024), (1152, 9));
+        // A window as long as the ring, which its keys fill: all its chunks, each once.
+        assert_eq!(chunks(2000, 1, 1024, 1024), (0, 8));
+        // Position 1270 at row 9, of a window of 1000: rows 9 to 1008, which 8 chunks from row 0 hold.
+        assert_eq!(chunks(1270, 1, 1280, 1000), (0, 8));
     }
 
     /// A batch's tokens go into a cache's rows down from the first one's, and on from the cache's last row where they
