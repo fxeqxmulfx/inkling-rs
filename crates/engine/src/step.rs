@@ -310,7 +310,8 @@ type Screen<'a, U, F> = (&'a mut U, &'a mut F, &'a mut F, &'a mut F, &'a mut U);
 /// bit, before the soft cap `cap`, of a vocabulary of the first `vocab` rows: [`sketch_input`](kernite_dense::kernels)
 /// parts each token's input normed into two of 8 bits, `screen` bounds each tile of 16 rows' logits by the head's
 /// `sketch`, `limit` keeps the tiles of the rows whose logits capped may be the greatest of a token's, and `gemv_mma`
-/// sums only those tiles' rows.
+/// sums only those tiles' rows. Of a `draw` of one token, its draws, scale and least share, `limit_drawn` keeps the
+/// tiles that may hold the token `drawn` draws.
 #[allow(clippy::too_many_arguments)]
 fn screened_head(
     k: &Kernels,
@@ -321,6 +322,7 @@ fn screened_head(
     y: &mut impl Writes<f32>,
     (eps, cap, vocab): (f32, f32, usize),
     tokens: Tokens,
+    draw: Option<(&impl Reads<u32>, f32, f32)>,
 ) -> Done {
     let (quads, tiles, count) = (d.k / 8, d.rows / 16, tokens.count);
     let [tx, _, ty] = tokens.params();
@@ -335,7 +337,14 @@ fn screened_head(
     let (sk, rounds) = ((&sketch.codes, &sketch.s, &sketch.e), supers / 9);
     // Of the head's tokens, no `mids`, nor how sure the drafter is.
     kd.screen::<0>(block, sk.0, sk.1, sk.2, &*xq, &*xs, lo, hi, rs, vocab, supers, rounds, tiles, count, y, &*xs, 0.0)?;
-    k.dense.limit(Grid::of([1, 1, 1], [1024, 1, 1]), &*lo, &*hi, &*xs, keep, tiles, count, cap)?;
+    let one = Grid::of([1, 1, 1], [1024, 1, 1]);
+    match draw {
+        Some((draws, scale, least)) if count == 1 => {
+            k.sample.limit_drawn(one, &*lo, &*hi, &*xs, draws, keep, tiles, vocab, scale, least, cap)?
+        }
+        Some(_) => return Err(format!("a draw of the screen of {count} tokens").into()),
+        None => k.dense.limit(one, &*lo, &*hi, &*xs, keep, tiles, count, cap)?,
+    }
     let b = Grid::of([tiles, count.div_ceil(8), 1], [4, 8, 8]);
     let xs = (count - 1) * tx + quads;
     kd.gemv_mma::<8, 1, 1>(
@@ -1810,19 +1819,28 @@ impl Memory {
         let (rows, nodes, heads) = (given.weights.unembed.rows, given.head.len(), if alone { t } else { 1 });
         let nothing = |want: &[u32]| want.first() == Some(&(Want::Nothing as u32));
         let best = |want: &[u32]| want.first() == Some(&(Want::Best as u32));
+        // Of a step that wants a token drawn after one token, the draw's scale and least share.
+        let drawn = move |want: &[u32]| match want {
+            &[w, scale, least] if w == Want::Sample as u32 && heads == 1 => {
+                Some((f32::from_bits(scale), f32::from_bits(least)))
+            }
+            _ => None,
+        };
         let (screens, words) = (rows == vocab && given.weights.sketch.is_some(), hp.n_vocab);
         let (x, y) = (m.out.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
         let screen = (&mut m.screen_x, &mut m.screen_s, &mut m.screen_lo);
-        let access = (&m.want, x, y, screen, &mut m.screen_hi, &mut m.keep);
-        gpu.call(g, access, move |(want, x, mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| {
+        let access = ((&m.want, &m.draws), x, y, screen, &mut m.screen_hi, &mut m.keep);
+        gpu.call(g, access, move |((want, draws), x, mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| {
             if nothing(want) || w.unembed.rows == 0 {
                 return Ok(());
             }
             let tokens = Tokens::of(heads, n, rows);
-            if let Some(sketch) = w.sketch.as_ref().filter(|_| screens && best(want)) {
+            let draw = drawn(want).map(|(scale, least)| (&draws, scale, least));
+            if let Some(sketch) = w.sketch.as_ref().filter(|_| screens && (best(want) || draw.is_some())) {
                 let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
                 let numbers = (eps, cap, words);
-                return screened_head(k, &w.unembed, sketch, (&x, &w.out_norm), screen, &mut y, numbers, tokens);
+                let input = (&x, &w.out_norm);
+                return screened_head(k, &w.unembed, sketch, input, screen, &mut y, numbers, tokens, draw);
             }
             gemv_normed(k, &w.unembed, &x, &w.out_norm, &mut y, eps, tokens)?;
             if rows < vocab {
@@ -1867,6 +1885,12 @@ impl Memory {
         let access = (&m.want, m.logits.part(..heads * padded), (&m.keep, &m.draws), m.best_host.part_mut(..heads));
         gpu.call(g, access, move |(want, logits, (keep, draws), mut most)| -> Done {
             let (block, quads) = (Grid::of([heads, 1, 1], [1024, 1, 1]), padded / 4);
+            if let Some((scale, least)) = drawn(want).filter(|_| screens) {
+                let tiles = (padded / 16) as u32;
+                return Ok(k
+                    .sample
+                    .drawn(block, &logits, &keep, &draws, &mut most, tiles, vocab, scale, least, cap)?);
+            }
             if let &[w, scale, least] = want
                 && w == Want::Sample as u32
             {
@@ -3112,7 +3136,8 @@ mod tests {
                 (cuda.alloc::<f32>(ALONE * tiles).unwrap(), cuda.alloc::<f32>(ALONE * tiles).unwrap());
             let (mut keep, mut y) = (cuda.alloc::<u32>(tiles).unwrap(), cuda.alloc::<f32>(count * rows).unwrap());
             let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
-            screened_head(&k, &head, &sketch, (&x, &g), screen, &mut y, (eps, cap, vocab), tokens).unwrap();
+            let draw = None::<(&Buffer<u32>, f32, f32)>;
+            screened_head(&k, &head, &sketch, (&x, &g), screen, &mut y, (eps, cap, vocab), tokens, draw).unwrap();
             let q32 = rows / 4;
             k.dense.best(block, &y, &keep, &mut most, tiles, q32, vocab, cap).unwrap();
             assert_eq!(most.read().unwrap(), want, "{count} tokens, the norm's weights {times} times");

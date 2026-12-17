@@ -1,8 +1,576 @@
 //! A token drawn from the logits of each of a step's tokens, as a sampler of a temperature and a least share draws it,
 //! on the GPU, which gives the host the token alone; and of a drafter's guess after a token, whether the draw takes it.
+//! Of a step of one token and no guess, the token drawn of the tiles of the vocabulary head that kernite-dense's
+//! screen keeps, by the noise of each row.
 
 #[kernite_macros::kernels]
 pub mod kernels {
+    /// `tanh(v)`, into `v`: `(1 - e) / (1 + e)` of `e = exp(-2 |v|)`, with the sign of `v`, as kernite-dense's
+    /// `softcap` works it out, but that a power below the least float is 0, of which the quotient is the same.
+    fn tanh(v: f32) {
+        let (a, e, d): (f32, f32, f32);
+        abs.f32(a, v);
+        mul.rn.f32(a, a, -2.885_39);
+        ex2.approx.ftz.f32(e, a);
+        mov.f32(d, 1.0);
+        sub.rn.f32(d, d, e);
+        add.rn.f32(e, e, 1.0);
+        div.rn.f32(d, d, e);
+        copysign.f32(v, v, d);
+    }
+
+    /// `cap tanh(v / cap)`, into `v`, as kernite-dense's `softcap` works it out.
+    fn capped(v: f32, cap: f32) {
+        div.rn.f32(v, v, cap);
+        tanh(v);
+        mul.rn.f32(v, v, cap);
+    }
+
+    /// The bits of `i` of a draw, into `h`: `i` times the golden ratio's, mixed with `a`, then with `b`, each by
+    /// murmur3's finalizer. Each product is of 64 bits, cut to its low 32: a number of 32 bits, which the compare
+    /// before says, times one of 32 bits fits in 64.
+    fn hashed(h: u32, a: u32, b: u32, i: u32) {
+        let x: u32;
+        let wide: u64;
+        let big: pred;
+        mov.u32(h, i);
+        setp.gt.u32(big, h, 0xffff_ffff);
+        if big {
+            bra(times_0);
+        }
+        mul.wide.u32(wide, h, 0x9e37_79b9);
+        cvt.u32.u64(h, wide);
+        label(times_0);
+        xor.b32(h, h, a);
+        shr.b32(x, h, 16);
+        xor.b32(h, h, x);
+        setp.gt.u32(big, h, 0xffff_ffff);
+        if big {
+            bra(times_1);
+        }
+        mul.wide.u32(wide, h, 0x85eb_ca6b);
+        cvt.u32.u64(h, wide);
+        label(times_1);
+        shr.b32(x, h, 13);
+        xor.b32(h, h, x);
+        setp.gt.u32(big, h, 0xffff_ffff);
+        if big {
+            bra(times_2);
+        }
+        mul.wide.u32(wide, h, 0xc2b2_ae35);
+        cvt.u32.u64(h, wide);
+        label(times_2);
+        shr.b32(x, h, 16);
+        xor.b32(h, h, x);
+        xor.b32(h, h, b);
+        shr.b32(x, h, 16);
+        xor.b32(h, h, x);
+        setp.gt.u32(big, h, 0xffff_ffff);
+        if big {
+            bra(times_3);
+        }
+        mul.wide.u32(wide, h, 0x85eb_ca6b);
+        cvt.u32.u64(h, wide);
+        label(times_3);
+        shr.b32(x, h, 13);
+        xor.b32(h, h, x);
+        setp.gt.u32(big, h, 0xffff_ffff);
+        if big {
+            bra(times_4);
+        }
+        mul.wide.u32(wide, h, 0xc2b2_ae35);
+        cvt.u32.u64(h, wide);
+        label(times_4);
+        shr.b32(x, h, 16);
+        xor.b32(h, h, x);
+    }
+
+    /// `-ln u`, more than 0, of `u = (h / 2^9 + 1/2) / 2^23`, even in `(0, 1)`, into `e`: an exponential of mean 1.
+    /// Of `u` past `1 - 2^-6`, `d + d^2 / 2 + d^3 / 3` of `d = 1 - u`, exact, of which `lg2.approx` loses the digits.
+    fn exponential(e: f32, h: u32) {
+        let k: u32;
+        let (u, d, s): (f32, f32, f32);
+        let near: pred;
+        shr.b32(k, h, 9);
+        cvt.rn.f32.u32(u, k);
+        add.rn.f32(u, u, 0.5);
+        mul.rn.f32(u, u, 1.192_092_9e-7);
+        mov.f32(d, 1.0);
+        sub.rn.f32(d, d, u);
+        mul.rn.f32(s, d, 0.333_333_34);
+        add.rn.f32(s, s, 0.5);
+        fma.rn.f32(s, s, d, 1.0);
+        mul.rn.f32(s, s, d);
+        lg2.approx.ftz.f32(e, u);
+        mul.rn.f32(e, e, -0.693_147_2);
+        setp.lt.f32(near, d, 0.015_625);
+        selp.f32(e, s, e, near);
+    }
+
+    /// Of tile `i` of a draw of `a` and `b`, the greatest of its 16 rows' Gumbel noise, `top`, the row of it, `w`, and
+    /// `exp(-top)`, `low`, of one hash: the greatest of 16 is of Gumbel(ln 16), `ln 16 - ln E` of an exponential `E`,
+    /// and its row any of the 16 alike. The tiles' hashes are of `i` with its top bit set, apart from the rows'.
+    fn tile_top(top: f32, w: u32, low: f32, i: u32, a: u32, b: u32) {
+        let (h, j): (u32, u32);
+        let e: f32;
+        or.b32(j, i, 0x8000_0000);
+        hashed(h, a, b, j);
+        and.b32(w, h, 15);
+        exponential(e, h);
+        lg2.approx.ftz.f32(top, e);
+        mul.rn.f32(top, top, -0.693_147_2);
+        add.rn.f32(top, top, 2.772_588_7);
+        mul.rn.f32(low, top, -1.442_695);
+        ex2.approx.ftz.f32(low, low);
+    }
+
+    /// Row `r`'s Gumbel noise, `j = r % 16` of its tile, of the tile's `top`, `w` and `low` as [`tile_top`] gives them,
+    /// into `g`: `top` of row `w`, and of the others `-ln(low + E)` of an exponential `E` of the row's hash, Gumbel(0)
+    /// below `top`. So the rows' noise is of Gumbel(0), each apart from the others.
+    #[allow(clippy::too_many_arguments)]
+    fn row_noise(g: f32, r: u32, j: u32, top: f32, w: u32, low: f32, a: u32, b: u32) {
+        let h: u32;
+        let e: f32;
+        let winner: pred;
+        hashed(h, a, b, r);
+        exponential(e, h);
+        add.rn.f32(e, e, low);
+        lg2.approx.ftz.f32(g, e);
+        mul.rn.f32(g, g, -0.693_147_2);
+        setp.eq.u32(winner, j, w);
+        selp.f32(g, top, g, winner);
+    }
+
+    /// Which tiles of 16 rows of the vocabulary head may hold the token that [`drawn`] draws after a token of no
+    /// guess, of the bounds of their logits before the soft cap that kernite-dense's `screen` gives, `lo` and `hi`
+    /// `[tiles]`, of the `n` rows of the vocabulary: 1 into `keep[i]` where tile `i` may, 0 where it may not.
+    ///
+    /// [`drawn`] draws the row of the greatest key, `c / T + G` of its logit capped, `c`, at a temperature `T`, `1 / T =
+    /// scale ln 2`, and of its Gumbel noise `G`, of the rows whose weight is at least `least`: the row drawn as
+    /// [`sample`] draws it. A tile keeps the row of the greatest logit where kernite-dense's `limit` keeps it, `hi`
+    /// capped, plus `2^-10`, not less than `L`, the greatest `lo` capped, less `2^-10`; so [`drawn`] has the greatest
+    /// logit, and the rows of a weight. Of the tile of the greatest `lo`, the row whose `lo` it is, of a logit `c` not
+    /// less than `lo` capped less `2^-10`, has a weight surely, where the weight of that less the greatest `hi` capped,
+    /// less `2^-9`, is at least `least`, and a key not less than `K`, of `lo` capped less `2^-10` and the least noise of
+    /// its tile's rows; else `K` is -inf. Each other tile keeps its rows where `(hi capped + 2^-10) / T` plus its
+    /// greatest noise, as [`tile_top`] draws it, plus `δ = (cap / T + 32) 2^-16`, more than the keys' rounding, is
+    /// not less than `K - δ`: of a key less than that, a row is not drawn. A token whose input's norm in `xs`, the
+    /// third, is not finite has `L` and `K` -inf: each tile may hold the row drawn. The draw's two numbers are the bits
+    /// of `draws[1]` and `draws[2]`.
+    ///
+    /// One block of whole warps, 1024 threads at most: thread `tid.x` has tiles `tid.x` and every `ntid.x`th after; the
+    /// warps' greatest meet in shared memory.
+    #[allow(clippy::too_many_arguments)]
+    pub extern "ptx-kernel" fn limit_drawn(
+        lo: *const f32,
+        hi: *const f32,
+        xs: *const f32,
+        draws: *const u32,
+        keep: *mut u32,
+        tiles: u32,
+        n: u32,
+        scale: f32,
+        least: f32,
+        cap: f32,
+    ) {
+        let greatest: shared<[f32; 1024]>;
+        let whose: shared<[u32; 1024]>;
+        let highest: shared<[f32; 1024]>;
+        let (t, size, i, e, bg, bw, bh, mine, a, b, bt, other_i, w, mark): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
+        let (past, out, take, tie, fin, sure, reach): (pred, pred, pred, pred, pred, pred, pred);
+        let (v, mlo, mhi, other, lim, k, top, low, sl, delta, d): (
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+        );
+        let at: u64;
+        mov.u32(e, ctaid.x);
+        setp.ge.u32(past, e, 1);
+        if past {
+            ret();
+        }
+        mov.u32(t, tid.x);
+        mov.u32(size, ntid.x);
+        setp.ge.u32(out, t, 1024);
+        mov.u32(bg, greatest);
+        mov.u32(bw, whose);
+        mov.u32(bh, highest);
+        mov.u32(e, 0);
+        mad.wide.u32(at, e, 4, draws);
+        ld.global.nc.u32(a, [at + 4]);
+        ld.global.nc.u32(b, [at + 8]);
+        // The greatest `lo`, of the least tile of those equal, and the greatest `hi`: each thread's, then the block's.
+        mov.f32(mlo, f32::NEG_INFINITY);
+        mov.f32(mhi, f32::NEG_INFINITY);
+        mov.u32(bt, 0);
+        mov.u32(i, t);
+        label(scan);
+        setp.ge.u32(past, i, tiles);
+        if past {
+            bra(scanned);
+        }
+        mad.wide.u32(at, i, 4, lo);
+        ld.global.nc.f32(v, [at]);
+        setp.gt.f32(take, v, mlo);
+        if take {
+            mov.f32(mlo, v);
+            mov.u32(bt, i);
+        }
+        mad.wide.u32(at, i, 4, hi);
+        ld.global.nc.f32(v, [at]);
+        max.f32(mhi, mhi, v);
+        add.u32(i, i, size);
+        bra(scan);
+        label(scanned);
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(other, mlo, half, 31, 0xffffffff);
+            shfl.sync.bfly.b32(other_i, bt, half, 31, 0xffffffff);
+            setp.gt.f32(take, other, mlo);
+            setp.eq.f32(tie, other, mlo);
+            setp.lt.and.u32(tie, other_i, bt, tie);
+            or.pred(take, take, tie);
+            if take {
+                mov.f32(mlo, other);
+                mov.u32(bt, other_i);
+            }
+            shfl.sync.bfly.b32(other, mhi, half, 31, 0xffffffff);
+            max.f32(mhi, mhi, other);
+        }
+        if out {
+            bra(stored);
+        }
+        mad.lo.u32(mine, t, 4, bg);
+        st.shared.f32([mine], mlo);
+        mad.lo.u32(mine, t, 4, bw);
+        st.shared.u32([mine], bt);
+        mad.lo.u32(mine, t, 4, bh);
+        st.shared.f32([mine], mhi);
+        label(stored);
+        bar.sync(0);
+        for warp in 0..32u32 {
+            let there: pred;
+            setp.lt.u32(there, 32 * warp, size);
+            if there {
+                ld.shared.f32(other, [bg + 128 * warp]);
+                ld.shared.u32(other_i, [bw + 128 * warp]);
+                setp.gt.f32(take, other, mlo);
+                setp.eq.f32(tie, other, mlo);
+                setp.lt.and.u32(tie, other_i, bt, tie);
+                or.pred(take, take, tie);
+                selp.f32(mlo, other, mlo, take);
+                selp.b32(bt, other_i, bt, take);
+                ld.shared.f32(other, [bh + 128 * warp]);
+                max.f32(mhi, mhi, other);
+            }
+        }
+        // `L`, and the norm's check.
+        mov.f32(lim, mlo);
+        capped(lim, cap);
+        sub.rn.f32(lim, lim, 0.000_976_562_5);
+        mov.u32(e, 0);
+        mad.wide.u32(at, e, 16, xs);
+        ld.global.nc.f32(v, [at + 8]);
+        testp.finite.f32(fin, v);
+        // `K`: the weight of the row of `lo` surely at least `least`, and the least noise of its tile's rows.
+        mul.rn.f32(sl, scale, 0.693_147_2);
+        mul.rn.f32(delta, cap, sl);
+        add.rn.f32(delta, delta, 32.0);
+        mul.rn.f32(delta, delta, 1.525_878_9e-5);
+        mov.f32(v, mhi);
+        capped(v, cap);
+        mov.f32(k, mlo);
+        capped(k, cap);
+        sub.rn.f32(d, k, v);
+        sub.rn.f32(d, d, 0.001_953_125);
+        mul.rn.f32(d, d, scale);
+        ex2.approx.ftz.f32(d, d);
+        mul.rn.f32(d, d, 0.999);
+        setp.ge.f32(sure, d, least);
+        let (g, gmin): (f32, f32);
+        mov.f32(gmin, f32::NEG_INFINITY);
+        setp.ge.u32(past, bt, tiles);
+        if past {
+            bra(least_noise);
+        }
+        tile_top(top, w, low, bt, a, b);
+        mov.f32(gmin, top);
+        for j in 0..16u32 {
+            let (r, jr): (u32, u32);
+            let inside: pred;
+            mad.lo.u32(r, bt, 16, j);
+            mov.u32(jr, j);
+            setp.lt.u32(inside, r, n);
+            row_noise(g, r, jr, top, w, low, a, b);
+            if inside {
+                min.f32(gmin, gmin, g);
+            }
+        }
+        label(least_noise);
+        sub.rn.f32(k, k, 0.000_976_562_5);
+        fma.rn.f32(k, k, sl, gmin);
+        sub.rn.f32(k, k, delta);
+        if !sure {
+            mov.f32(k, f32::NEG_INFINITY);
+        }
+        if !fin {
+            mov.f32(lim, f32::NEG_INFINITY);
+            mov.f32(k, f32::NEG_INFINITY);
+        }
+        // Each of the thread's tiles: 1 where `limit` keeps it, or where its keys may reach `K`.
+        mov.u32(i, t);
+        label(each_tile);
+        setp.ge.u32(past, i, tiles);
+        if past {
+            bra(kept);
+        }
+        mad.wide.u32(at, i, 4, hi);
+        ld.global.nc.f32(v, [at]);
+        capped(v, cap);
+        add.rn.f32(v, v, 0.000_976_562_5);
+        setp.ge.f32(take, v, lim);
+        tile_top(top, w, low, i, a, b);
+        fma.rn.f32(v, v, sl, top);
+        add.rn.f32(v, v, delta);
+        // Of a key bound that is not a number, the tile is kept.
+        setp.ge.f32(reach, v, k);
+        or.pred(take, take, reach);
+        testp.notanumber.f32(reach, v);
+        or.pred(take, take, reach);
+        selp.u32(mark, 1, 0, take);
+        mad.wide.u32(at, i, 4, keep);
+        st.global.u32([at], mark);
+        add.u32(i, i, size);
+        bra(each_tile);
+        label(kept);
+    }
+
+    /// Of the logits before the soft cap of the rows of the tiles of 16 that `keep` marks 1, as [`limit_drawn`] marks
+    /// them, `y` `[16 tiles]`, the first `n` of the vocabulary, the token drawn after a token of no guess, into
+    /// `best[0]`: the row of the greatest key `c / T + G`, `c` its logit capped, `cap tanh(y / cap)` as kernite-dense's
+    /// `softcap` works it out, `1 / T = scale ln 2`, and `G` its Gumbel noise, as [`row_noise`] draws it of the bits of
+    /// `draws[1]` and `draws[2]`, of the rows whose weight, `2^((c - m) scale)` of the greatest `c`, `m`, is at least
+    /// `least`, as [`sample`] weighs them: of the keys of the rows of a weight, the greatest is of a row of a chance
+    /// its weight over all weights', which [`sample`] draws it of. Of two keys equal, the lesser row. Of rows none
+    /// of which has a weight, not finite, `u32::MAX`. The rows of a tile marked 0 are not read.
+    ///
+    /// One block of whole warps, 1024 threads at most: thread `tid.x` has tiles `tid.x` and every `ntid.x`th after; the
+    /// greatest logit and the greatest key meet in shared memory.
+    #[allow(clippy::too_many_arguments)]
+    pub extern "ptx-kernel" fn drawn(
+        y: *const f32,
+        keep: *const u32,
+        draws: *const u32,
+        best: *mut u32,
+        tiles: u32,
+        n: u32,
+        scale: f32,
+        least: f32,
+        cap: f32,
+    ) {
+        let greatest: shared<[f32; 1024]>;
+        let whose: shared<[u32; 1024]>;
+        let (t, size, i, e, f, bg, bw, mine, a, b, br, other_i, w, mark): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
+        let (past, out, skip, take, tie): (pred, pred, pred, pred, pred);
+        let (m, other, bk, top, low, sl, d, wt, g, key): (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+        let vs: [f32; 16];
+        let at: u64;
+        mov.u32(e, ctaid.x);
+        setp.ge.u32(past, e, 1);
+        if past {
+            ret();
+        }
+        mov.u32(t, tid.x);
+        mov.u32(size, ntid.x);
+        setp.ge.u32(out, t, 1024);
+        mov.u32(bg, greatest);
+        mov.u32(bw, whose);
+        mov.u32(e, 0);
+        mad.wide.u32(at, e, 4, draws);
+        ld.global.nc.u32(a, [at + 4]);
+        ld.global.nc.u32(b, [at + 8]);
+        // The greatest logit capped of the rows kept: each thread's, then the block's.
+        mov.f32(m, -3.4e38);
+        mov.u32(i, t);
+        label(scan);
+        setp.ge.u32(past, i, tiles);
+        if past {
+            bra(scanned);
+        }
+        mad.wide.u32(at, i, 4, keep);
+        ld.global.nc.u32(mark, [at]);
+        setp.eq.u32(skip, mark, 0);
+        if skip {
+            bra(scan_next);
+        }
+        mul.lo.u32(e, i, 4);
+        for q in 0..4u32 {
+            add.u32(f, e, q);
+            mad.wide.u32(at, f, 16, y);
+            let q = q as usize;
+            ld.global.nc.v4.f32((vs[4 * q], vs[4 * q + 1], vs[4 * q + 2], vs[4 * q + 3]), [at]);
+        }
+        for j in 0..16u32 {
+            let r: u32;
+            let inside: pred;
+            mad.lo.u32(r, i, 16, j);
+            capped(vs[j as usize], cap);
+            setp.lt.u32(inside, r, n);
+            if inside {
+                max.f32(m, m, vs[j as usize]);
+            }
+        }
+        label(scan_next);
+        add.u32(i, i, size);
+        bra(scan);
+        label(scanned);
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(other, m, half, 31, 0xffffffff);
+            max.f32(m, m, other);
+        }
+        if out {
+            bra(stored);
+        }
+        mad.lo.u32(mine, t, 4, bg);
+        st.shared.f32([mine], m);
+        label(stored);
+        bar.sync(0);
+        for warp in 0..32u32 {
+            let there: pred;
+            setp.lt.u32(there, 32 * warp, size);
+            if there {
+                ld.shared.f32(other, [bg + 128 * warp]);
+                max.f32(m, m, other);
+            }
+        }
+        bar.sync(0);
+        // The greatest key of the rows of a weight, of the lesser row of two equal: each thread's, then the block's.
+        mul.rn.f32(sl, scale, 0.693_147_2);
+        mov.f32(bk, f32::NEG_INFINITY);
+        mov.u32(br, 0xffff_ffff);
+        mov.u32(i, t);
+        label(draw);
+        setp.ge.u32(past, i, tiles);
+        if past {
+            bra(drawn_all);
+        }
+        mad.wide.u32(at, i, 4, keep);
+        ld.global.nc.u32(mark, [at]);
+        setp.eq.u32(skip, mark, 0);
+        if skip {
+            bra(draw_next);
+        }
+        mul.lo.u32(e, i, 4);
+        for q in 0..4u32 {
+            add.u32(f, e, q);
+            mad.wide.u32(at, f, 16, y);
+            let q = q as usize;
+            ld.global.nc.v4.f32((vs[4 * q], vs[4 * q + 1], vs[4 * q + 2], vs[4 * q + 3]), [at]);
+        }
+        tile_top(top, w, low, i, a, b);
+        for j in 0..16u32 {
+            let (r, jr): (u32, u32);
+            mad.lo.u32(r, i, 16, j);
+            mov.u32(jr, j);
+            capped(vs[j as usize], cap);
+            sub.rn.f32(d, vs[j as usize], m);
+            mul.rn.f32(d, d, scale);
+            ex2.approx.ftz.f32(wt, d);
+            setp.lt.u32(take, r, n);
+            setp.ge.and.f32(take, wt, least, take);
+            row_noise(g, r, jr, top, w, low, a, b);
+            fma.rn.f32(key, vs[j as usize], sl, g);
+            setp.gt.and.f32(take, key, bk, take);
+            if take {
+                mov.f32(bk, key);
+                mov.u32(br, r);
+            }
+        }
+        label(draw_next);
+        add.u32(i, i, size);
+        bra(draw);
+        label(drawn_all);
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(other, bk, half, 31, 0xffffffff);
+            shfl.sync.bfly.b32(other_i, br, half, 31, 0xffffffff);
+            setp.gt.f32(take, other, bk);
+            setp.eq.f32(tie, other, bk);
+            setp.lt.and.u32(tie, other_i, br, tie);
+            or.pred(take, take, tie);
+            if take {
+                mov.f32(bk, other);
+                mov.u32(br, other_i);
+            }
+        }
+        if out {
+            bra(put);
+        }
+        mad.lo.u32(mine, t, 4, bg);
+        st.shared.f32([mine], bk);
+        mad.lo.u32(mine, t, 4, bw);
+        st.shared.u32([mine], br);
+        label(put);
+        bar.sync(0);
+        setp.ge.u32(past, t, 1);
+        if past {
+            ret();
+        }
+        for warp in 1..32u32 {
+            let there: pred;
+            setp.lt.u32(there, 32 * warp, size);
+            if there {
+                ld.shared.f32(other, [bg + 128 * warp]);
+                ld.shared.u32(other_i, [bw + 128 * warp]);
+                setp.gt.f32(take, other, bk);
+                setp.eq.f32(tie, other, bk);
+                setp.lt.and.u32(tie, other_i, br, tie);
+                or.pred(take, take, tie);
+                selp.f32(bk, other, bk, take);
+                selp.b32(br, other_i, br, take);
+            }
+        }
+        mov.u32(e, 0);
+        mad.wide.u32(at, e, 4, best);
+        st.global.u32([at], br);
+    }
+
     /// Of the logits of token `ctaid.x`, `quads` runs of 4 floats from the token's `4 quads` on in `y`, the first `n`
     /// its vocabulary's, a token into `best[ctaid.x]`: of a guess `g`, `draws[3 ctaid.x]`, the guess with the chance
     /// the draw gives it, else a token drawn of the others with their chances. Each token `i` has a weight `w_i`,
@@ -431,6 +999,109 @@ mod tests {
             let df = bins as f64;
             assert!(chi <= df + 6.0 * (2.0 * df).sqrt(), "guess {}: chi-square {chi:.0} of {bins} bins", guesses[g]);
         }
+    }
+
+    /// Of `y`, the logits of `n` rows of 16-row tiles, before a soft cap of `cap`, the bounds of each tile's that
+    /// kernite-dense's `screen` gives, within `slack` of its rows' greatest: `lo` and `hi`, -inf of a tile of none.
+    fn bounds(y: &[f32], n: usize, slack: f32) -> (Vec<f32>, Vec<f32>) {
+        let tiles = y.len() / 16;
+        let most =
+            |t: usize| y[16 * t..(16 * t + 16).min(n).max(16 * t)].iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+        ((0..tiles).map(|t| most(t) - slack).collect(), (0..tiles).map(|t| most(t) + slack).collect())
+    }
+
+    /// `limit_drawn` and `drawn` of 3990 rows of 250 tiles, a soft cap of 30, bounds 0.05 off: of 6000 draws at a
+    /// temperature of 0.8, and 6000 at 1.0 of a least share of 0.05, the token of the tiles kept the one of all tiles,
+    /// as often as its chance says, by a chi-square within 6 standard deviations of its bins, and fewer tiles kept than
+    /// all. It runs where a GPU is.
+    #[test]
+    fn drawn_of_the_tiles_kept_is_of_all_rows_and_of_each_tokens_chance() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernel is not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let (n, tiles, cap, draws_each) = (3990usize, 250usize, 30.0f32, 6000);
+        let logit = |i: usize| if i == 5 { 9.0 } else { 8.0 * (0.37 * i as f32).sin() - 2.0 * (i % 7) as f32 };
+        let y: Vec<f32> = (0..16 * tiles).map(|i| if i < n { logit(i) } else { 50.0 }).collect();
+        let (lo, hi) = bounds(&y, n, 0.05);
+        let capped: Vec<f32> = y[..n].iter().map(|&v| cap * (v / cap).tanh()).collect();
+        let (y, lo, hi) = (cuda.upload(&y).unwrap(), cuda.upload(&lo).unwrap(), cuda.upload(&hi).unwrap());
+        let xs = cuda.upload(&[0.0f32, 0.0, 1.0, 0.0]).unwrap();
+        let all = cuda.upload(&vec![1u32; tiles]).unwrap();
+        let (mut keep, mut best) = (cuda.upload(&vec![0u32; tiles]).unwrap(), cuda.upload(&[0u32]).unwrap());
+        let grid = Grid::of([1, 1, 1], [1024, 1, 1]);
+        let mut uniform = numbers(11);
+        for (temperature, least) in [(0.8f32, 0.0f32), (1.0, 0.05)] {
+            let scale = std::f32::consts::LOG2_E / temperature;
+            let p = chances(&capped, f64::from(temperature), f64::from(least));
+            let (mut counts, mut kept) = (vec![0usize; n], 0usize);
+            for _ in 0..draws_each {
+                let draws = cuda.upload(&[u32::MAX, uniform().to_bits(), uniform().to_bits()]).unwrap();
+                k.limit_drawn(grid, &lo, &hi, &xs, &draws, &mut keep, tiles, n, scale, least, cap).unwrap();
+                k.drawn(grid, &y, &keep, &draws, &mut best, tiles, n, scale, least, cap).unwrap();
+                let token = best.read().unwrap()[0];
+                kept += keep.read().unwrap().iter().filter(|&&k| k == 1).count();
+                k.drawn(grid, &y, &all, &draws, &mut best, tiles, n, scale, least, cap).unwrap();
+                assert_eq!(best.read().unwrap()[0], token, "of the tiles kept and of all, at {temperature}");
+                assert!((token as usize) < n, "token {token}, past the {n}");
+                counts[token as usize] += 1;
+            }
+            let draws = draws_each as f64;
+            let (mut chi, mut bins, mut rest) = (0.0, 0usize, (0.0, 0.0));
+            for (&c, &p) in counts.iter().zip(&p) {
+                let due = draws * p;
+                if due < 5.0 {
+                    rest = (rest.0 + c as f64, rest.1 + due);
+                    continue;
+                }
+                chi += (c as f64 - due).powi(2) / due;
+                bins += 1;
+            }
+            chi += (rest.0 - rest.1).powi(2) / rest.1.max(1.0);
+            let df = bins as f64;
+            assert!(chi <= df + 6.0 * (2.0 * df).sqrt(), "at {temperature}: chi-square {chi:.0} of {bins} bins");
+            let kept = kept as f64 / draws;
+            eprintln!("at {temperature}, least {least}: {kept:.1} tiles of {tiles} kept a draw");
+            assert!(kept < tiles as f64, "at {temperature}: every tile kept");
+        }
+    }
+
+    /// `limit_drawn` and `drawn` at the ends: of an input whose norm is not finite, every tile kept; of logits that are
+    /// not numbers, `u32::MAX`; of one logit far past the others, at a temperature of 0.01 or a least share of 0.5,
+    /// that one, and of a least share of 0 at a temperature of 1 not always it. It runs where a GPU is.
+    #[test]
+    fn drawn_at_the_ends() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernel is not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let (n, tiles, cap, top) = (12_000usize, 750usize, 30.0f32, 7_777usize);
+        let mut row: Vec<f32> = (0..16 * tiles).map(|i| if i < n { (i % 13) as f32 * 0.3 } else { 100.0 }).collect();
+        row[top] = 6.0;
+        let grid = Grid::of([1, 1, 1], [1024, 1, 1]);
+        let (mut keep, mut best) = (cuda.upload(&vec![0u32; tiles]).unwrap(), cuda.upload(&[7u32]).unwrap());
+        let mut draw = |y: &[f32], norm: f32, temperature: f32, least: f32, seed: f32| -> (u32, usize) {
+            let (lo, hi) = bounds(y, n, 0.01);
+            let (lo, hi, y) = (cuda.upload(&lo).unwrap(), cuda.upload(&hi).unwrap(), cuda.upload(y).unwrap());
+            let xs = cuda.upload(&[0.0f32, 0.0, norm, 0.0]).unwrap();
+            let draws = cuda.upload(&[u32::MAX, seed.to_bits(), (seed / 3.0).to_bits()]).unwrap();
+            let scale = std::f32::consts::LOG2_E / temperature;
+            k.limit_drawn(grid, &lo, &hi, &xs, &draws, &mut keep, tiles, n, scale, least, cap).unwrap();
+            k.drawn(grid, &y, &keep, &draws, &mut best, tiles, n, scale, least, cap).unwrap();
+            (best.read().unwrap()[0], keep.read().unwrap().iter().filter(|&&k| k == 1).count())
+        };
+        assert_eq!(draw(&row, f32::INFINITY, 1.0, 0.0, 0.25).1, tiles, "of a norm not finite");
+        let nan = vec![f32::NAN; 16 * tiles];
+        assert_eq!(draw(&nan, 1.0, 1.0, 0.0, 0.25).0, u32::MAX, "of logits that are not numbers");
+        let seeds = [0.1f32, 0.3, 0.5, 0.7, 0.9];
+        for &seed in &seeds {
+            assert_eq!(draw(&row, 1.0, 0.01, 0.0, seed).0, top as u32, "at a temperature of 0.01");
+            assert_eq!(draw(&row, 1.0, 1.0, 0.5, seed).0, top as u32, "of a least share of 0.5");
+        }
+        let others = seeds.iter().filter(|&&s| draw(&row, 1.0, 1.0, 0.0, s).0 != top as u32).count();
+        assert!(others > 0, "of a least share of 0 at a temperature of 1, the top alone");
     }
 
     /// `sample` of a vocabulary of 201000 of 50272 runs, by blocks of 1024 threads: one logit of 30 and the others of
