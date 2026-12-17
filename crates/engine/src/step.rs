@@ -2174,7 +2174,7 @@ impl Memory {
             gpu.call(g, access, move |((pos, a0, a1, a2), (ml, gate, mut att))| -> Done {
                 let (split, wrapped) = chunks(first(pos), t, cap, window);
                 let chunks = shift(pos) + split + wrapped;
-                let g = Grid::of([KV_HEADS, GROUP, t], [16, 1, HEAD / 16]);
+                let g = Grid::of([4 * KV_HEADS, GROUP, t], [4, 16, 2]);
                 Ok(k.attention.reduce(g, &a0, &a1, &a2, &ml, &gate, &mut att, chunks, rows, all)?)
             });
         } else {

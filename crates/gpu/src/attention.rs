@@ -571,13 +571,49 @@ pub mod kernels {
         st.global.f32([at], gone);
     }
 
-    /// Head `h = 3 ctaid.x + ctaid.y` of the attention of token `ctaid.z` of tokens each alone: the partials of its
-    /// `chunks` merged, the term of score 0 added, and the output times the sigmoid of `gate`'s, into `out`. The
-    /// partials of a kv head's query heads are `acc_0`, `acc_1` and `acc_2`, a token's `rows` rows of each kv head on,
-    /// as [`partials`] writes them; a token's gates are `gates` floats on in `gate`, and its output `24 128` in `out`.
-    /// A block is `[16][1][8]`, the grid `[8][3][tokens]`: a thread has dimension `d = 16 tid.z + tid.x`, which goes to
-    /// `1024 ctaid.y + 128 tid.z + 16 ctaid.x + tid.x` of the token's `out`, the order of the dimensions that the
-    /// output's projection takes, and that `flash` writes.
+    /// The partials of a chunk, `cm`, `cl`, and `c0` to `c3` of 4 dimensions, merged into `m`, `l`, and `a0` to `a3`: of
+    /// `cl` 0, a chunk of no keys, none.
+    #[allow(clippy::too_many_arguments)]
+    fn merge(m: f32, l: f32, a0: f32, a1: f32, a2: f32, a3: f32, cm: f32, cl: f32, c0: f32, c1: f32, c2: f32, c3: f32) {
+        let (best, x, y): (f32, f32, f32);
+        let empty: pred;
+        setp.eq.f32(empty, cl, 0.0);
+        if !empty {
+            max.f32(best, m, cm);
+            sub.rn.f32(x, m, best);
+            mul.rn.f32(x, x, 1.442_695);
+            ex2.approx.f32(x, x);
+            sub.rn.f32(y, cm, best);
+            mul.rn.f32(y, y, 1.442_695);
+            ex2.approx.f32(y, y);
+            mul.rn.f32(l, l, x);
+            fma.rn.f32(l, cl, y, l);
+            mul.rn.f32(a0, a0, x);
+            fma.rn.f32(a0, c0, y, a0);
+            mul.rn.f32(a1, a1, x);
+            fma.rn.f32(a1, c1, y, a1);
+            mul.rn.f32(a2, a2, x);
+            fma.rn.f32(a2, c2, y, a2);
+            mul.rn.f32(a3, a3, x);
+            fma.rn.f32(a3, c3, y, a3);
+            mov.f32(m, best);
+        }
+    }
+
+    /// Head `h = 3 g + ctaid.y`, `g = ctaid.x % 8`, of the attention of token `ctaid.z` of tokens each alone: the
+    /// partials of its `chunks` merged, the term of score 0 added, and the output times the sigmoid of `gate`'s, into
+    /// `out`. The partials of a kv head's query heads are `acc_0`, `acc_1` and `acc_2`, a token's `rows` rows of each
+    /// kv head on, as [`partials`] writes them; a token's gates are `gates` floats on in `gate`, and its output `24 128`
+    /// in `out`. A block is `[4][16][2]`, the grid `[32][3][tokens]`: a thread has dimensions `d = 16 (ctaid.x / 8) + 64
+    /// tid.z + 4 tid.x` and the 3 after, which go to `1024 ctaid.y + 128 (d / 16) + 16 g + d % 16`, `16 ctaid.x + 512
+    /// tid.z + 1024 ctaid.y + 4 tid.x`, of the token's `out`, the order of the dimensions that the output's projection
+    /// takes, and that `flash` writes. Thread `tid.y` merges group `tid.y` of its dimensions' chunks, `tid.y`, `tid.y +
+    /// 16` and on, 4 at a time in turn, and the threads of `tid.y` 0 the 16 groups' through shared memory, each 4 as a
+    /// tree, pairs first, in turn, but those past `chunks`, which have none: the merges of a token are of its own
+    /// chunks alone, whatever the others' are. Where a thread of a dimension merged each chunk in turn, of 24 blocks,
+    /// the 257 chunks of a token 32768 deep took 72 us, and take 8.3; the 9 of a window 2.75, and 1.92; and 8 tokens
+    /// 1024 deep 2.69, and 3.62.
+    #[maxnreg(64)]
     pub extern "ptx-kernel" fn reduce(
         acc_0: *const f32,
         acc_1: *const f32,
@@ -589,10 +625,30 @@ pub mod kernels {
         rows: u32,
         gates: u32,
     ) {
-        let (t, g, j, c, e, row, h, token, base): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let part: shared<[f32; 768]>;
+        let (t, g, q, j, c, e, s, row, h, token, base, mine): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
         let past: pred;
         let at: u64;
         mov.u32(g, ctaid.x);
+        setp.ge.u32(past, g, 32);
+        if past {
+            ret();
+        }
+        shr.u32(q, g, 3);
+        and.b32(g, g, 7);
         mov.u32(j, ctaid.y);
         mov.u32(token, ctaid.z);
         setp.gt.u32(past, chunks, rows);
@@ -608,42 +664,59 @@ pub mod kernels {
         if past {
             ret();
         }
-        // The dimension.
-        mov.u32(t, tid.z);
-        setp.ge.u32(past, t, 8);
+        setp.ge.u32(past, q, 4);
         if past {
             ret();
         }
-        mov.u32(e, tid.x);
-        setp.ge.u32(past, e, 16);
-        if past {
-            ret();
-        }
-        mad.lo.u32(t, t, 16, e);
-        let (m, l, a, best, x, y): (f32, f32, f32, f32, f32, f32);
+        let (m, l, x, y): (f32, f32, f32, f32);
+        let a: [f32; 4];
         let (w0, w1, w2): (pred, pred, pred);
         setp.eq.u32(w0, j, 0);
         setp.eq.u32(w1, j, 1);
         setp.eq.u32(w2, j, 2);
         mov.f32(m, f32::NEG_INFINITY);
         mov.f32(l, 0.0);
-        mov.f32(a, 0.0);
-        mov.u32(c, 0);
-        // 16 chunks at a time: their loads first, then each merged in turn.
+        for i in 0..4 {
+            mov.f32(a[i], 0.0);
+        }
+        // The first of the dimensions' quads `t`, the block's `h`, and the group of chunks `s`.
+        mov.u32(h, tid.z);
+        setp.ge.u32(past, h, 2);
+        if past {
+            bra(stored);
+        }
+        mov.u32(e, tid.x);
+        setp.ge.u32(past, e, 4);
+        if past {
+            bra(stored);
+        }
+        mad.lo.u32(t, h, 4, q);
+        mad.lo.u32(t, t, 4, e);
+        mad.lo.u32(h, h, 4, e);
+        mov.u32(s, tid.y);
+        setp.ge.u32(past, s, 16);
+        if past {
+            bra(stored);
+        }
+        mov.u32(c, s);
+        // 4 chunks of the group at a time: their loads first, then each merged in turn.
+        let (cm, cl, c0, c1, c2, c3): ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]);
         label(each);
         setp.ge.u32(past, c, chunks);
         if past {
             bra(merged);
         }
-        let (cm, cl, ca): ([f32; 16], [f32; 16], [f32; 16]);
-        for u in 0..16 {
+        for u in 0..4 {
             mov.f32(cm[u], f32::NEG_INFINITY);
             mov.f32(cl[u], 0.0);
-            mov.f32(ca[u], 0.0);
+            mov.f32(c0[u], 0.0);
+            mov.f32(c1[u], 0.0);
+            mov.f32(c2[u], 0.0);
+            mov.f32(c3[u], 0.0);
         }
-        for u in 0..16 {
+        for u in 0..4 {
             let cu: u32;
-            add.u32(cu, c, u as u32);
+            add.u32(cu, c, 16 * u as u32);
             setp.ge.u32(past, cu, chunks);
             if past {
                 bra(loaded);
@@ -654,43 +727,86 @@ pub mod kernels {
             mad.wide.u32(at, e, 4, ml);
             ld.global.nc.f32(cm[u], [at]);
             ld.global.nc.f32(cl[u], [at + 12]);
-            mad.lo.u32(e, row, 128, t);
-            mad.wide.u32(at, e, 4, acc_0);
+            mad.lo.u32(e, row, 32, t);
+            mad.wide.u32(at, e, 16, acc_0);
             if w0 {
-                ld.global.nc.f32(ca[u], [at]);
+                ld.global.nc.v4.f32((c0[u], c1[u], c2[u], c3[u]), [at]);
             }
-            mad.wide.u32(at, e, 4, acc_1);
+            mad.wide.u32(at, e, 16, acc_1);
             if w1 {
-                ld.global.nc.f32(ca[u], [at]);
+                ld.global.nc.v4.f32((c0[u], c1[u], c2[u], c3[u]), [at]);
             }
-            mad.wide.u32(at, e, 4, acc_2);
+            mad.wide.u32(at, e, 16, acc_2);
             if w2 {
-                ld.global.nc.f32(ca[u], [at]);
+                ld.global.nc.v4.f32((c0[u], c1[u], c2[u], c3[u]), [at]);
             }
         }
         label(loaded);
         // A chunk of no keys has l = 0, and changes nothing; nor does one past the last, of l 0 too.
-        for u in 0..16 {
-            let empty: pred;
-            setp.eq.f32(empty, cl[u], 0.0);
-            if !empty {
-                max.f32(best, m, cm[u]);
-                sub.rn.f32(x, m, best);
-                mul.rn.f32(x, x, 1.442_695);
-                ex2.approx.f32(x, x);
-                sub.rn.f32(y, cm[u], best);
-                mul.rn.f32(y, y, 1.442_695);
-                ex2.approx.f32(y, y);
-                mul.rn.f32(l, l, x);
-                fma.rn.f32(l, cl[u], y, l);
-                mul.rn.f32(a, a, x);
-                fma.rn.f32(a, ca[u], y, a);
-                mov.f32(m, best);
-            }
+        for u in 0..4 {
+            merge(m, l, a[0], a[1], a[2], a[3], cm[u], cl[u], c0[u], c1[u], c2[u], c3[u]);
         }
-        add.u32(c, c, 16);
+        add.u32(c, c, 64);
         bra(each);
         label(merged);
+        // The group's m, l and a of the thread's dimensions, `[16][8][6]`.
+        mov.u32(mine, part);
+        mad.lo.u32(e, s, 8, h);
+        mad.lo.u32(mine, e, 24, mine);
+        st.shared.f32([mine], m);
+        st.shared.f32([mine + 4], l);
+        for i in 0..4 {
+            st.shared.f32([mine + 8 + 4 * i as u32], a[i]);
+        }
+        label(stored);
+        bar.sync(0);
+        // The groups', 4 at a time, by the threads of group 0.
+        mov.u32(s, tid.y);
+        setp.ge.u32(past, s, 1);
+        if past {
+            ret();
+        }
+        mov.u32(h, tid.z);
+        setp.ge.u32(past, h, 2);
+        if past {
+            ret();
+        }
+        mov.u32(e, tid.x);
+        setp.ge.u32(past, e, 4);
+        if past {
+            ret();
+        }
+        mad.lo.u32(t, h, 4, q);
+        mad.lo.u32(t, t, 4, e);
+        mad.lo.u32(h, h, 4, e);
+        mov.f32(m, f32::NEG_INFINITY);
+        mov.f32(l, 0.0);
+        for i in 0..4 {
+            mov.f32(a[i], 0.0);
+        }
+        mov.u32(mine, part);
+        mad.lo.u32(mine, h, 24, mine);
+        // Group `s` has no chunk where `s` is not below `chunks`: the rounds from there on merge none.
+        for round in 0..4 {
+            setp.le.u32(past, chunks, (4 * round) as u32);
+            if past {
+                bra(all_merged);
+            }
+            for u in 0..4 {
+                let k = (4 * round + u) as u32;
+                ld.shared.f32(cm[u], [mine + 192 * k]);
+                ld.shared.f32(cl[u], [mine + 4 + 192 * k]);
+                ld.shared.f32(c0[u], [mine + 8 + 192 * k]);
+                ld.shared.f32(c1[u], [mine + 12 + 192 * k]);
+                ld.shared.f32(c2[u], [mine + 16 + 192 * k]);
+                ld.shared.f32(c3[u], [mine + 20 + 192 * k]);
+            }
+            merge(cm[0], cl[0], c0[0], c1[0], c2[0], c3[0], cm[1], cl[1], c0[1], c1[1], c2[1], c3[1]);
+            merge(cm[2], cl[2], c0[2], c1[2], c2[2], c3[2], cm[3], cl[3], c0[3], c1[3], c2[3], c3[3]);
+            merge(cm[0], cl[0], c0[0], c1[0], c2[0], c3[0], cm[2], cl[2], c0[2], c1[2], c2[2], c3[2]);
+            merge(m, l, a[0], a[1], a[2], a[3], cm[0], cl[0], c0[0], c1[0], c2[0], c3[0]);
+        }
+        label(all_merged);
         // f = exp(m - mm) / (exp(-mm) + l exp(m - mm)), mm = max(m, 0); 0 where there is no key.
         let (mm, f, total): (f32, f32, f32);
         max.f32(mm, m, 0.0);
@@ -707,27 +823,33 @@ pub mod kernels {
         if none {
             mov.f32(f, 0.0);
         }
-        mul.rn.f32(a, a, f);
-        // The gate: times its sigmoid, 1 / (1 + exp(-x)).
+        // Each times f, and the gate: times its sigmoid, 1 / (1 + exp(-x)).
         mad.lo.u32(h, g, 3, j);
-        mad.lo.u32(e, h, 128, t);
+        mad.lo.u32(e, h, 32, t);
+        mul.lo.u32(e, e, 4);
         mad.lo.u32(e, token, gates, e);
+        let gt: [f32; 4];
         mad.wide.u32(at, e, 4, gate);
-        ld.global.nc.f32(x, [at]);
-        mul.rn.f32(x, x, -1.442_695);
-        ex2.approx.f32(x, x);
-        add.rn.f32(x, x, 1.0);
-        div.rn.f32(a, a, x);
-        // `tid.x + 16 ctaid.x` along x, `ctaid.y` along y and `tid.z` along z.
+        for i in 0..4 {
+            ld.global.nc.f32(gt[i], [at + 4 * i as u32]);
+        }
+        for i in 0..4 {
+            mul.rn.f32(a[i], a[i], f);
+            mul.rn.f32(x, gt[i], -1.442_695);
+            ex2.approx.f32(x, x);
+            add.rn.f32(x, x, 1.0);
+            div.rn.f32(a[i], a[i], x);
+        }
+        // `4 tid.x + 16 ctaid.x` along x, `ctaid.y` along y and `tid.z` along z.
         mov.u32(e, ctaid.x);
         mov.u32(t, tid.x);
-        mad.lo.u32(e, e, 16, t);
+        mad.lo.u32(e, e, 4, t);
         mov.u32(t, ctaid.y);
-        mad.lo.u32(e, t, 1024, e);
+        mad.lo.u32(e, t, 256, e);
         mov.u32(t, tid.z);
         mad.lo.u32(e, t, 128, e);
-        mad.lo.u32(e, token, 3072, e);
-        mad.wide.u32(at, e, 4, out);
-        st.global.f32([at], a);
+        mad.lo.u32(e, token, 768, e);
+        mad.wide.u32(at, e, 16, out);
+        st.global.v4.f32([at], (a[0], a[1], a[2], a[3]));
     }
 }
