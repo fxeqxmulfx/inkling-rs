@@ -1637,17 +1637,23 @@ impl Memory {
             taus.iter_mut().enumerate().for_each(|(i, tau)| *tau = h.tau(first + i));
             Ok(out.write(&taus)?)
         });
-        gpu.call(g, (m.embedded.part(..tn), m.stack.part_mut(..tn)), move |(x, mut y)| {
+        // The embeddings over the bus once, into the GPU's memory, which the norm reads twice: of steps of 2048 tokens,
+        // `rms_norm` took 3.0 to 3.6 ms where it read them over the bus, and the copy takes 1.7 to 2.3, beside the
+        // copies of experts. The first visit writes `a` after.
+        gpu.call(g, (m.embedded.part(..tn), m.a.part_mut(..tn)), move |(x, mut y)| {
+            k.vision.raw_rows(Grid::of([t, 1, 1], [576, 1, 1]), &x, &mut y, (n / 4) as u32, 0, t32)
+        });
+        gpu.call(g, (m.a.part(..tn), m.stack.part_mut(..tn)), move |(x, mut y)| {
             k.dense.rms_norm(norms(t), &x, &w.tok_norm, &mut y, n, t32, n, eps)
         });
         // A picture's rows go in as they are, not normed: of a step that has one.
-        let access = (m.token.part(..t), m.embedded.part(..tn), m.stack.part_mut(..tn));
+        let access = (m.token.part(..t), m.a.part(..tn), m.stack.part_mut(..tn));
         gpu.call(g, access, move |(tokens, x, mut y)| -> Done {
             let mut first = 0;
             for run in tokens.chunk_by(|a, b| (*a >= PICTURES) == (*b >= PICTURES)) {
                 if run.first().is_some_and(|&token| token >= PICTURES) {
-                    let g = Grid::of([run.len(), 1, 1], [256, 1, 1]);
-                    k.vision.raw_rows(g, &x, &mut y, n, first, t32)?;
+                    let g = Grid::of([run.len(), 1, 1], [576, 1, 1]);
+                    k.vision.raw_rows(g, &x, &mut y, (n / 4) as u32, first, t32)?;
                 }
                 first += run.len();
             }

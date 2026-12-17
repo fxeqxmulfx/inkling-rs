@@ -694,11 +694,13 @@ pub mod kernels {
         bra(values);
     }
 
-    /// Row `first + ctaid.x` of `rows` of `n` floats of `x` into `y`: of a token whose id is a picture's, whose row
-    /// stands in for the embedding normed, as it is.
-    pub extern "ptx-kernel" fn raw_rows(x: *const f32, y: *mut f32, n: u32, first: u32, rows: u32) {
+    /// Row `first + ctaid.x` of `rows` of `quads` runs of 4 floats of `x` into `y`, a run a thread, `tid.x` and every
+    /// `ntid.x` after: of a token whose id is a picture's, whose row stands in for the embedding normed, as it is; and
+    /// of a step's embeddings, which the GPU reads over the bus. A block of 576 reads a row of 2304 floats in one round,
+    /// where one of 256 threads that read a float each read it in 9.
+    pub extern "ptx-kernel" fn raw_rows(x: *const f32, y: *mut f32, quads: u32, first: u32, rows: u32) {
         let (t, s, row, base, i, e): (u32, u32, u32, u32, u32, u32);
-        let v: f32;
+        let v: [f32; 4];
         let at: u64;
         let past: pred;
         mov.u32(t, tid.x);
@@ -709,18 +711,18 @@ pub mod kernels {
         if past {
             ret();
         }
-        mul.lo.u32(base, row, n);
+        mul.lo.u32(base, row, quads);
         mov.u32(i, t);
         label(values);
-        setp.ge.u32(past, i, n);
+        setp.ge.u32(past, i, quads);
         if past {
             ret();
         }
         add.u32(e, base, i);
-        mad.wide.u32(at, e, 4, x);
-        ld.global.nc.f32(v, [at]);
-        mad.wide.u32(at, e, 4, y);
-        st.global.f32([at], v);
+        mad.wide.u32(at, e, 16, x);
+        ld.global.nc.v4.f32((v[0], v[1], v[2], v[3]), [at]);
+        mad.wide.u32(at, e, 16, y);
+        st.global.v4.f32([at], (v[0], v[1], v[2], v[3]));
         add.u32(i, i, s);
         bra(values);
     }
