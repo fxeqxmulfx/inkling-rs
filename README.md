@@ -203,10 +203,15 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   whose upper bound, capped, is not below the greatest lower bound, capped: of 12564, some 14 a token of Rust code and
   50 of English prose. Each token's most likely is the whole head's. On this PC, the sketch's 347 MB take 419 us a step
   of 1 to 8 tokens, where `dp4a`'s sums took 415 of 1 token and 879 of 8; plain steps decode at 116.3 t/s, where with a
-  sketch of 8 bits they did at 114.3 and with the whole head at 108.5. A step that draws a token reads the whole head:
-  one block a token finds the greatest logit, sums the weights of each thread's tokens, and the thread whose run of the
-  sums holds the number drawn walks its tokens to the one that holds it. On this PC, of Rust code at temperature 1.0,
-  plain steps decode at 109.6 t/s, where with the host's draw of the logits copied to it they did at 103.9.
+  sketch of 8 bits they did at 114.3 and with the whole head at 108.5. A drafter's cycle that draws its tokens reads
+  the whole head: one block a token finds the greatest logit, sums the weights of each thread's tokens, and the thread
+  whose run of the sums holds the number drawn walks its tokens to the one that holds it. A step that draws one token
+  screens the head as one of the most likely does: it draws the row of the greatest key, its logit capped over the
+  temperature plus Gumbel noise, which draws each token with its chance. A tile's greatest noise is drawn first, and
+  its rows' below it, so that a tile whose bound plus its greatest noise is below a key that a row surely reaches holds
+  no token drawn. On this PC, at temperature 1.0, plain steps decode Rust code at 119.5 t/s, as greedy ones do, where
+  with the whole head they did at 110.9 and with the host's draw of the logits copied to it at 103.9; and English
+  prose at 117, where they did at 110.3.
 - Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
   model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
   the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and of

@@ -310,8 +310,9 @@ type Screen<'a, U, F> = (&'a mut U, &'a mut F, &'a mut F, &'a mut F, &'a mut U);
 /// bit, before the soft cap `cap`, of a vocabulary of the first `vocab` rows: [`sketch_input`](kernite_dense::kernels)
 /// parts each token's input normed into two of 8 bits, `screen` bounds each tile of 16 rows' logits by the head's
 /// `sketch`, `limit` keeps the tiles of the rows whose logits capped may be the greatest of a token's, and `gemv_mma`
-/// sums only those tiles' rows. Of a `draw` of one token, its draws, scale and least share, `limit_drawn` keeps the
-/// tiles that may hold the token `drawn` draws.
+/// sums only those tiles' rows. Of a `draw` of one token, its draws, the bound of its greatest key, its scale and
+/// least share, `screen` writes each row's sketch product to `y` too, and `limit_drawn` keeps the tiles that may hold
+/// the token `drawn` draws, of those and the bounds.
 #[allow(clippy::too_many_arguments)]
 fn screened_head(
     k: &Kernels,
@@ -322,7 +323,7 @@ fn screened_head(
     y: &mut impl Writes<f32>,
     (eps, cap, vocab): (f32, f32, usize),
     tokens: Tokens,
-    draw: Option<(&impl Reads<u32>, f32, f32)>,
+    draw: Option<(&impl Reads<u32>, &mut impl Writes<f32>, f32, f32)>,
 ) -> Done {
     let (quads, tiles, count) = (d.k / 8, d.rows / 16, tokens.count);
     let [tx, _, ty] = tokens.params();
@@ -335,15 +336,27 @@ fn screened_head(
     kd.sketch_input(Grid::of([count, 1, 1], [quads.next_multiple_of(32), 1, 1]), x, g, xq, xs, quads, eps, 1)?;
     let (block, supers) = (Grid::of([tiles, 1, 1], [4, 8, 9]), d.k / 128);
     let (sk, rounds) = ((&sketch.codes, &sketch.s, &sketch.e), supers / 9);
-    // Of the head's tokens, no `mids`, nor how sure the drafter is.
-    kd.screen::<0>(block, sk.0, sk.1, sk.2, &*xq, &*xs, lo, hi, rs, vocab, supers, rounds, tiles, count, y, &*xs, 0.0)?;
     let one = Grid::of([1, 1, 1], [1024, 1, 1]);
     match draw {
-        Some((draws, scale, least)) if count == 1 => {
-            k.sample.limit_drawn(one, &*lo, &*hi, &*xs, draws, keep, tiles, vocab, scale, least, cap)?
+        Some((draws, bound, scale, least)) if count == 1 => {
+            // Each row's sketch product into `y`, which no drafter's sureness holds back.
+            let (sure, all) = (&*xs, f32::NEG_INFINITY);
+            kd.screen::<1>(
+                block, sk.0, sk.1, sk.2, &*xq, &*xs, lo, hi, rs, vocab, supers, rounds, tiles, 1, y, sure, all,
+            )?;
+            let bounds = (&*lo, &*hi, &*y, &*xs);
+            k.sample.limit_drawn(
+                one, bounds.0, bounds.1, bounds.2, bounds.3, draws, keep, bound, tiles, vocab, scale, least, cap,
+            )?
         }
         Some(_) => return Err(format!("a draw of the screen of {count} tokens").into()),
-        None => k.dense.limit(one, &*lo, &*hi, &*xs, keep, tiles, count, cap)?,
+        None => {
+            // Of the head's tokens, no `mids`, nor how sure the drafter is.
+            kd.screen::<0>(
+                block, sk.0, sk.1, sk.2, &*xq, &*xs, lo, hi, rs, vocab, supers, rounds, tiles, count, y, &*xs, 0.0,
+            )?;
+            k.dense.limit(one, &*lo, &*hi, &*xs, keep, tiles, count, cap)?
+        }
     }
     let b = Grid::of([tiles, count.div_ceil(8), 1], [4, 8, 8]);
     let xs = (count - 1) * tx + quads;
@@ -586,12 +599,14 @@ pub struct Memory {
     logits: Mem<Buffer<f32>>,
     /// Of a step that screens the vocabulary head by its sketch, as [`screened_head`] does: each token's input in two
     /// parts of 8 bits, `[ALONE][n / 8][4]`, and their scales and norm, `[ALONE][4]`; each token's bounds of the logits
-    /// of each tile of 16 rows, `[ALONE][tiles]` each; and which tiles any token's most likely may be in.
+    /// of each tile of 16 rows, `[ALONE][tiles]` each; which tiles any token's most likely may be in; and of a step
+    /// that draws one token, the bound of its greatest key that `limit_drawn` gives `drawn`.
     screen_x: Mem<Buffer<u32>>,
     screen_s: Mem<Buffer<f32>>,
     screen_lo: Mem<Buffer<f32>>,
     screen_hi: Mem<Buffer<f32>>,
     keep: Mem<Buffer<u32>>,
+    screen_k: Mem<Buffer<f32>>,
     /// The taps of a drafter, `[targets][tokens][n]`: of a visit of `tapped`, its input, the stream as it starts; of
     /// the visits' count, the output normed. No taps where it is empty.
     taps: Mem<Buffer<f32>>,
@@ -875,6 +890,7 @@ impl Memory {
             screen_s: f(g, ALONE * 4)?,
             screen_lo: f(g, ALONE * hp.n_vocab_padded / 16)?,
             screen_hi: f(g, ALONE * hp.n_vocab_padded / 16)?,
+            screen_k: f(g, 1)?,
             keep: buffer(g, cuda, hp.n_vocab_padded / 16)?,
             kv: Rc::new(kv),
             rings_k: f(g, slots * KV * 4)?,
@@ -1829,13 +1845,13 @@ impl Memory {
         let (screens, words) = (rows == vocab && given.weights.sketch.is_some(), hp.n_vocab);
         let (x, y) = (m.out.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
         let screen = (&mut m.screen_x, &mut m.screen_s, &mut m.screen_lo);
-        let access = ((&m.want, &m.draws), x, y, screen, &mut m.screen_hi, &mut m.keep);
-        gpu.call(g, access, move |((want, draws), x, mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| {
+        let access = ((&m.want, &m.draws, &mut m.screen_k), x, y, screen, &mut m.screen_hi, &mut m.keep);
+        gpu.call(g, access, move |((want, draws, mut bound), x, mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| {
             if nothing(want) || w.unembed.rows == 0 {
                 return Ok(());
             }
             let tokens = Tokens::of(heads, n, rows);
-            let draw = drawn(want).map(|(scale, least)| (&draws, scale, least));
+            let draw = drawn(want).map(|(scale, least)| (&draws, &mut bound, scale, least));
             if let Some(sketch) = w.sketch.as_ref().filter(|_| screens && (best(want) || draw.is_some())) {
                 let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
                 let numbers = (eps, cap, words);
@@ -1882,14 +1898,16 @@ impl Memory {
         // Of a step that wants the most likely token alone, its index, and not the logits; of each token's: of the
         // tiles of rows that the screen keeps, where it screens. Of one that wants a token drawn, each token's.
         let (padded, vocab) = (hp.n_vocab_padded, hp.n_vocab);
-        let access = (&m.want, m.logits.part(..heads * padded), (&m.keep, &m.draws), m.best_host.part_mut(..heads));
-        gpu.call(g, access, move |(want, logits, (keep, draws), mut most)| -> Done {
+        let screened = (&m.keep, &m.draws, &m.screen_k);
+        let access = (&m.want, m.logits.part(..heads * padded), screened, m.best_host.part_mut(..heads));
+        gpu.call(g, access, move |(want, logits, (keep, draws, bound), mut most)| -> Done {
             let (block, quads) = (Grid::of([heads, 1, 1], [1024, 1, 1]), padded / 4);
             if let Some((scale, least)) = drawn(want).filter(|_| screens) {
                 let tiles = (padded / 16) as u32;
+                let kept = (&logits, &keep, &draws, &bound);
                 return Ok(k
                     .sample
-                    .drawn(block, &logits, &keep, &draws, &mut most, tiles, vocab, scale, least, cap)?);
+                    .drawn(block, kept.0, kept.1, kept.2, kept.3, &mut most, tiles, vocab, scale, least, cap)?);
             }
             if let &[w, scale, least] = want
                 && w == Want::Sample as u32
@@ -3136,7 +3154,7 @@ mod tests {
                 (cuda.alloc::<f32>(ALONE * tiles).unwrap(), cuda.alloc::<f32>(ALONE * tiles).unwrap());
             let (mut keep, mut y) = (cuda.alloc::<u32>(tiles).unwrap(), cuda.alloc::<f32>(count * rows).unwrap());
             let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
-            let draw = None::<(&Buffer<u32>, f32, f32)>;
+            let draw = None::<(&Buffer<u32>, &mut Buffer<f32>, f32, f32)>;
             screened_head(&k, &head, &sketch, (&x, &g), screen, &mut y, (eps, cap, vocab), tokens, draw).unwrap();
             let q32 = rows / 4;
             k.dense.best(block, &y, &keep, &mut most, tiles, q32, vocab, cap).unwrap();
