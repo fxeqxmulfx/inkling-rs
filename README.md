@@ -11,8 +11,8 @@ serves an OpenAI-compatible API and llama.cpp's chat UI.
 The model is a mixture of experts (128 experts, 8 per token) whose middle layers run three times per token; its
 checkpoint is 19 GB, more than most GPUs hold. The GPU keeps the dense weights, the caches of K and V, and as many
 experts as the rest of its memory holds; the CPU runs the others. On this PC, an RTX 5070 Ti of 16 GB on PCIe 3 x16
-and two Xeon E5-2680 v4 (two NUMA nodes of 14 cores), it reads a prompt of 8K tokens at 5621 tokens a second, and of
-32K at 5167; it decodes at 118 t/s, and with its drafter, Rust code at 213 to 247 and English prose at 166 to 172
+and two Xeon E5-2680 v4 (two NUMA nodes of 14 cores), it reads a prompt of 8K tokens at 5976 tokens a second, and of
+32K at 5751; it decodes at 118 t/s, and with its drafter, Rust code at 213 to 247 and English prose at 166 to 172
 (below).
 
 ## Requirements
@@ -256,8 +256,8 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   stages in turn: a batch's first two rounds while the GPU runs its cache's experts, and each round after while it
   runs the round before. The nodes' memory is page-locked once before it is written, as the system would otherwise
   move pages that it holds for movable memory off their node as it locks them. On this PC's RTX 5070 Ti, held to 1800
-  MiB free, a 2K prompt reads at 268 t/s, and a 4K one at 266 with a batch of 256; with all its memory, in steps of
-  512, an 8K one at 3143, and a 16K one at 3049.
+  MiB free, a 2K prompt reads at 267 t/s, and a 4K one at 267 with a batch of 256; with all its memory, in steps of
+  512, an 8K one at 3225, and a 16K one at 3111.
 - Long prompts: a prompt of more than 4 batches takes steps of more tokens, by `--long`, with memory that the cache of
   experts gives back, each layer's least used experts, and the sliding windows' rings made again for them, each window's
   positions copied to the rows they go to; as the prompt ends, the cache takes back as many, the most used first, read
@@ -265,9 +265,9 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   such steps, where the GPU holds all of the vocabulary head and streams experts, lends the cache the head's memory too:
   the nodes hold the head as well, work out the last step's logits, and the GPU copies its head back from them beside
   that step (16K prompts 4.0% faster, 32K 6.0%). A larger step gives each expert more tokens, and does the work that
-  does not grow with them fewer times. On this PC's RTX 5070 Ti, a 4K prompt reads at 5298 t/s (3001 in steps of 512),
-  an 8K one at 5621 (3143), a 16K one at 5617 (3049) and a 32K one at 5167 (2868), and the tokens after decode about as
-  fast; held to 7000 MiB free, an 8K one at 2470 (902), and to 3500 MiB, at 575 (575).
+  does not grow with them fewer times. On this PC's RTX 5070 Ti, a 4K prompt reads at 5649 t/s (3100 in steps of 512),
+  an 8K one at 5976 (3225), a 16K one at 6167 (3111) and a 32K one at 5751 (2936), and the tokens after decode about as
+  fast; held to 7000 MiB free, an 8K one at 2529 (905), and to 3500 MiB, at 577 (578).
 - Long decodings: past 256 tokens decoded after a prompt, the steps take 16 tokens at most, and the cache takes the
   memory of the batch's, read as the long prompt's end reads them, or where the GPU streams experts copied from the
   nodes beside the steps as swaps are, until a prompt of more tokens takes it back. On this PC, the cache holds some 90
